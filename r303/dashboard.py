@@ -1270,20 +1270,52 @@ def create_app(db: VaultDB | None = None) -> FastAPI:
         return {"ok": True, "markdown": out_path.read_text(encoding="utf-8"), "path": str(out_path)}
 
     @app.get("/api/export/csv")
-    def api_export_csv() -> Response:
-        rows = vault.query_urls(limit=5000)
-        buf = io.StringIO()
+    def api_export_csv(
+        status: str | None = Query(default=None),
+        category: str | None = Query(default=None),
+        limit: int = Query(default=0, ge=0),
+    ) -> StreamingResponse:
         fieldnames = [
             "canonical_key", "category", "tier", "status", "verify_grade", "verify_passes",
             "http_status", "heuristic_score", "trustpositif_blocked", "source",
             "favicon_hash", "content_hash", "title", "evidence_snippet",
         ]
-        writer = csv.DictWriter(buf, fieldnames=fieldnames)
-        writer.writeheader()
-        for r in rows:
-            writer.writerow({k: _csv_safe(r.get(k)) for k in fieldnames})
-        return Response(
-            content=buf.getvalue(),
+
+        def _iter_csv():
+            buf = io.StringIO()
+            writer = csv.DictWriter(buf, fieldnames=fieldnames)
+            writer.writeheader()
+            yield buf.getvalue()
+
+            chunk_size = 5000
+            offset = 0
+            remaining = limit if limit > 0 else None
+            while True:
+                batch_limit = min(chunk_size, remaining) if remaining is not None else chunk_size
+                if batch_limit <= 0:
+                    break
+                rows = vault.query_urls(
+                    status=status,
+                    category=category,
+                    limit=batch_limit,
+                    offset=offset,
+                )
+                if not rows:
+                    break
+                buf.seek(0)
+                buf.truncate(0)
+                for r in rows:
+                    writer.writerow({k: _csv_safe(r.get(k)) for k in fieldnames})
+                yield buf.getvalue()
+                fetched = len(rows)
+                offset += fetched
+                if remaining is not None:
+                    remaining -= fetched
+                if fetched < batch_limit:
+                    break
+
+        return StreamingResponse(
+            _iter_csv(),
             media_type="text/csv",
             headers={"Content-Disposition": 'attachment; filename="r303_v3_vault.csv"'},
         )
