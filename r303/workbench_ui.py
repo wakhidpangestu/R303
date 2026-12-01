@@ -1843,6 +1843,57 @@ WORKBENCH_HTML = r"""<!DOCTYPE html>
               <div id="val-preview-result"></div>
             </div>
           </div>
+
+          <!-- Full-width Day-H Auto-Submit Live Engine -->
+          <div class="panel" style="margin-top:14px;">
+            <div class="panel-head">
+              <div>
+                <h2 class="panel-title">Auto-Submit Live Engine (Day-H 3s Loop)</h2>
+                <div class="sec-sub">Isi kontrak form dari F12 Network setelah login di portal IMPHNEN. Jika Form Action / Cookie kosong, sistem otomatis berjalan dalam mode Manual-Park ke <code>data/exports/autosubmit_queue/</code>.</div>
+              </div>
+              <span class="badge b-slate" id="as-status-badge">IDLE</span>
+            </div>
+
+            <div class="grid-3" style="margin-bottom:10px;">
+              <div>
+                <label class="sec-sub" style="display:block;margin-bottom:4px;">Form Action URL</label>
+                <input id="as-form-action" class="mono" style="width:100%;" placeholder="https://imphnen.dev/hackaton-anti-judol/submit" />
+              </div>
+              <div>
+                <label class="sec-sub" style="display:block;margin-bottom:4px;">Links Field Name</label>
+                <input id="as-links-field" class="mono" style="width:100%;" value="links" placeholder="links" />
+              </div>
+              <div>
+                <label class="sec-sub" style="display:block;margin-bottom:4px;">Submit Field &amp; Value</label>
+                <div style="display:flex;gap:6px;">
+                  <input id="as-submit-field" class="mono" style="width:55%;" placeholder="submit (opsional)" />
+                  <input id="as-submit-value" class="mono" style="width:45%;" value="1" placeholder="1" />
+                </div>
+              </div>
+            </div>
+
+            <div class="grid-3" style="margin-bottom:10px;">
+              <div>
+                <label class="sec-sub" style="display:block;margin-bottom:4px;">Session Cookie (dari Request Headers)</label>
+                <input id="as-cookie" type="password" class="mono" style="width:100%;" placeholder="session=...; csrftoken=..." autocomplete="off" />
+              </div>
+              <div>
+                <label class="sec-sub" style="display:block;margin-bottom:4px;">Referer (opsional)</label>
+                <input id="as-referer" class="mono" style="width:100%;" placeholder="https://imphnen.dev/hackaton-anti-judol" />
+              </div>
+              <div>
+                <label class="sec-sub" style="display:block;margin-bottom:4px;">Durasi Window (menit)</label>
+                <input id="as-duration" type="number" min="1" max="2880" class="mono" style="width:100%;" value="1440" />
+              </div>
+            </div>
+
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px;">
+              <button class="btn-primary" id="btn-as-start" onclick="startAutosubmit()">START AUTO-SUBMIT</button>
+              <button class="btn-crimson" id="btn-as-stop" onclick="stopAutosubmit()">STOP AUTO-SUBMIT</button>
+              <button class="btn-xs" onclick="loadAutosubmitStatus()">Refresh Status</button>
+              <span class="mono sec-sub" id="as-meta" style="margin-left:auto;">Sent: 0 | Parked: 0 | Duplicate: 0 | Failed: 0 | Queue: 0</span>
+            </div>
+          </div>
         </section>
 
         <!-- WORKSPACE 6: SETTINGS & WRITE-UP -->
@@ -2111,7 +2162,7 @@ WORKBENCH_HTML = r"""<!DOCTYPE html>
         loadClusters();
         loadNetworkGraph();
       }
-      if (target === 'submit') loadBatchesHistory();
+      if (target === 'submit') { loadBatchesHistory(); loadAutosubmitStatus(); }
       if (target === 'settings') { loadSettingsView(); loadWriteupPreview(false); loadArsenalStatus(); }
     }
 
@@ -3592,6 +3643,79 @@ WORKBENCH_HTML = r"""<!DOCTYPE html>
         return;
       }
       showToast(`BATCH #${bid} RELEASED`, 'Batch dikembalikan ke pool VERIFIED.', 'ok');
+      loadStats();
+      loadBatchesHistory();
+    }
+
+    let autosubmitPollTimer = null;
+    function renderAutosubmitStatus(st) {
+      const badge = document.getElementById('as-status-badge');
+      const meta = document.getElementById('as-meta');
+      if (!badge || !meta || !st) return;
+      if (st.running) {
+        const modeTxt = st.mode === 'auto' ? 'RUNNING AUTO-POST' : 'RUNNING MANUAL-PARK';
+        badge.className = 'badge b-emerald';
+        badge.textContent = modeTxt;
+      } else {
+        badge.className = 'badge b-slate';
+        badge.textContent = 'IDLE';
+      }
+      meta.textContent = `Sent: ${st.sent_posts || 0} | Parked: ${st.manual_pending || 0} | Duplicate: ${st.duplicate_posts || 0} | Failed: ${st.failed_posts || 0} | Queue: ${st.queued_links_available || 0}`;
+      if (st.running && !autosubmitPollTimer) {
+        autosubmitPollTimer = setInterval(() => {
+          if (currentView === 'submit') loadAutosubmitStatus();
+        }, 3000);
+      } else if (!st.running && autosubmitPollTimer) {
+        clearInterval(autosubmitPollTimer);
+        autosubmitPollTimer = null;
+      }
+    }
+
+    async function loadAutosubmitStatus() {
+      try {
+        const res = await fetch('/api/autosubmit/status');
+        if (!res.ok) return;
+        const st = await res.json();
+        renderAutosubmitStatus(st);
+      } catch (e) {}
+    }
+
+    async function startAutosubmit() {
+      const payload = {
+        duration_minutes: parseFloat(document.getElementById('as-duration').value || '1440') || 1440,
+        form_action: (document.getElementById('as-form-action').value || '').trim(),
+        links_field: (document.getElementById('as-links-field').value || 'links').trim() || 'links',
+        submit_field: (document.getElementById('as-submit-field').value || '').trim(),
+        submit_value: (document.getElementById('as-submit-value').value || '').trim(),
+        cookie: (document.getElementById('as-cookie').value || '').trim(),
+        referer: (document.getElementById('as-referer').value || '').trim()
+      };
+      const res = await fetch('/api/autosubmit/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      if (!res.ok) {
+        showToast('AUTOSUBMIT FAILED', await readErrorDetail(res, 'Gagal memulai Auto-Submit.'), 'err');
+        return;
+      }
+      const st = await res.json();
+      renderAutosubmitStatus(st);
+      const modeMsg = st.mode === 'auto'
+        ? 'Auto-POST aktif (20 link per 3+ detik ke form target).'
+        : 'Form/Cookie belum lengkap: berjalan dalam mode Manual-Park ke data/exports/autosubmit_queue/.';
+      showToast('AUTOSUBMIT STARTED', modeMsg, 'ok');
+    }
+
+    async function stopAutosubmit() {
+      const res = await fetch('/api/autosubmit/stop', { method: 'POST' });
+      if (!res.ok) {
+        showToast('STOP FAILED', await readErrorDetail(res, 'Gagal menghentikan Auto-Submit.'), 'err');
+        return;
+      }
+      const st = await res.json();
+      renderAutosubmitStatus(st);
+      showToast('AUTOSUBMIT STOPPED', 'Loop Auto-Submit dihentikan dan antrian belum terkirim dilepas kembali.', 'warn');
       loadStats();
       loadBatchesHistory();
     }
