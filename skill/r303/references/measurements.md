@@ -19,9 +19,9 @@ Snapshot **2026-12-01 10:05** (machine left running):
 
 The two ratios are the ones that matter:
 
-- **~14% root / ~86% path** — most of the queue is path-level evidence. Legally valid, but
+- **~14% root / ~86% path**: most of the queue is path-level evidence. Legally valid, but
   weaker than a bare domain, which is why `--root-first` exists.
-- **only ~47% of rows have a title** — so the distinctness gate can rank slightly less than
+- **only ~47% of rows have a title**: so the distinctness gate can rank slightly less than
   half the queue. Run `backfill_titles.py` before a submission run.
 
 ## Aggregate growth rate
@@ -43,11 +43,11 @@ the binding constraint once the host pool is large: ~0.86 hosts/second × ~25 en
 | Stage | Measured |
 |---|---|
 | dnsx, batch 2400, 300 threads, retry 1 | 14,365 domains tested/min; **26%** resolve |
-| dnsx, same with retry 2 | 8,706/min — slower for +5% resolutions, not worth it |
+| dnsx, same with retry 2 | 8,706/min (slower for +5% resolutions, not worth it) |
 | HTTP probe, concurrency 300, timeout 8 s | **~53 hosts/second** |
 | HTTP probe, concurrency 100, timeout 10 s | 32 hosts/second |
 | Live rate among resolved blocklist hosts | **47%** |
-| Blocklist size | 1,888,914 adjudicated Komgi domains |
+| Blocklist size | 1,888,914 adjudicated Komdigi domains |
 
 ## Page expansion (the scoring multiplier)
 
@@ -56,7 +56,7 @@ the binding constraint once the host pool is large: ~0.86 hosts/second × ~25 en
 | entries per expanded host | **~25** average |
 | maximum paths on one portal | 2,269 |
 | expansion throughput | ~0.86 hosts/second at concurrency 14 |
-| zero-yield hosts | 10 of 18 sampled — must be recorded or the stage starves |
+| zero-yield hosts | 10 of 18 sampled (must be recorded or the stage starves) |
 
 ## Quality
 
@@ -79,9 +79,9 @@ wearing many URLs. Spend domain-root claims first.
 
 ## Normalisation correctness
 
-Adversarial set of 35 cases — path case sensitivity, trailing slash, query, fragment,
+Adversarial set of 35 cases (path case sensitivity, trailing slash, query, fragment,
 punycode, port, userinfo, IPv4/IPv6, localhost, >300 chars, scheme-relative, uppercase
-scheme, trailing dot, embedded whitespace: **35/35 correct**.
+scheme, trailing dot, embedded whitespace): **35/35 correct**.
 
 Known edge bugs (documented, not fixed):
 
@@ -137,5 +137,5 @@ recorded entry holds a duplicated link).
 1. `dayh --live` has **never** been run against the real submission form.
 2. URLScan pagination (`search_after`) is unimplemented; that source is under-read ~8×.
 3. crt.sh paths are effectively dead at current timeouts.
-4. Four non-commodity pivots were measured and rejected — see `discovery.md`.
+4. Four non-commodity pivots were measured and rejected (see `discovery.md`).
 5. Only ~47% of the queue has a title, so the distinctness gate is blind for the rest.

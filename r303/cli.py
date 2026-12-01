@@ -85,7 +85,7 @@ def cmd_expand_mirrors(limit: int = typer.Option(20, help="Max verified JUDOL se
 @app.command("verify")
 def cmd_verify(
     limit: int = typer.Option(100, help="Max CANDIDATE URLs to verify"),
-    use_stealth: bool = typer.Option(True, "--use-stealth/--no-stealth", help="Use Scrapling StealthyFetcher for Cloudflare"),
+    use_stealth: bool = typer.Option(False, "--stealth/--no-stealth", "--use-stealth", help="Use Scrapling StealthyFetcher for Cloudflare"),
     use_ai: bool = typer.Option(True, "--use-ai/--no-ai", help="Use DeepSeek/Gemini for borderline 30..64"),
 ) -> None:
     """Run 3-stage verification pipeline (pd-httpx -> Scrapling -> Lexicon/AI + Outbound Mirror Snowball)."""
@@ -101,7 +101,7 @@ def cmd_verify(
 def cmd_verify_3x(
     limit: int = typer.Option(80, help="Max targets to lock via 3-Pass Bug-Bounty Verification"),
     jitter: float = typer.Option(1.0, help="Jitter delay in seconds before Pass 2 consistency check"),
-    use_stealth: bool = typer.Option(True, "--use-stealth/--no-stealth"),
+    use_stealth: bool = typer.Option(False, "--stealth/--no-stealth", "--use-stealth"),
     use_ai: bool = typer.Option(True, "--use-ai/--no-ai"),
 ) -> None:
     """Run 3-Pass Deterministic Bug-Bounty Verification Protocol (BOUNTY_LOCKED_3X)."""
@@ -121,7 +121,7 @@ def cmd_wave_harvest(
     goldmine_limit: int = typer.Option(300, help="Max candidates from v2 goldmine pivots"),
     verify_limit: int = typer.Option(350, help="Max candidates per verification pass"),
     mirror_seeds: int = typer.Option(35, help="Verified JUDOL seeds for mirror expander"),
-    use_stealth: bool = typer.Option(True, "--use-stealth/--no-stealth"),
+    use_stealth: bool = typer.Option(False, "--stealth/--no-stealth", "--use-stealth"),
     use_ai: bool = typer.Option(True, "--use-ai/--no-ai"),
 ) -> None:
     """1-Command Wave Harvest Pipeline: hunt-feeds -> hunt-gov-edu -> hunt-goldmines -> verify -> expand-mirrors -> verify."""
@@ -179,7 +179,7 @@ def cmd_wave_harvest(
 @app.command("reverify-all")
 def cmd_reverify_all(
     limit: int = typer.Option(500, help="Max URLs to re-verify"),
-    use_stealth: bool = typer.Option(True, "--use-stealth/--no-stealth"),
+    use_stealth: bool = typer.Option(False, "--stealth/--no-stealth", "--use-stealth"),
     use_ai: bool = typer.Option(False, "--use-ai/--no-ai"),
 ) -> None:
     """Re-verify both CANDIDATE and VERIFIED links (pre-kickoff live sweep)."""
@@ -400,31 +400,20 @@ def cmd_dayh(
 
 
 @app.command("serve")
-def cmd_serve() -> None:
+def cmd_serve(
+    host: str = typer.Option("127.0.0.1", help="Bind host"),
+    port: int = typer.Option(8787, help="Bind port"),
+) -> None:
     """Run the dashboard AND the continuous discovery pipeline together (one window)."""
-    import asyncio
-    import threading
+    import os
 
-    import uvicorn
-
-    from r303 import pipeline
-    from r303.dashboard import create_app
-
-    def _pipeline_thread() -> None:
-        async def _loop() -> None:
-            pipeline.start()
-            while pipeline.status()["running"]:
-                await asyncio.sleep(10)
-
-        asyncio.run(_loop())
-
-    threading.Thread(target=_pipeline_thread, daemon=True).start()
+    os.environ["R303_AUTOSTART_PIPELINE"] = "1"
     console.print(Panel.fit(
         "[bold green]R303 serving[/bold green]\n"
-        "dashboard: http://127.0.0.1:8787  (live 3D, realtime socket)\n"
-        "continuous discovery pipeline running in the background"
+        f"dashboard: http://{host}:{port}  (live 3D, realtime socket)\n"
+        "continuous discovery pipeline running in FastAPI lifespan (single event loop)"
     ))
-    uvicorn.run(create_app(), host="127.0.0.1", port=8787, log_level="info")
+    uvicorn.run(create_app(), host=host, port=port, log_level="info")
 
 
 @app.command("dashboard")

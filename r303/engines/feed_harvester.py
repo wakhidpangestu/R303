@@ -7,6 +7,7 @@ import logging
 import threading
 import time
 from typing import Any
+from urllib.parse import urljoin
 
 import httpx
 
@@ -14,6 +15,7 @@ from r303.config import settings
 from r303.db import VaultDB
 from r303.lexicon import is_allowlisted, score_domain
 from r303.normalize import canonicalize_url
+from r303.ssrf import SSRFBlockedError, safe_sync_get, validate_target_url
 
 logger = logging.getLogger(__name__)
 
@@ -24,13 +26,15 @@ PHISHING_DB_FEED = "https://raw.githubusercontent.com/Phishing-Database/Phishing
 ID_FEED_KEYWORDS = (
     "slot", "gacor", "togel", "toto", "maxwin", "rtplive", "zeus", "mahjong",
     "bri", "bca", "mandiri", "bni", "dana", "ovo", "gopay", "bpjs", "etilang", "bansos",
+    "pinjol", "pinjaman", "danakilat", "caircepat", "kreditcepat", "uanginstan", "modalkilat", "tunaicepat",
 )
 
 URLSCAN_QUERIES = (
     'page.title:"slot gacor" OR page.title:"maxwin" OR page.title:"rtp live"',
     'page.title:"situs toto" OR page.title:"togel online" OR page.title:"link alternatif resmi" OR page.title:"bandar togel"',
     'page.title:"deposit qris" OR page.title:"depo 5k" OR page.title:"scatter hitam" OR page.title:"mahjong ways"',
-    'page.title:"brimo" OR page.title:"dana kaget" OR page.title:"klikbca" OR page.title:"livin mandiri"',
+    'page.title:"brimo" OR page.title:"dana kaget" OR page.title:"klikbca" OR page.title:"livin mandiri" OR page.title:"e-tilang"',
+    'page.title:"pinjaman online" OR page.title:"pinjol" OR page.title:"dana kilat" OR page.title:"cair cepat" OR page.title:"tanpa bi checking"',
 )
 
 
@@ -82,7 +86,8 @@ def _harvest_urlscan(
         if len(items) >= limit or (stop_event and stop_event.is_set()):
             break
         try:
-            resp = client.get(
+            resp = safe_sync_get(
+                client,
                 "https://urlscan.io/api/v1/search/",
                 params={"q": q, "size": min(80, max(40, limit))},
                 headers=headers,
@@ -109,12 +114,24 @@ def _harvest_crtsh(
 ) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     seen: set[str] = set()
-    patterns = ["%slotgacor%", "%gacor88%", "%maxwin%", "%togel%", "%rtplive%", "%danakaget%"]
+    patterns = [
+        "%slotgacor%",
+        "%gacor88%",
+        "%maxwin%",
+        "%togel%",
+        "%rtplive%",
+        "%danakaget%",
+        "%pinjol%",
+        "%danakilat%",
+        "%pinjamanonline%",
+        "%caircepat%",
+        "%brimo%",
+    ]
     for pat in patterns:
         if len(items) >= limit or (stop_event and stop_event.is_set()):
             break
         try:
-            resp = client.get("https://crt.sh/", params={"q": pat, "output": "json"}, timeout=6.5)
+            resp = safe_sync_get(client, "https://crt.sh/", params={"q": pat, "output": "json"}, timeout=6.5)
             if resp.status_code != 200:
                 continue
             data = resp.json()
@@ -152,6 +169,7 @@ def _harvest_threat_feeds(
     stop_event: threading.Event | None = None,
 ) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
+    seen: set[str] = set()
     feeds = [
         ("openphish", OPENPHISH_FEED, 3500),
         ("urlhaus", URLHAUS_FEED, 3500),
@@ -161,36 +179,48 @@ def _harvest_threat_feeds(
         if len(items) >= limit or (stop_event and stop_event.is_set()):
             break
         try:
-            with client.stream("GET", url, timeout=7.5) as resp:
-                if resp.status_code != 200:
-                    continue
-                line_count = 0
-                for line in resp.iter_lines():
-                    if stop_event and stop_event.is_set():
+            current_url = validate_target_url(url)
+            for _hop in range(5):
+                with client.stream("GET", current_url, timeout=7.5, follow_redirects=False) as resp:
+                    if resp.status_code in (301, 302, 303, 307, 308):
+                        loc = resp.headers.get("location")
+                        if not loc:
+                            break
+                        current_url = validate_target_url(urljoin(str(resp.url), loc.strip()))
+                        continue
+                    if resp.status_code != 200:
                         break
-                    line_count += 1
-                    if line_count > max_lines or len(items) >= limit:
-                        break
-                    raw = line.strip()
-                    if not raw or raw.startswith("#"):
-                        continue
-                    low = raw.lower()
-                    if not (".id/" in low or low.endswith(".id") or any(kw in low for kw in ID_FEED_KEYWORDS)):
-                        continue
-                    norm = canonicalize_url(raw)
-                    if not norm or is_allowlisted(norm.host, norm.root_domain, norm.path):
-                        continue
-                    dscore = score_domain(norm.host, norm.path, norm.root_domain)
-                    if dscore.score < 25 or dscore.category in ("SAFE", "UNKNOWN"):
-                        continue
-                    items.append({
-                        "raw_url": raw,
-                        "normalized": norm,
-                        "source": source_name,
-                        "category": dscore.category,
-                        "heuristic_score": dscore.score,
-                        "evidence_snippet": f"feed_terms={','.join(dscore.matched_terms)}",
-                    })
+                    line_count = 0
+                    for line in resp.iter_lines():
+                        if stop_event and stop_event.is_set():
+                            break
+                        line_count += 1
+                        if line_count > max_lines or len(items) >= limit:
+                            break
+                        raw = line.strip()
+                        if not raw or raw.startswith("#"):
+                            continue
+                        low = raw.lower()
+                        if not (".id/" in low or low.endswith(".id") or any(kw in low for kw in ID_FEED_KEYWORDS)):
+                            continue
+                        norm = canonicalize_url(raw)
+                        if not norm or norm.canonical_key in seen or is_allowlisted(norm.host, norm.root_domain, norm.path):
+                            continue
+                        dscore = score_domain(norm.host, norm.path, norm.root_domain)
+                        if dscore.score < 25 or dscore.category in ("SAFE", "UNKNOWN"):
+                            continue
+                        seen.add(norm.canonical_key)
+                        items.append({
+                            "raw_url": raw,
+                            "normalized": norm,
+                            "source": source_name,
+                            "category": dscore.category,
+                            "heuristic_score": dscore.score,
+                            "evidence_snippet": f"feed_terms={','.join(dscore.matched_terms)}",
+                        })
+                    break
+        except SSRFBlockedError as exc:
+            logger.warning("Threat feed %s blocked by SSRF guard: %s", source_name, exc)
         except Exception as exc:
             logger.warning("Threat feed %s failed: %s", source_name, exc)
     return items
@@ -219,8 +249,8 @@ def run_feed_harvester(
             if stop_event and stop_event.is_set():
                 return []
             try:
-                with httpx.Client(timeout=4.8, follow_redirects=True, headers=headers) as cl:
-                    r = cl.get("https://urlscan.io/api/v1/search/", params={"q": q_str, "size": 45})
+                with httpx.Client(timeout=4.8, follow_redirects=False, headers=headers) as cl:
+                    r = safe_sync_get(cl, "https://urlscan.io/api/v1/search/", params={"q": q_str, "size": 45})
                     if r.status_code == 200:
                         return _parse_urlscan_hits(r.json().get("results", []), limit)
             except Exception:
@@ -232,8 +262,8 @@ def run_feed_harvester(
                 return []
             out: list[dict[str, Any]] = []
             try:
-                with httpx.Client(timeout=4.5, follow_redirects=True, headers={"User-Agent": "R303/3.1"}) as cl:
-                    r = cl.get("https://crt.sh/", params={"q": pat, "output": "json"})
+                with httpx.Client(timeout=4.5, follow_redirects=False, headers={"User-Agent": "R303/3.1"}) as cl:
+                    r = safe_sync_get(cl, "https://crt.sh/", params={"q": pat, "output": "json"})
                     if r.status_code == 200 and isinstance(r.json(), list):
                         for row in r.json()[:40]:
                             for raw_name in str(row.get("name_value") or "").splitlines():
@@ -281,7 +311,7 @@ def run_feed_harvester(
         db.finish_run(run_id, valid_count, inserted_count, notes=f"fast_mode raw_hits={len(candidates)}")
         return {"found": valid_count, "inserted": inserted_count}
 
-    with httpx.Client(timeout=10.0, follow_redirects=True, headers={"User-Agent": "R303/3.1"}) as client:
+    with httpx.Client(timeout=10.0, follow_redirects=False, headers={"User-Agent": "R303/3.1"}) as client:
         urlscan_cap = max(30, int(limit * 0.65))
         candidates.extend(_harvest_urlscan(client, urlscan_cap, stop_event=stop_event))
         if len(candidates) < limit and not (stop_event and stop_event.is_set()):

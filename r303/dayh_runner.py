@@ -25,22 +25,34 @@ Safety design (a wrong guess here destroys a day's work):
 from __future__ import annotations
 
 import asyncio
+import html
 import json
+import logging
+import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 
 from r303.config import settings
 from r303.db import VaultDB
+from r303.ssrf import SSRFBlockedError, validate_target_url
 from r303.submit_rules import (
     MAX_LINKS_PER_POST,
     MIN_SECONDS_BETWEEN_POSTS,
+    RuleViolation,
     spacing_ok,
     validate_batch,
 )
 from r303.telemetry import emit_log
+
+logger = logging.getLogger(__name__)
+
+_SCRIPT_STYLE_RE = re.compile(r"<(?:script|style|noscript)\b[^>]*>.*?</(?:script|style|noscript)>", re.I | re.S)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_LOGIN_PATH_RE = re.compile(r"/(?:login|signin|sign-in|masuk|auth)(?:/|\?|$)", re.I)
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
@@ -145,8 +157,8 @@ class DayHRunner:
                 # Only honour a recent timestamp; a stale one says nothing about the gap.
                 if 0 <= age <= 3600:
                     self._last_post = time.monotonic() - age
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed to load dayh_runner state from %s: %s", self._state_path, exc)
 
     def _persist(self) -> None:
         try:
@@ -160,10 +172,53 @@ class DayHRunner:
                     time.monotonic() - self._last_post) if self._last_post else None,
             }, indent=2), encoding="utf-8")
             tmp.replace(self._state_path)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed to persist dayh_runner state to %s: %s", self._state_path, exc)
+
+    def _release_bad_links(self, batch_id: int, bad: list[RuleViolation]) -> None:
+        """Detach dropped/invalid links from `batch_id` before any batch status mutation.
+
+        Valid overflow/per-host/self-duplicate links return to the VERIFIED pool (`batch_id = NULL`),
+        while hard rule violations are marked REJECTED so they are neither submitted nor re-batched.
+        """
+        requeue_keys: list[str] = []
+        reject_keys: list[str] = []
+        for v in bad:
+            key = v.link.removeprefix("https://").removeprefix("http://").strip()
+            if not key:
+                continue
+            reason_low = (v.reason or "").lower()
+            if any(tok in reason_low for tok in ("per host", "link per kiriman", "duplikat")):
+                requeue_keys.append(key)
+            else:
+                reject_keys.append(key)
+        if not requeue_keys and not reject_keys:
+            return
+        try:
+            with self.db._connect() as conn:
+                if requeue_keys:
+                    conn.executemany(
+                        "UPDATE urls SET batch_id = NULL WHERE canonical_key = ? AND batch_id = ?",
+                        [(k, int(batch_id)) for k in requeue_keys],
+                    )
+                if reject_keys:
+                    conn.executemany(
+                        "UPDATE urls SET batch_id = NULL, status = 'REJECTED' WHERE canonical_key = ? AND batch_id = ?",
+                        [(k, int(batch_id)) for k in reject_keys],
+                    )
+        except Exception as exc:
+            logger.warning("Failed to release bad links from batch #%s: %s", batch_id, exc)
 
     # ---------------------------------------------------------------- posting
+    @staticmethod
+    def _visible_text(raw_html: str) -> str:
+        if not raw_html:
+            return ""
+        stripped = _SCRIPT_STYLE_RE.sub(" ", raw_html)
+        stripped = _HTML_TAG_RE.sub(" ", stripped)
+        stripped = html.unescape(stripped)
+        return re.sub(r"\s+", " ", stripped).strip().lower()
+
     async def _post(self, links: list[str]) -> tuple[str, str]:
         """Return (outcome, detail) where outcome is SENT | DUPLICATE | REJECTED | UNKNOWN."""
         f = self.form
@@ -175,23 +230,44 @@ class DayHRunner:
         payload[f.submit_field] = f.submit_value or "1"
         try:
             async with httpx.AsyncClient(
-                timeout=30.0, follow_redirects=True, headers=f.headers()
+                timeout=30.0, follow_redirects=False, headers=f.headers()
             ) as client:
                 r = await client.post(f.action, data=payload)
+                if r.status_code in (301, 302, 303, 307, 308):
+                    loc = str(r.headers.get("location") or "").strip()
+                    if not loc:
+                        return "UNKNOWN", f"HTTP {r.status_code} redirect without Location"
+                    next_url = urljoin(str(r.url), loc)
+                    next_parts = urlsplit(next_url)
+                    orig_parts = urlsplit(f.action)
+                    if _LOGIN_PATH_RE.search(next_parts.path or ""):
+                        return "UNKNOWN", f"session invalid redirect to login ({next_parts.path})"
+                    same_origin = (
+                        next_parts.scheme.lower() == orig_parts.scheme.lower()
+                        and next_parts.netloc.lower() == orig_parts.netloc.lower()
+                    )
+                    if not same_origin:
+                        return "UNKNOWN", f"cross-origin redirect blocked ({next_parts.netloc})"
+                    try:
+                        validate_target_url(next_url)
+                    except SSRFBlockedError as exc:
+                        return "UNKNOWN", f"redirect blocked by SSRF guard ({exc})"
+                    r = await client.get(next_url, follow_redirects=False)
         except Exception as exc:
             return "UNKNOWN", f"transport {type(exc).__name__}"
 
-        body = (r.text or "").lower()
-        head = body[:4000]
+        raw_lower = (r.text or "").lower()
+        visible = self._visible_text(r.text or "")
+        head = visible[:4000]
 
-        if any(m in head for m in DUPLICATE_MARKERS):
-            return "DUPLICATE", "committee reports duplicate"
-        if any(m in head for m in ("captcha", "turnstile", "cf-challenge", "challenge-platform")):
+        if any(m in raw_lower for m in ("captcha", "turnstile", "cf-challenge", "challenge-platform")):
             return "UNKNOWN", "captcha/challenge"
         if r.status_code in (401, 403, 419, 440):
             return "UNKNOWN", f"session invalid HTTP {r.status_code}"
         if r.status_code >= 400:
             return "REJECTED", f"HTTP {r.status_code}"
+        if any(m in head for m in DUPLICATE_MARKERS):
+            return "DUPLICATE", "committee reports duplicate"
         if any(m in head for m in SUCCESS_MARKERS):
             return "SENT", f"HTTP {r.status_code} positive marker"
         if any(m in head for m in REJECT_MARKERS):
@@ -212,8 +288,16 @@ class DayHRunner:
                        indent=2), encoding="utf-8")
         self.parked += 1
 
-    async def _drain_one(self) -> bool:
-        res = self.db.create_batch(
+    async def _drain_one(self) -> str:
+        """Process one batch. Returns 'POSTED' | 'SKIPPED' | 'EMPTY'."""
+        allowed, wait_s = spacing_ok(self._last_post, time.monotonic())
+        if not allowed:
+            await asyncio.sleep(wait_s)
+            if self._stop.is_set():
+                return "SKIPPED"
+
+        res = await asyncio.to_thread(
+            self.db.create_batch,
             size=MAX_LINKS_PER_POST,
             tier=1,
             notes="dayh runner",
@@ -223,32 +307,29 @@ class DayHRunner:
         batch = res.get("batch")
         urls = res.get("urls") or []
         if not batch or not urls:
-            return False
+            return "EMPTY"
         batch_id = int(batch["id"])
         raw = [f"https://{u['canonical_key']}" for u in urls]
 
         # Re-validate against the official rules immediately before sending.
         ok, bad = validate_batch(raw)
-        for v in bad:
-            emit_log("dayh", f"dropped {v.link}: {v.reason}", "WARN")
+        if bad:
+            for v in bad:
+                emit_log("dayh", f"dropped {v.link}: {v.reason}", "WARN")
+            await asyncio.to_thread(self._release_bad_links, batch_id, bad)
         if not ok:
-            self.db.mark_batch_status(batch_id, "RELEASED")
+            await asyncio.to_thread(self.db.mark_batch_status, batch_id, "RELEASED")
             self.failed += 1
-            return True
-
-        allowed, wait_s = spacing_ok(self._last_post, time.monotonic())
-        if not allowed:
-            self.db.mark_batch_status(batch_id, "RELEASED")
-            await asyncio.sleep(wait_s)
-            return True
+            await asyncio.to_thread(self._persist)
+            return "SKIPPED"
 
         if not self.form.can_post:
-            self._park(ok, batch_id, "form not configured - manual paste")
-            self.db.mark_batch_status(batch_id, "PENDING")
+            await asyncio.to_thread(self._park, ok, batch_id, "form not configured - manual paste")
+            await asyncio.to_thread(self.db.mark_batch_status, batch_id, "PENDING")
             self._last_post = time.monotonic()
-            self._persist()
+            await asyncio.to_thread(self._persist)
             emit_log("dayh", f"parked {len(ok)} links (batch #{batch_id}) for manual paste", "HIT")
-            return True
+            return "POSTED"
 
         outcome, detail = await self._post(ok)
         self._last_post = time.monotonic()
@@ -256,22 +337,22 @@ class DayHRunner:
         if outcome == "SENT":
             self.sent += 1
             self.links_sent += len(ok)
-            self.db.mark_batch_status(batch_id, "SUBMITTED")
+            await asyncio.to_thread(self.db.mark_batch_status, batch_id, "SUBMITTED")
             emit_log("dayh", f"SENT batch #{batch_id}: {len(ok)} links ({detail})", "LOCK")
         elif outcome == "DUPLICATE":
             self.duplicate += 1
-            self.db.mark_batch_status(batch_id, "CLAIMED_OTHER")
+            await asyncio.to_thread(self.db.mark_batch_status, batch_id, "CLAIMED_OTHER")
             emit_log("dayh", f"batch #{batch_id} already claimed ({detail}) - released", "WARN")
         elif outcome == "REJECTED":
             self.failed += 1
-            self.db.mark_batch_status(batch_id, "RELEASED")
+            await asyncio.to_thread(self.db.mark_batch_status, batch_id, "RELEASED")
             emit_log("dayh", f"REJECTED batch #{batch_id}: {detail}", "WARN")
         else:
-            self._park(ok, batch_id, detail)
-            self.db.mark_batch_status(batch_id, "PENDING")
+            await asyncio.to_thread(self._park, ok, batch_id, detail)
+            await asyncio.to_thread(self.db.mark_batch_status, batch_id, "PENDING")
             emit_log("dayh", f"parked batch #{batch_id}: {detail}", "WARN")
-        self._persist()
-        return True
+        await asyncio.to_thread(self._persist)
+        return "POSTED"
 
     async def run(self, *, dry_run: bool = True, max_posts: int | None = None) -> dict:
         mode = "DRY-RUN (paste files only)" if dry_run or not self.form.can_post else "LIVE POSTING"
@@ -283,15 +364,14 @@ class DayHRunner:
         while not self._stop.is_set():
             if max_posts is not None and posts >= max_posts:
                 break
-            if not await self._drain_one():
+            state = await self._drain_one()
+            if state == "EMPTY":
                 emit_log("dayh", "queue empty - stopping", "WARN")
                 break
-            posts += 1
-            allowed, wait_s = spacing_ok(self._last_post, time.monotonic())
-            if not allowed:
-                await asyncio.sleep(wait_s)
-        self._persist()
-        return self.status()
+            if state == "POSTED":
+                posts += 1
+        await asyncio.to_thread(self._persist)
+        return await asyncio.to_thread(self.status)
 
     def stop(self) -> None:
         self._stop.set()

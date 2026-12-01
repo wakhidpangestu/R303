@@ -1,4 +1,4 @@
-"""FastAPI Enterprise Threat Intelligence Workbench for R303 OS // v3.2 (WebGL Three.js 3D Unified Network + Asyncio Instant-Cancel)."""
+"""FastAPI R303 Anti-Judol Workbench for R303 OS // v3.2 (WebGL Three.js 3D Unified Network + Asyncio Instant-Cancel)."""
 
 from __future__ import annotations
 
@@ -6,16 +6,20 @@ import asyncio
 import csv
 import io
 import json
+import os
+import secrets
 import threading
 import time
 from collections.abc import Awaitable, Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, PlainTextResponse, Response, StreamingResponse
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -104,9 +108,42 @@ class AutosubmitStartRequest(BaseModel):
     referer: str = ""
 
 
+_LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "testserver"})
+_MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_ALLOWED_SEC_FETCH_SITES = frozenset({"same-origin", "same-site", "none"})
+_ALLOWED_LLM_BASE_HOSTS = frozenset({
+    "api.deepseek.com",
+    "api.openai.com",
+    "generativelanguage.googleapis.com",
+    "openrouter.ai",
+})
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _extract_hostname(raw: str, *, is_url: bool = False) -> str:
+    val = (raw or "").strip()
+    if not val:
+        return ""
+    try:
+        parsed = urlparse(val if is_url else f"http://{val}")
+        return (parsed.hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _csv_safe(val: Any) -> Any:
+    if isinstance(val, str) and val:
+        stripped = val.lstrip(" ")
+        if val[0] in _CSV_FORMULA_PREFIXES or (stripped and stripped[0] in _CSV_FORMULA_PREFIXES):
+            return "'" + val
+    return val
+
+
 _JOB_LOCK = threading.Lock()
 _JOB_SEQ = 0
 _CURRENT_STOP: threading.Event | None = None
+_BG_TASKS_LOCK = threading.Lock()
+_BG_TASKS: set[Future[Any]] = set()
 _JOB_STATE: dict[str, Any] = {
     "job_id": 0,
     "task": None,
@@ -118,6 +155,14 @@ _JOB_STATE: dict[str, Any] = {
     "last_result": None,
     "error": None,
 }
+
+
+def _has_active_bg_threads() -> bool:
+    with _BG_TASKS_LOCK:
+        done_futs = [f for f in _BG_TASKS if f.done()]
+        for f in done_futs:
+            _BG_TASKS.discard(f)
+        return bool(_BG_TASKS)
 
 DASHBOARD_HTML = WORKBENCH_HTML
 
@@ -153,8 +198,21 @@ async def _run_bounded_step(
     """Run a sync engine function in a worker thread with strict asyncio.wait_for timeout and instant cancellation."""
     if step_stop.is_set():
         raise asyncio.CancelledError()
+    bg_fut: Future[Any] = Future()
+    with _BG_TASKS_LOCK:
+        _BG_TASKS.add(bg_fut)
+
+    def _tracked_step() -> Any:
+        try:
+            return step_fn(*args, **kwargs)
+        finally:
+            if not bg_fut.done():
+                bg_fut.set_result(None)
+            with _BG_TASKS_LOCK:
+                _BG_TASKS.discard(bg_fut)
+
     try:
-        return await asyncio.wait_for(asyncio.to_thread(step_fn, *args, **kwargs), timeout=step_timeout_sec)
+        return await asyncio.wait_for(asyncio.to_thread(_tracked_step), timeout=step_timeout_sec)
     except asyncio.TimeoutError:
         emit_log("system", f"Step '{step_label}' reached {step_timeout_sec:.0f}s time budget; advancing cleanly.", "WARN")
         return {"found": 0, "inserted": 0, "timed_out": True}
@@ -169,6 +227,11 @@ def _start_async_job(
     with _JOB_LOCK:
         if _JOB_STATE["running"]:
             raise HTTPException(status_code=409, detail=f"Task sedang berjalan: {_JOB_STATE['engine']}")
+        if _has_active_bg_threads():
+            raise HTTPException(
+                status_code=409,
+                detail="Previous engine thread is still finishing; retry shortly",
+            )
         _JOB_SEQ += 1
         my_job_id = _JOB_SEQ
         stop_ev = threading.Event()
@@ -197,12 +260,15 @@ def _start_async_job(
         except asyncio.CancelledError:
             stop_ev.set()
             kill_active_job_subprocesses()
+            emit_cancel = False
             with _JOB_LOCK:
-                if _JOB_STATE.get("job_id") == my_job_id:
+                if _JOB_STATE.get("job_id") == my_job_id and _JOB_STATE["running"]:
                     _JOB_STATE["running"] = False
                     _JOB_STATE["stage"] = 0
                     _JOB_STATE["finished_at"] = datetime.now(timezone.utc).isoformat()
-            emit_log("autopilot", "[autopilot] Task cancelled immediately by user.", "WARN")
+                    emit_cancel = True
+            if emit_cancel:
+                emit_log("autopilot", "[autopilot] Task cancelled immediately by user.", "WARN")
             raise
         except Exception as exc:
             emit_log("system", f"Background task {name} error: {exc}", "WARN")
@@ -310,7 +376,8 @@ def _cheap_stats(vault: VaultDB) -> dict[str, Any]:
             ).fetchone()[0]
         )
 
-    verified_total = by_status.get("VERIFIED", 0) + by_status.get("SUBMITTED", 0)
+    verified_total = by_status.get("VERIFIED", 0)
+    submitted_total = by_status.get("SUBMITTED", 0)
     return {
         "total": total,
         "verified_total": verified_total,
@@ -319,7 +386,8 @@ def _cheap_stats(vault: VaultDB) -> dict[str, Any]:
         "tier1_ready": tier1_ready,
         "tier2_ready": tier2_ready,
         "candidate": by_status.get("CANDIDATE", 0),
-        "submitted": by_status.get("SUBMITTED", 0),
+        "submitted": submitted_total,
+        "submitted_total": submitted_total,
         "dead_or_rejected": by_status.get("DEAD", 0) + by_status.get("REJECTED", 0),
         "by_status": by_status,
         "by_grade": by_grade,
@@ -422,6 +490,7 @@ class _LiveBroadcastHub:
 
     def __init__(self, vault: VaultDB) -> None:
         self._vault = vault
+        self._lock = threading.Lock()
         self._clients = 0
         self._task: asyncio.Task[Any] | None = None
         self._thread: threading.Thread | None = None
@@ -433,24 +502,36 @@ class _LiveBroadcastHub:
 
     # -- subscription lifecycle -------------------------------------------------
     def open_client(self) -> None:
-        self._clients += 1
-        if self._clients == 1:
+        should_start = False
+        with self._lock:
+            self._clients += 1
+            if self._clients == 1:
+                should_start = True
+        if should_start:
             self._reset_cursors()
-            self._task = asyncio.get_running_loop().create_task(self._run())
-            emit_log("live", "Realtime 3D WebSocket bridge armed â€” server-push live frames", "LOCK")
+            task = asyncio.get_running_loop().create_task(self._run())
+            with self._lock:
+                self._task = task
+            emit_log("live", "Realtime 3D WebSocket bridge armed: server-push live frames", "LOCK")
 
     def close_client(self) -> None:
-        self._clients = max(0, self._clients - 1)
-        if self._clients == 0:
-            self._thread_stop.set()
-            task, self._task = self._task, None
-            if task is not None and not task.done():
-                task.cancel()
-            emit_log("live", "Realtime 3D WebSocket bridge idle â€” no viewers connected", "WARN")
+        task_to_cancel: asyncio.Task[Any] | None = None
+        became_idle = False
+        with self._lock:
+            self._clients = max(0, self._clients - 1)
+            if self._clients == 0:
+                self._thread_stop.set()
+                task_to_cancel, self._task = self._task, None
+                became_idle = True
+        if task_to_cancel is not None and not task_to_cancel.done():
+            task_to_cancel.cancel()
+        if became_idle:
+            emit_log("live", "Realtime 3D WebSocket bridge idle: no viewers connected", "WARN")
 
     @property
     def client_count(self) -> int:
-        return self._clients
+        with self._lock:
+            return self._clients
 
     @property
     def seq(self) -> int:
@@ -503,47 +584,107 @@ class _LiveBroadcastHub:
             "new_nodes": [],
         }
 
-    def _producer_thread(self) -> None:
-        while not self._thread_stop.is_set():
-            t0 = time.monotonic()
-            try:
-                self._latest = self._tick_frame()
-            except Exception as exc:  # keep the socket alive on transient DB hiccups
-                emit_log("live", f"Live frame build failed: {type(exc).__name__}: {exc}", "WARN")
-            elapsed = time.monotonic() - t0
-            self._thread_stop.wait(max(0.05, _LIVE_TICK_SECONDS - elapsed))
+    def _producer_thread(self, stop_ev: threading.Event) -> None:
+        try:
+            while not stop_ev.is_set():
+                t0 = time.monotonic()
+                try:
+                    self._latest = self._tick_frame()
+                except Exception as exc:  # keep the socket alive on transient DB hiccups
+                    emit_log("live", f"Live frame build failed: {type(exc).__name__}: {exc}", "WARN")
+                elapsed = time.monotonic() - t0
+                stop_ev.wait(max(0.05, _LIVE_TICK_SECONDS - elapsed))
+        finally:
+            with self._lock:
+                if self._thread is threading.current_thread():
+                    self._thread = None
 
     async def _run(self) -> None:
-        self._thread_stop.clear()
-        self._thread = threading.Thread(
-            target=self._producer_thread, name="r303-live-hub", daemon=True
+        stop_ev = threading.Event()
+        thread = threading.Thread(
+            target=self._producer_thread,
+            args=(stop_ev,),
+            name="r303-live-hub",
+            daemon=True,
         )
-        self._thread.start()
+        with self._lock:
+            if self._clients <= 0:
+                return
+            self._thread_stop.set()
+            self._thread_stop = stop_ev
+            self._thread = thread
+        thread.start()
         try:
             # The async task only supervises the thread's lifetime.
-            while self._clients:
+            while True:
+                with self._lock:
+                    if self._clients <= 0 or self._thread is not thread:
+                        break
                 await asyncio.sleep(0.5)
         except asyncio.CancelledError:
             raise
         finally:
-            self._thread_stop.set()
-            self._thread = None
-            self._task = None
+            stop_ev.set()
+            with self._lock:
+                if self._thread is thread:
+                    self._thread = None
+                if self._task is asyncio.current_task():
+                    self._task = None
 
 
 def create_app(db: VaultDB | None = None) -> FastAPI:
     vault = db or VaultDB()
     # Keep the submit ledger beside whichever vault this app serves (prod DB or a test tmp DB).
     autosubmit = AutosubmitController(vault, state_dir=vault.db_path.parent)
-    app = FastAPI(title="R303 OS // v3.2 Workbench", version="3.2.0")
+    csrf_token = secrets.token_urlsafe(24)
+
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI):
+        autostart = os.environ.get("R303_AUTOSTART_PIPELINE") == "1"
+        if autostart:
+            pipeline.start()
+            emit_log("pipeline", "Continuous discovery pipeline autostarted via R303_AUTOSTART_PIPELINE=1", "LOCK")
+        try:
+            yield
+        finally:
+            if autostart:
+                await pipeline.stop()
+
+    app = FastAPI(title="R303 OS // v3.2 Workbench", version="3.2.0", lifespan=_lifespan)
+    app.state.csrf_token = csrf_token
     hub = _LiveBroadcastHub(vault)
     static_dir = Path(__file__).resolve().parent / "static"
     static_dir.mkdir(parents=True, exist_ok=True)
     app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
 
+    @app.middleware("http")
+    async def _local_security_guard(request: Request, call_next: Any) -> Response:
+        host_hdr = request.headers.get("host", "")
+        if _extract_hostname(host_hdr, is_url=False) not in _LOCAL_HOSTS:
+            return JSONResponse({"detail": "Forbidden host header"}, status_code=403)
+
+        if request.method.upper() in _MUTATING_METHODS:
+            sfs = request.headers.get("sec-fetch-site")
+            if sfs is not None and sfs.strip().lower() not in _ALLOWED_SEC_FETCH_SITES:
+                return JSONResponse({"detail": "Cross-site request blocked"}, status_code=403)
+
+            origin = request.headers.get("origin")
+            referer = request.headers.get("referer")
+            if origin is not None:
+                if _extract_hostname(origin, is_url=True) not in _LOCAL_HOSTS:
+                    return JSONResponse({"detail": "Forbidden origin"}, status_code=403)
+                supplied = request.headers.get("x-r303-token", "")
+                if not secrets.compare_digest(supplied, csrf_token):
+                    return JSONResponse({"detail": "Missing or invalid CSRF token"}, status_code=403)
+            if referer is not None:
+                if _extract_hostname(referer, is_url=True) not in _LOCAL_HOSTS:
+                    return JSONResponse({"detail": "Forbidden referer"}, status_code=403)
+
+        return await call_next(request)
+
     @app.get("/", response_class=HTMLResponse)
     def index() -> str:
-        return WORKBENCH_HTML
+        return WORKBENCH_HTML.replace("__R303_CSRF_TOKEN__", csrf_token)
 
     @app.get("/favicon.ico")
     def favicon() -> Response:
@@ -598,6 +739,10 @@ def create_app(db: VaultDB | None = None) -> FastAPI:
     # ------------------------------------------------------------------
     @app.websocket("/ws/live")
     async def ws_live(ws: WebSocket) -> None:
+        origin = ws.headers.get("origin")
+        if origin is not None and _extract_hostname(origin, is_url=True) not in _LOCAL_HOSTS:
+            await ws.close(code=1008)
+            return
         await ws.accept()
         hub.open_client()
         disconnected = asyncio.Event()
@@ -866,7 +1011,7 @@ def create_app(db: VaultDB | None = None) -> FastAPI:
         ]
         valid_cnt, ins_cnt = await asyncio.to_thread(vault.upsert_candidates, cands)
         keys = [item["canonical_key"] for item in preview["valid"] if not item["duplicate_in_input"]][:15]
-        if req.auto_verify_3x and keys and not _JOB_STATE["running"]:
+        if req.auto_verify_3x and keys and not _JOB_STATE["running"] and not _has_active_bg_threads():
             _start_async_job(
                 "validator_verify_3x",
                 3,
@@ -983,7 +1128,7 @@ def create_app(db: VaultDB | None = None) -> FastAPI:
             )
 
             _set_job_stage(jid, 5)
-            emit_log("autopilot", "Stage 5/5: End-to-End Autopilot complete â€” Ready Queue updated.", "LOCK")
+            emit_log("autopilot", "Stage 5/5: End-to-End Autopilot complete. Ready Queue updated.", "LOCK")
             await asyncio.sleep(0.15)
             return summary
 
@@ -1093,6 +1238,21 @@ def create_app(db: VaultDB | None = None) -> FastAPI:
 
     @app.post("/api/settings")
     def api_save_settings(req: SettingsUpdateRequest) -> dict[str, Any]:
+        if "DEEPSEEK_BASE_URL" in req.updates:
+            raw_base = (req.updates.get("DEEPSEEK_BASE_URL") or "").strip()
+            if raw_base:
+                parsed_base = urlparse(raw_base)
+                if (
+                    parsed_base.scheme.lower() != "https"
+                    or (parsed_base.hostname or "").lower() not in _ALLOWED_LLM_BASE_HOSTS
+                ):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            "DEEPSEEK_BASE_URL must use https:// with an allowlisted LLM provider host "
+                            "(api.deepseek.com, api.openai.com, generativelanguage.googleapis.com, openrouter.ai)."
+                        ),
+                    )
         emit_log("settings", "Updated .env configuration & reloaded in-memory settings", "INFO")
         return settings.update_env_file(req.updates)
 
@@ -1121,7 +1281,7 @@ def create_app(db: VaultDB | None = None) -> FastAPI:
         writer = csv.DictWriter(buf, fieldnames=fieldnames)
         writer.writeheader()
         for r in rows:
-            writer.writerow({k: r.get(k) for k in fieldnames})
+            writer.writerow({k: _csv_safe(r.get(k)) for k in fieldnames})
         return Response(
             content=buf.getvalue(),
             media_type="text/csv",

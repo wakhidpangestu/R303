@@ -23,9 +23,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 LOG = ROOT / "data" / "supervisor.log"
-PY = ROOT / ".venv" / "Scripts" / "python.exe"
-if not PY.is_file():
-    PY = Path(sys.executable)
+_VENV_CANDIDATES = (
+    ROOT / ".venv" / "Scripts" / "python.exe",
+    ROOT / ".venv" / "bin" / "python",
+)
+PY = next((p for p in _VENV_CANDIDATES if p.is_file()), Path(sys.executable))
 
 BACKOFF_START = 5
 BACKOFF_MAX = 120

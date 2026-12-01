@@ -7,7 +7,7 @@ WORKBENCH_HTML = r"""<!DOCTYPE html>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>R303 // v3.2 — Cyber Threat Intelligence &amp; 3D Network Explorer</title>
+  <title>R303 // v3.2 | R303 Anti-Judol Workbench &amp; 3D Network Explorer</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
@@ -1319,13 +1319,13 @@ WORKBENCH_HTML = r"""<!DOCTYPE html>
       <div class="rail-footer">
         <div class="rail-foot-row"><span>ARSENAL BINARIES</span><span class="ok-txt" id="foot-arsenal">12/12 READY</span></div>
         <div class="rail-foot-row"><span>SQLITE WAL VAULT</span><span class="ok-txt">ONLINE</span></div>
-        <div class="rail-foot-row"><span>OSINT COMPLIANCE</span><span class="ok-txt">PASSIVE 100%</span></div>
+        <div class="rail-foot-row"><span>OSINT MODE</span><span class="ok-txt">PASSIVE + SAFE HTTP</span></div>
       </div>
     </aside>
 
     <!-- Main Right Column -->
     <div class="main-col">
-      <!-- Top Telemetry Strip (52px) — Clickable KPI Shortcuts -->
+      <!-- Top Telemetry Strip (52px) | Clickable KPI Shortcuts -->
       <header class="top-strip">
         <div class="telemetry-pills">
           <div class="tel-pill" id="kpi-pill-vault" title="Buka seluruh URL di Threat Vault" onclick="jumpVaultPreset('ALL')">VAULT: <strong id="top-vault">0</strong></div>
@@ -1948,6 +1948,36 @@ WORKBENCH_HTML = r"""<!DOCTYPE html>
 
   <script src="/static/game3d_network.js"></script>
   <script>
+    /* ================= CSRF FETCH GUARD ================= */
+    const R303_CSRF_TOKEN = '__R303_CSRF_TOKEN__';
+    (function installCsrfFetchWrapper() {
+      const origFetch = window.fetch.bind(window);
+      window.fetch = function r303Fetch(input, init) {
+        const opts = Object.assign({}, init || {});
+        const method = String(opts.method || 'GET').toUpperCase();
+        const urlStr = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+        if (
+          (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE') &&
+          urlStr.startsWith('/api/')
+        ) {
+          const headers = new Headers(opts.headers || {});
+          if (!headers.has('X-R303-Token')) {
+            headers.set('X-R303-Token', R303_CSRF_TOKEN);
+          }
+          opts.headers = headers;
+        }
+        return origFetch(input, opts);
+      };
+    })();
+
+    async function readErrorDetail(res, fallbackMsg) {
+      try {
+        const data = await res.json();
+        if (data && typeof data.detail === 'string' && data.detail) return data.detail;
+      } catch (e) {}
+      return fallbackMsg || `HTTP ${res.status}`;
+    }
+
     /* ================= GLOBAL STATE ================= */
     let currentView = 'overview';
     let lastStats = {};
@@ -2008,13 +2038,17 @@ WORKBENCH_HTML = r"""<!DOCTYPE html>
     ];
 
     function esc(s) {
-      // SECURITY: `'` becomes the JS-inert escape `\u0027`, never the HTML entity
-      // `&#39;`. Browsers entity-decode attribute values BEFORE the JS parser runs,
-      // so `&#39;` inside onclick="fn('...')" turns back into a real quote and
-      // breaks out of the string literal — a stored-XSS vector via scraped titles.
-      return String(s ?? '').replace(/[&<>"']/g, c => ({
-        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '\\u0027'
-      }[c]));
+      // SECURITY: escape backslashes and line breaks FIRST, and map `'` to the
+      // JS-inert escape `\u0027`, never `&#39;`. Browsers entity-decode attribute
+      // values BEFORE the JS parser runs, so raw `\` or `&#39;` inside
+      // onclick="fn('...')" can break out of the string literal (stored XSS).
+      return String(s ?? '')
+        .replace(/\\/g, '\\\\')
+        .replace(/\r/g, '\\r')
+        .replace(/\n/g, '\\n')
+        .replace(/[&<>"']/g, c => ({
+          '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '\\u0027'
+        }[c]));
     }
 
     function showToast(title, msg, variant = 'ok') {
@@ -2072,7 +2106,11 @@ WORKBENCH_HTML = r"""<!DOCTYPE html>
 
       if (target === 'vault') loadVaultTable();
       if (target === 'arsenal') loadArsenalStatus();
-      if (target === 'clusters') { loadClusters(); loadNetworkGraph(); }
+      if (target === 'clusters') {
+        if (typeof window.resumeGraphLoop === 'function') window.resumeGraphLoop();
+        loadClusters();
+        loadNetworkGraph();
+      }
       if (target === 'submit') loadBatchesHistory();
       if (target === 'settings') { loadSettingsView(); loadWriteupPreview(false); loadArsenalStatus(); }
     }
@@ -2165,16 +2203,26 @@ WORKBENCH_HTML = r"""<!DOCTYPE html>
 
     async function toggleAutopilot() {
       const jRes = await fetch('/api/jobs');
+      if (!jRes.ok) {
+        showToast('JOB STATUS ERROR', await readErrorDetail(jRes, 'Gagal membaca status task.'), 'err');
+        return;
+      }
       const job = await jRes.json();
       if (job.running) {
-        await fetch('/api/autopilot/stop', { method: 'POST' });
+        const stopRes = await fetch('/api/autopilot/stop', { method: 'POST' });
+        if (!stopRes.ok) {
+          showToast('STOP FAILED', await readErrorDetail(stopRes, 'Gagal menghentikan task aktif.'), 'err');
+          return;
+        }
         showToast('STOP SIGNAL EXECUTED', 'Membatalkan task aktif secara instan (< 0.5s)...', 'warn');
       } else {
         openTerminalDrawer();
         const sRes = await fetch('/api/autopilot/start', { method: 'POST' });
-        if (sRes.ok) {
-          showToast('AUTOPILOT STARTED', 'End-to-End 5-Stage Passive OSINT & 3x Lock sedang berjalan.', 'ok');
+        if (!sRes.ok) {
+          showToast('AUTOPILOT BUSY', await readErrorDetail(sRes, 'Gagal memulai autopilot.'), 'warn');
+          return;
         }
+        showToast('AUTOPILOT STARTED', 'End-to-End 5-Stage Passive OSINT & 3x Lock sedang berjalan.', 'ok');
       }
       await pollJobs();
       pollLogs();
@@ -2188,11 +2236,10 @@ WORKBENCH_HTML = r"""<!DOCTYPE html>
         body: JSON.stringify(payload || {})
       });
       if (!res.ok) {
-        const err = await res.json();
-        showToast('TASK BUSY', err.detail || 'Engine lain sedang berjalan.', 'warn');
+        showToast('TASK BUSY', await readErrorDetail(res, 'Engine lain sedang berjalan.'), 'warn');
         return;
       }
-      showToast('ENGINE LAUNCHED', `Menjalankan '${engine}' di latar belakang — pantau Live Terminal Log.`, 'ok');
+      showToast('ENGINE LAUNCHED', `Menjalankan '${engine}' di latar belakang. Pantau Live Terminal Log.`, 'ok');
       pollJobs();
       pollLogs();
     }
@@ -2503,12 +2550,7 @@ WORKBENCH_HTML = r"""<!DOCTYPE html>
       if (!Array.isArray(newNodes) || newNodes.length === 0) return;
       if (typeof window.applyLiveGraphNodes !== 'function') return;
       try {
-        const added = window.applyLiveGraphNodes(newNodes);
-        if (added > 0 && currentView === 'clusters') {
-          // Nudge camera slightly only when nothing is selected/traced, so the
-          // view keeps following the growing edge of the graph.
-          window.__GRAPH_3D_STATE__.liveNodes = (window.__GRAPH_3D_STATE__.liveNodes || 0) + added;
-        }
+        window.applyLiveGraphNodes(newNodes);
       } catch (err) {
         console.warn('[live] failed to append nodes', err);
       }
@@ -2620,7 +2662,7 @@ WORKBENCH_HTML = r"""<!DOCTYPE html>
         showToast(
           data.running ? 'PIPELINE STARTED' : 'PIPELINE STOPPED',
           data.running
-            ? 'Discovery kontinu aktif — 3D network akan tumbuh realtime.'
+            ? 'Discovery kontinu aktif. 3D network akan tumbuh realtime.'
             : 'Orchestrator discovery dihentikan.',
           data.running ? 'ok' : 'warn'
         );
@@ -2678,7 +2720,12 @@ WORKBENCH_HTML = r"""<!DOCTYPE html>
       } catch (e) {}
     }
 
-    async function clearTerminalLogs() {      await fetch('/api/logs/clear', { method: 'POST' });
+    async function clearTerminalLogs() {
+      const res = await fetch('/api/logs/clear', { method: 'POST' });
+      if (!res.ok) {
+        showToast('CLEAR LOGS FAILED', await readErrorDetail(res, 'Gagal membersihkan log.'), 'err');
+        return;
+      }
       document.getElementById('term-body').innerHTML = '';
       document.getElementById('term-count-label').textContent = '0 events';
       const inl = document.getElementById('term-inline-latest');
@@ -2700,6 +2747,10 @@ WORKBENCH_HTML = r"""<!DOCTYPE html>
     /* ================= WORKSPACE 2: ARSENAL & TOOLS ================= */
     async function loadArsenalStatus() {
       const res = await fetch('/api/arsenal/status');
+      if (!res.ok) {
+        showToast('ARSENAL LOAD FAILED', await readErrorDetail(res, 'Gagal memuat status Arsenal.'), 'err');
+        return;
+      }
       const data = await res.json();
       arsenalTools = data.tools || [];
       document.getElementById('nav-arsenal-cnt').textContent = `${data.ready_count}/${data.total_count}`;
@@ -2960,6 +3011,10 @@ WORKBENCH_HTML = r"""<!DOCTYPE html>
       if (vaultGovEduOnly) qs.set('gov_edu_only', 'true');
 
       const res = await fetch('/api/urls?' + qs.toString());
+      if (!res.ok) {
+        showToast('VAULT LOAD FAILED', await readErrorDetail(res, 'Gagal memuat tabel Threat Vault.'), 'err');
+        return;
+      }
       const rows = await res.json();
       document.getElementById('vault-showing-pill').textContent = `${rows.length} rows`;
       document.getElementById('v-page-label').textContent = `P${vaultPage + 1}`;
@@ -3024,7 +3079,9 @@ WORKBENCH_HTML = r"""<!DOCTYPE html>
       try {
         await navigator.clipboard.writeText(txt);
         showToast('COPIED', txt, 'ok');
-      } catch (e) {}
+      } catch (e) {
+        showToast('COPY FAILED', 'Gagal menyalin ke clipboard. Tekan Ctrl+C secara manual.', 'err');
+      }
     }
 
     function closeInspector() {
@@ -3272,9 +3329,11 @@ WORKBENCH_HTML = r"""<!DOCTYPE html>
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action, canonical_keys: keys })
       });
-      if (res.ok) {
-        showToast('BULK ACTION', `Aksi '${action}' dijalankan pada ${keys.length} target.`, 'ok');
+      if (!res.ok) {
+        showToast('BULK ACTION FAILED', await readErrorDetail(res, `Gagal menjalankan aksi '${action}'.`), 'err');
+        return;
       }
+      showToast('BULK ACTION', `Aksi '${action}' dijalankan pada ${keys.length} target.`, 'ok');
       selectedVaultKeys.clear();
       pollJobs();
       loadVaultTable();
@@ -3285,6 +3344,10 @@ WORKBENCH_HTML = r"""<!DOCTYPE html>
 
     async function loadClusters() {
       const res = await fetch('/api/clusters');
+      if (!res.ok) {
+        showToast('CLUSTERS LOAD FAILED', await readErrorDetail(res, 'Gagal memuat klaster sindikat.'), 'err');
+        return;
+      }
       const data = await res.json();
       document.getElementById('nav-clusters-cnt').textContent = data.total_clusters || 0;
 
@@ -3387,6 +3450,10 @@ WORKBENCH_HTML = r"""<!DOCTYPE html>
           only_bounty_locked: onlyLocked
         })
       });
+      if (!res.ok) {
+        showToast('BATCH FAILED', await readErrorDetail(res, 'Gagal membuat batch submit.'), 'err');
+        return;
+      }
       const data = await res.json();
       startSubmitCooldown();
       if (!data.batch || !data.urls.length) {
@@ -3401,7 +3468,7 @@ WORKBENCH_HTML = r"""<!DOCTYPE html>
       activeBatch = data.batch;
       activeBatchUrls = data.urls;
       renderActiveBatch();
-      showToast('BATCH RESERVED', `Batch #${activeBatch.id} berisi ${activeBatchUrls.length} canonical URL siap disalin.`, 'ok');
+      showToast('BATCH RESERVED', `Batch #${activeBatch.id} berisi ${activeBatchUrls.length} URL siap disalin.`, 'ok');
       loadStats();
       loadBatchesHistory();
     }
@@ -3414,9 +3481,11 @@ WORKBENCH_HTML = r"""<!DOCTYPE html>
 
     function renderActiveBatch() {
       const ta = document.getElementById('sub-batch-textarea');
-      ta.value = activeBatchUrls.map(u => u.canonical_key).join('\n');
+      ta.value = activeBatchUrls
+        .map(u => /^https?:\/\//i.test(u.canonical_key) ? u.canonical_key : `https://${u.canonical_key}`)
+        .join('\n');
       document.getElementById('sub-batch-meta').textContent = activeBatch
-        ? `Batch #${activeBatch.id} // ${activeBatchUrls.length} canonical links reserved`
+        ? `Batch #${activeBatch.id} // ${activeBatchUrls.length} submission links reserved`
         : 'No active batch';
       setBatchBtnState(Boolean(activeBatch && activeBatchUrls.length));
 
@@ -3444,21 +3513,32 @@ WORKBENCH_HTML = r"""<!DOCTYPE html>
     async function copySubmitBatch() {
       const ta = document.getElementById('sub-batch-textarea');
       if (!ta.value) return;
-      try { await navigator.clipboard.writeText(ta.value); } catch (e) {}
+      try {
+        await navigator.clipboard.writeText(ta.value);
+      } catch (e) {
+        ta.focus();
+        ta.select();
+        showToast('COPY FAILED', 'Gagal menyalin otomatis ke clipboard. Tekan Ctrl+C dari kotak batch.', 'err');
+        return;
+      }
       const btn = document.getElementById('btn-sub-copy');
       btn.textContent = 'COPIED 20 LINKS';
-      showToast('COPIED 20 LINKS', '20 URL kanonik berhasil disalin ke clipboard.', 'ok');
+      showToast('COPIED 20 LINKS', '20 URL siap submit berhasil disalin ke clipboard.', 'ok');
       setTimeout(() => { btn.textContent = 'COPY 20 LINKS'; }, 1400);
     }
 
     async function markActiveBatch(st) {
       if (!activeBatch) return;
       const bid = activeBatch.id;
-      await fetch(`/api/batches/${bid}/status`, {
+      const res = await fetch(`/api/batches/${bid}/status`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ status: st })
       });
+      if (!res.ok) {
+        showToast('BATCH UPDATE FAILED', await readErrorDetail(res, `Gagal memperbarui status Batch #${bid}.`), 'err');
+        return;
+      }
       activeBatch = null;
       activeBatchUrls = [];
       renderActiveBatch();
@@ -3469,11 +3549,15 @@ WORKBENCH_HTML = r"""<!DOCTYPE html>
     }
 
     async function flagBatchItem(ckey, st) {
-      await fetch('/api/urls/status', {
+      const res = await fetch('/api/urls/status', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ canonical_key: ckey, status: st })
       });
+      if (!res.ok) {
+        showToast('STATUS UPDATE FAILED', await readErrorDetail(res, `Gagal menandai ${ckey} sebagai ${st}.`), 'err');
+        return;
+      }
       activeBatchUrls = activeBatchUrls.filter(x => x.canonical_key !== ckey);
       renderActiveBatch();
       loadStats();
@@ -3481,6 +3565,10 @@ WORKBENCH_HTML = r"""<!DOCTYPE html>
 
     async function loadBatchesHistory() {
       const res = await fetch('/api/batches');
+      if (!res.ok) {
+        showToast('BATCH HISTORY FAILED', await readErrorDetail(res, 'Gagal memuat riwayat batch.'), 'err');
+        return;
+      }
       const rows = await res.json();
       document.getElementById('sub-history-tbody').innerHTML = rows.length ? rows.map(b => `
         <tr>
@@ -3494,11 +3582,16 @@ WORKBENCH_HTML = r"""<!DOCTYPE html>
     }
 
     async function releaseHistoryBatch(bid) {
-      await fetch(`/api/batches/${bid}/status`, {
+      const res = await fetch(`/api/batches/${bid}/status`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ status: 'RELEASED' })
       });
+      if (!res.ok) {
+        showToast('RELEASE FAILED', await readErrorDetail(res, `Gagal melepas Batch #${bid}.`), 'err');
+        return;
+      }
+      showToast(`BATCH #${bid} RELEASED`, 'Batch dikembalikan ke pool VERIFIED.', 'ok');
       loadStats();
       loadBatchesHistory();
     }
@@ -3510,6 +3603,10 @@ WORKBENCH_HTML = r"""<!DOCTYPE html>
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ raw_text: raw })
       });
+      if (!res.ok) {
+        showToast('VALIDATION FAILED', await readErrorDetail(res, 'Gagal memvalidasi URL.'), 'err');
+        return;
+      }
       const d = await res.json();
       document.getElementById('val-preview-result').innerHTML = `
         <div style="display:flex;gap:8px;margin-bottom:8px;flex-wrap:wrap;">
@@ -3548,6 +3645,10 @@ WORKBENCH_HTML = r"""<!DOCTYPE html>
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ raw_text: raw, auto_verify_3x: true })
       });
+      if (!res.ok) {
+        showToast('INGEST FAILED', await readErrorDetail(res, 'Gagal menyimpan URL ke Threat Vault.'), 'err');
+        return;
+      }
       const d = await res.json();
       document.getElementById('val-preview-result').innerHTML = `<div class="pass-item ok-txt mono">Berhasil menyimpan ${d.inserted} URL baru (${d.valid} valid) &amp; menjadwalkan 3-Pass Bug-Bounty Verification!</div>`;
       showToast('INGESTED TO VAULT', `${d.inserted} URL baru disimpan ke Threat Vault.`, 'ok');
@@ -3558,6 +3659,10 @@ WORKBENCH_HTML = r"""<!DOCTYPE html>
     /* ================= WORKSPACE 6: SETTINGS & WRITE-UP ================= */
     async function loadSettingsView() {
       const res = await fetch('/api/settings');
+      if (!res.ok) {
+        showToast('SETTINGS LOAD FAILED', await readErrorDetail(res, 'Gagal memuat konfigurasi.'), 'err');
+        return;
+      }
       const cfg = await res.json();
       document.getElementById('cfg-ds-key').value = cfg.deepseek_api_key_masked || '';
       document.getElementById('cfg-ds-url').value = cfg.deepseek_base_url || '';
@@ -3582,6 +3687,12 @@ WORKBENCH_HTML = r"""<!DOCTYPE html>
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ updates: payload })
       });
+      if (!res.ok) {
+        const errMsg = await readErrorDetail(res, 'Gagal menyimpan konfigurasi .env.');
+        document.getElementById('cfg-status-msg').innerHTML = `<div class="pass-item mono" style="border-color:var(--crimson-border);color:var(--crimson);">ERROR // ${esc(errMsg)}</div>`;
+        showToast('SETTINGS REJECTED', errMsg, 'err');
+        return;
+      }
       await res.json();
       document.getElementById('cfg-status-msg').innerHTML = `<div class="pass-item ok-txt mono">PASS // Konfigurasi .env berhasil disimpan &amp; dimuat ulang di memori.</div>`;
       showToast('SETTINGS SAVED', 'Konfigurasi .env berhasil diperbarui.', 'ok');
@@ -3592,6 +3703,12 @@ WORKBENCH_HTML = r"""<!DOCTYPE html>
       const msgEl = document.getElementById('cfg-status-msg');
       msgEl.innerHTML = `<div class="pass-item mono sec-sub">Menguji Second-Opinion Verifier (Deep DOM + Cloud LLM)...</div>`;
       const res = await fetch('/api/settings/test-ai', { method: 'POST' });
+      if (!res.ok) {
+        const errMsg = await readErrorDetail(res, 'Gagal menguji Second-Opinion Verifier.');
+        msgEl.innerHTML = `<div class="pass-item mono" style="border-color:var(--crimson-border);color:var(--crimson);">ERROR // ${esc(errMsg)}</div>`;
+        showToast('VERIFIER TEST FAILED', errMsg, 'err');
+        return;
+      }
       const data = await res.json();
       msgEl.innerHTML = `
         <div class="pass-item" style="border-color:var(--accent-border);">
@@ -3607,16 +3724,25 @@ WORKBENCH_HTML = r"""<!DOCTYPE html>
 
     async function loadWriteupPreview(regen) {
       const res = await fetch('/api/writeup/preview' + (regen ? '?regen=1' : ''));
+      if (!res.ok) {
+        showToast('WRITE-UP FAILED', await readErrorDetail(res, 'Gagal memuat preview Write-Up.'), 'err');
+        return;
+      }
       const data = await res.json();
       document.getElementById('writeup-preview-box').value = data.markdown || '';
       if (regen) showToast('WRITE-UP REGENERATED', 'Laporan Markdown berhasil diperbarui dari data Vault terbaru.', 'ok');
     }
 
     async function copyWriteupMarkdown() {
-      const val = document.getElementById('writeup-preview-box').value;
-      if (val) {
-        try { await navigator.clipboard.writeText(val); } catch (e) {}
+      const box = document.getElementById('writeup-preview-box');
+      const val = box ? box.value : '';
+      if (!val) return;
+      try {
+        await navigator.clipboard.writeText(val);
         showToast('MARKDOWN COPIED', 'Laporan Write-Up berhasil disalin ke clipboard.', 'ok');
+      } catch (e) {
+        if (box) { box.focus(); box.select(); }
+        showToast('COPY FAILED', 'Gagal menyalin Markdown ke clipboard. Tekan Ctrl+C dari kotak preview.', 'err');
       }
     }
 

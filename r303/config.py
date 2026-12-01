@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import os
 import shutil
 import subprocess
@@ -12,12 +11,18 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from dotenv import dotenv_values, load_dotenv
 
 
 def ensure_windows_utf8_and_proactor() -> None:
-    """Enforce UTF-8 stdio and WindowsProactorEventLoopPolicy so Playwright/subprocesses/emojis never crash."""
+    """Enforce UTF-8 stdio so Playwright/subprocesses/emojis never crash on Windows.
+
+    Python 3.8+ already uses ProactorEventLoop by default on Windows, so we avoid
+    calling the deprecated ``asyncio.get_event_loop_policy()`` /
+    ``WindowsProactorEventLoopPolicy`` APIs.
+    """
     os.environ.setdefault("PYTHONUTF8", "1")
     os.environ.setdefault("PYTHONIOENCODING", "utf-8")
     for stream_name in ("stdout", "stderr"):
@@ -28,12 +33,6 @@ def ensure_windows_utf8_and_proactor() -> None:
                 reconf(encoding="utf-8", errors="replace")
             except Exception:
                 pass
-    if sys.platform == "win32":
-        try:
-            if not isinstance(asyncio.get_event_loop_policy(), asyncio.WindowsProactorEventLoopPolicy):
-                asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
-        except Exception:
-            pass
 
 
 ensure_windows_utf8_and_proactor()
@@ -41,7 +40,39 @@ ensure_windows_utf8_and_proactor()
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(PROJECT_ROOT / ".env", override=False)
 
-DEFAULT_GO_BIN_DIR = Path(r"C:\Users\wakhidpangestu\go\bin")
+DEFAULT_GO_BIN_DIR = Path.home() / "go" / "bin"
+
+DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com/v1"
+ALLOWED_LLM_BASE_HOSTS: frozenset[str] = frozenset({
+    "api.deepseek.com",
+    "api.openai.com",
+    "generativelanguage.googleapis.com",
+    "openrouter.ai",
+})
+
+
+def is_allowed_llm_base_url(url: str) -> bool:
+    """Allow only HTTPS endpoints on explicitly allowlisted LLM API hosts."""
+    raw = (url or "").strip()
+    if not raw:
+        return False
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return False
+    if parts.scheme.lower() != "https":
+        return False
+    if parts.username is not None or parts.password is not None:
+        return False
+    if parts.port not in (None, 443):
+        return False
+    host = (parts.hostname or "").strip().lower().rstrip(".")
+    return host in ALLOWED_LLM_BASE_HOSTS
+
+
+def _resolve_deepseek_base_url() -> str:
+    raw = os.getenv("DEEPSEEK_BASE_URL", DEFAULT_DEEPSEEK_BASE_URL).strip() or DEFAULT_DEEPSEEK_BASE_URL
+    return raw if is_allowed_llm_base_url(raw) else DEFAULT_DEEPSEEK_BASE_URL
 
 
 def utf8_subprocess_env() -> dict[str, str]:
@@ -205,11 +236,13 @@ def _resolve_path(env_key: str, default: Path) -> Path:
 
 
 def resolve_binary(name: str, go_bin_dir: Path | None = None, allow_path_fallback: bool = True) -> str | None:
-    """Resolve an external CLI binary cleanly, avoiding Python httpx collision."""
+    """Resolve an external CLI binary cleanly, preferring GO_BIN_DIR with shutil.which fallback."""
     search_dir = go_bin_dir or _resolve_path("GO_BIN_DIR", DEFAULT_GO_BIN_DIR)
-    candidates = [name]
-    if os.name == "nt" and not name.lower().endswith(".exe"):
-        candidates.insert(0, f"{name}.exe")
+    base_name = name[:-4] if name.lower().endswith(".exe") else name
+    if os.name == "nt":
+        candidates = [f"{base_name}.exe", base_name]
+    else:
+        candidates = [base_name]
 
     for candidate in candidates:
         full = search_dir / candidate
@@ -249,9 +282,7 @@ class Settings:
     gemini_api_key: str = field(default_factory=lambda: os.getenv("GEMINI_API_KEY", "").strip())
     gemini_model: str = field(default_factory=lambda: os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash")
     deepseek_api_key: str = field(default_factory=lambda: os.getenv("DEEPSEEK_API_KEY", "").strip())
-    deepseek_base_url: str = field(
-        default_factory=lambda: os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1").strip() or "https://api.deepseek.com/v1"
-    )
+    deepseek_base_url: str = field(default_factory=_resolve_deepseek_base_url)
     deepseek_model: str = field(default_factory=lambda: os.getenv("DEEPSEEK_MODEL", "deepseek-chat").strip() or "deepseek-chat")
     urlscan_api_key: str = field(default_factory=lambda: os.getenv("URLSCAN_API_KEY", "").strip())
     certstream_ws_url: str = field(
@@ -266,11 +297,10 @@ class Settings:
 
     @property
     def pd_httpx_bin(self) -> str | None:
-        for candidate in ("pd-httpx.exe", "pd-httpx"):
-            resolved = resolve_binary(candidate, self.go_bin_dir, allow_path_fallback=(candidate == "pd-httpx"))
-            if resolved:
-                return resolved
-        # Fallback to Go httpx.exe in GO_BIN_DIR only (never Python Scripts/httpx.exe)
+        resolved = resolve_binary("pd-httpx", self.go_bin_dir, allow_path_fallback=True)
+        if resolved:
+            return resolved
+        # Fallback to Go httpx in GO_BIN_DIR only (never Python Scripts/httpx.exe)
         go_httpx = self.go_bin_dir / ("httpx.exe" if os.name == "nt" else "httpx")
         if go_httpx.is_file():
             return str(go_httpx)
@@ -311,7 +341,7 @@ class Settings:
         self.gemini_api_key = os.getenv("GEMINI_API_KEY", "").strip()
         self.gemini_model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
         self.deepseek_api_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
-        self.deepseek_base_url = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1").strip() or "https://api.deepseek.com/v1"
+        self.deepseek_base_url = _resolve_deepseek_base_url()
         self.deepseek_model = os.getenv("DEEPSEEK_MODEL", "deepseek-chat").strip() or "deepseek-chat"
         self.urlscan_api_key = os.getenv("URLSCAN_API_KEY", "").strip()
 
@@ -346,7 +376,12 @@ class Settings:
             "URLSCAN_API_KEY",
         }
         env_file = self.project_root / ".env"
-        current = dict(dotenv_values(env_file)) if env_file.is_file() else {}
+        raw_current = dotenv_values(env_file) if env_file.is_file() else {}
+        current: dict[str, str] = {
+            k: ("" if val is None else str(val))
+            for k, val in raw_current.items()
+            if k
+        }
 
         for k, v in updates.items():
             if k not in allowed_keys or v is None:
@@ -355,10 +390,16 @@ class Settings:
             # Ignore masked placeholders echoed back unchanged from UI
             if "****" in clean_v:
                 continue
+            if k == "DEEPSEEK_BASE_URL" and clean_v:
+                if not is_allowed_llm_base_url(clean_v):
+                    allowed_list = ", ".join(sorted(ALLOWED_LLM_BASE_HOSTS))
+                    raise ValueError(
+                        f"Disallowed DEEPSEEK_BASE_URL {clean_v!r}: must use HTTPS on an allowlisted host ({allowed_list})"
+                    )
             current[k] = clean_v
             os.environ[k] = clean_v
 
-        lines = [f"{k}={val}" for k, val in current.items() if k]
+        lines = [f"{k}={'' if val is None else val}" for k, val in current.items() if k]
         env_file.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
         self.reload_from_env()
         return self.get_public_view()

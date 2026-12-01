@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict, deque
 import concurrent.futures
 import json
 import logging
 import os
 import socket
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -26,6 +28,8 @@ ensure_windows_utf8_and_proactor()
 logger = logging.getLogger(__name__)
 
 PUBLIC_CERTSTREAM_FALLBACK = "wss://certstream.calidog.io/"
+MAX_SESSION_SEEN = 50_000
+MAX_MATCHED_DOMAINS = 50_000
 
 
 def _write_local_certstream_config(config_path: Path) -> None:
@@ -148,6 +152,10 @@ def run_crtsh_recent(db: VaultDB, patterns: list[str] | None = None, limit: int 
         "%togel%",
         "%linkalternatif%",
         "%danakaget%",
+        "%pinjol%",
+        "%danakilat%",
+        "%pinjamanonline%",
+        "%caircepat%",
     ]
     run_id = db.start_run("certstream_crtsh", notes=f"patterns={len(query_patterns)}")
     candidates: list[dict[str, Any]] = []
@@ -183,76 +191,133 @@ def run_crtsh_recent(db: VaultDB, patterns: list[str] | None = None, limit: int 
     }
 
 
+async def _sleep_with_stop(delay: float, stop_event: threading.Event | None) -> bool:
+    """Sleep up to `delay` seconds in short increments, returning True if stop_event fired."""
+    end = time.monotonic() + max(0.0, delay)
+    while True:
+        if stop_event and stop_event.is_set():
+            return True
+        rem = end - time.monotonic()
+        if rem <= 0:
+            return False
+        await asyncio.sleep(min(0.5, rem))
+
+
 async def _consume_certstream(
     ws_url: str,
     db: VaultDB | None,
     seconds: float,
     min_score: int = 26,
     ingest: bool = True,
+    stop_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     deadline = time.monotonic() + seconds if seconds > 0 else None
     found_total = 0
     inserted_total = 0
     certs_inspected = 0
-    seen_session: set[str] = set()
+    seen_session: OrderedDict[str, None] = OrderedDict()
     sample_certs: list[str] = []
-    matched_domains: list[str] = []
+    matched_domains: deque[str] = deque(maxlen=MAX_MATCHED_DOMAINS)
     batch_buffer: list[dict[str, Any]] = []
 
-    open_to = min(3.5, max(1.5, seconds * 0.5))
-    async with websockets.connect(ws_url, ping_interval=15, ping_timeout=15, open_timeout=open_to) as ws:
-        emit_log("certstream", f"Connected to live CT stream: {ws_url}", "INFO")
-        while True:
-            rem = (deadline - time.monotonic()) if deadline else 5.0
-            if deadline and rem <= 0:
+    open_to = 5.0 if seconds <= 0 else min(3.5, max(1.5, seconds * 0.5))
+    backoff = 1.0
+    ever_connected = False
+
+    while True:
+        if stop_event and stop_event.is_set():
+            break
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+
+        try:
+            async with websockets.connect(ws_url, ping_interval=15, ping_timeout=15, open_timeout=open_to) as ws:
+                ever_connected = True
+                backoff = 1.0
+                emit_log("certstream", f"Connected to live CT stream: {ws_url}", "INFO")
+                while True:
+                    if stop_event and stop_event.is_set():
+                        break
+                    rem = (deadline - time.monotonic()) if deadline else 5.0
+                    if deadline is not None and rem <= 0:
+                        break
+                    try:
+                        raw_msg = await asyncio.wait_for(ws.recv(), timeout=min(1.5, max(0.25, rem)))
+                    except asyncio.TimeoutError:
+                        continue
+
+                    try:
+                        payload = json.loads(raw_msg)
+                    except json.JSONDecodeError:
+                        continue
+
+                    domains = _extract_domains_from_cert_msg(payload)
+                    if domains:
+                        certs_inspected += 1
+                        if len(sample_certs) < 10:
+                            sample_certs.append(domains[0].lstrip("*."))
+
+                    for raw_domain in domains:
+                        cleaned = raw_domain.strip().lstrip("*.")
+                        norm = canonicalize_url(cleaned)
+                        if not norm or norm.canonical_key in seen_session:
+                            continue
+                        if is_allowlisted(norm.host, norm.root_domain, norm.path):
+                            continue
+                        dscore = score_domain(norm.host, norm.path, norm.root_domain)
+                        if dscore.score < min_score or dscore.category in ("SAFE", "UNKNOWN"):
+                            continue
+
+                        seen_session[norm.canonical_key] = None
+                        if len(seen_session) > MAX_SESSION_SEEN:
+                            seen_session.popitem(last=False)
+                        found_total += 1
+                        matched_domains.append(norm.canonical_key)
+                        emit_log(
+                            "certstream",
+                            f"[CT HIT] {norm.canonical_key} ({dscore.category} score={dscore.score})",
+                            "HIT",
+                        )
+                        batch_buffer.append({
+                            "raw_url": norm.canonical_key,
+                            "normalized": norm,
+                            "source": "certstream",
+                            "category": dscore.category,
+                            "heuristic_score": dscore.score,
+                            "evidence_snippet": f"ct_terms={','.join(dscore.matched_terms)}",
+                        })
+                        if ingest and db is not None and len(batch_buffer) >= 10:
+                            _, ins = db.upsert_candidates(batch_buffer)
+                            inserted_total += ins
+                            batch_buffer.clear()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if ingest and db is not None and batch_buffer:
+                _, ins = db.upsert_candidates(batch_buffer)
+                inserted_total += ins
+                batch_buffer.clear()
+            if stop_event and stop_event.is_set():
                 break
-            try:
-                raw_msg = await asyncio.wait_for(ws.recv(), timeout=min(1.5, max(0.25, rem)))
-            except asyncio.TimeoutError:
-                continue
+            # In short bounded bursts where the initial connect fails immediately, let caller try fallback WS
+            if deadline is not None and not ever_connected and seconds <= 10.0:
+                raise
+            if deadline is not None:
+                rem_after = deadline - time.monotonic()
+                if rem_after <= 0.5:
+                    break
+                wait_sec = min(backoff, rem_after)
+            else:
+                wait_sec = backoff
+            logger.warning("CertStream WS %s disconnected (%s); reconnecting in %.1fs", ws_url, exc, wait_sec)
+            emit_log("certstream", f"WS disconnected ({type(exc).__name__}); reconnecting in {wait_sec:.1f}s", "WARN")
+            if await _sleep_with_stop(wait_sec, stop_event):
+                break
+            backoff = min(backoff * 2.0, 60.0)
+            continue
 
-            try:
-                payload = json.loads(raw_msg)
-            except json.JSONDecodeError:
-                continue
-
-            domains = _extract_domains_from_cert_msg(payload)
-            if domains:
-                certs_inspected += 1
-                if len(sample_certs) < 10:
-                    sample_certs.append(domains[0].lstrip("*."))
-
-            for raw_domain in domains:
-                cleaned = raw_domain.strip().lstrip("*.")
-                norm = canonicalize_url(cleaned)
-                if not norm or norm.canonical_key in seen_session:
-                    continue
-                if is_allowlisted(norm.host, norm.root_domain, norm.path):
-                    continue
-                dscore = score_domain(norm.host, norm.path, norm.root_domain)
-                if dscore.score < min_score or dscore.category in ("SAFE", "UNKNOWN"):
-                    continue
-
-                seen_session.add(norm.canonical_key)
-                found_total += 1
-                matched_domains.append(norm.canonical_key)
-                emit_log(
-                    "certstream",
-                    f"[CT HIT] {norm.canonical_key} ({dscore.category} score={dscore.score})",
-                    "HIT",
-                )
-                batch_buffer.append({
-                    "raw_url": norm.canonical_key,
-                    "normalized": norm,
-                    "source": "certstream",
-                    "category": dscore.category,
-                    "heuristic_score": dscore.score,
-                    "evidence_snippet": f"ct_terms={','.join(dscore.matched_terms)}",
-                })
-                if ingest and db is not None and len(batch_buffer) >= 10:
-                    _, ins = db.upsert_candidates(batch_buffer)
-                    inserted_total += ins
-                    batch_buffer.clear()
+        # Exited inner loop normally (stop_event or deadline reached)
+        break
 
     if ingest and db is not None and batch_buffer:
         _, ins = db.upsert_candidates(batch_buffer)
@@ -264,7 +329,7 @@ async def _consume_certstream(
         "sample_live_certs": sample_certs,
         "found": found_total,
         "inserted": inserted_total,
-        "matched_domains": matched_domains,
+        "matched_domains": list(matched_domains),
     }
 
 
@@ -388,6 +453,7 @@ def run_certstream_hunter(
     minutes: float = 5.0,
     spawn_local: bool = False,
     ws_url: str | None = None,
+    stop_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Listen to real-time CertStream CT logs; falls back to concurrent crt.sh recent mode if WS is unavailable."""
     run_id = db.start_run("certstream_hunter", notes=f"minutes={minutes}, spawn_local={spawn_local}")
@@ -418,9 +484,19 @@ def run_certstream_hunter(
 
         sec_budget = max(5.0, minutes * 60.0) if minutes > 0 else 0.0
         for candidate_ws in urls_to_try:
+            if stop_event and stop_event.is_set():
+                break
             try:
-                ws_out = asyncio.run(_consume_certstream(candidate_ws, db, seconds=sec_budget, ingest=True))
-                if ws_out["found"] > 0 or ws_out["certs_inspected"] > 0:
+                ws_out = asyncio.run(
+                    _consume_certstream(
+                        candidate_ws,
+                        db,
+                        seconds=sec_budget,
+                        ingest=True,
+                        stop_event=stop_event,
+                    )
+                )
+                if ws_out["found"] > 0 or ws_out["certs_inspected"] > 0 or (stop_event and stop_event.is_set()):
                     db.finish_run(run_id, ws_out["found"], ws_out["inserted"], notes=f"ws={candidate_ws}")
                     return {"found": ws_out["found"], "inserted": ws_out["inserted"], "domains": ws_out["matched_domains"][:40]}
             except Exception as exc:

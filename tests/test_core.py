@@ -623,20 +623,28 @@ def test_autosubmit_restart_restores_payloads_without_leaking_rows(tmp_path: Pat
 
     asyncio.run(run_once())
 
-    # After stop() every reserved row is back in the pool (VERIFIED + batch_id NULL).
+    # Default stop() keeps already-exported MANUAL batches reserved so they are not duplicated.
     with db._connect() as conn:
         still_reserved = conn.execute(
+            "SELECT COUNT(*) FROM urls WHERE batch_id IS NOT NULL AND status = 'VERIFIED'"
+        ).fetchone()[0]
+    assert still_reserved == 12, "default stop() must keep exported MANUAL batches reserved"
+
+    # Explicit stop(release_manual=True) returns every reserved row back to the pool.
+    asyncio.run(second.stop(release_manual=True))
+    with db._connect() as conn:
+        still_reserved_after = conn.execute(
             "SELECT COUNT(*) FROM urls WHERE batch_id IS NOT NULL AND status = 'VERIFIED'"
         ).fetchone()[0]
         available = conn.execute(
             "SELECT COUNT(*) FROM urls WHERE status = 'VERIFIED' AND batch_id IS NULL"
         ).fetchone()[0]
-    assert still_reserved == 0, "stop() must not leak reserved rows"
+    assert still_reserved_after == 0, "stop(release_manual=True) must release reserved rows"
     assert available == 12, f"all 12 verified links must return to the pool, got {available}"
 
 
 def test_autosubmit_stop_releases_parked_manual_and_failed_payloads(tmp_path: Path) -> None:
-    """BUG #3: only QUEUED payloads were released, so stop() after parking leaked every link at STAGED."""
+    """BUG #3 + Audit #2: exported MANUAL batches stay reserved on default stop(), release on explicit release_manual=True, and FAILED payloads always release."""
     import asyncio
 
     from r303.autosubmitter import AutosubmitController
@@ -659,16 +667,25 @@ def test_autosubmit_stop_releases_parked_manual_and_failed_payloads(tmp_path: Pa
     stopped = asyncio.run(park())
     assert stopped["running"] is False
 
-    # Parking must NOT have mutated urls.status (the old bug wrote 'STAGED').
+    # Parking must NOT have mutated urls.status (the old bug wrote 'STAGED'), and default stop()
+    # preserves already-exported MANUAL batches to prevent duplicate manual submissions.
     with db._connect() as conn:
         staged = conn.execute("SELECT COUNT(*) FROM urls WHERE status = 'STAGED'").fetchone()[0]
-        stranded = conn.execute(
+        reserved_manual = conn.execute(
             "SELECT COUNT(*) FROM urls WHERE batch_id IS NOT NULL AND status = 'VERIFIED'"
         ).fetchone()[0]
         verified = conn.execute("SELECT COUNT(*) FROM urls WHERE status = 'VERIFIED'").fetchone()[0]
     assert staged == 0, "parking must never write urls.status='STAGED' (it strands links outside the pool)"
-    assert stranded == 0, "stop() must release parked/manual/failed payloads too"
-    assert verified == 8, f"all links must return to the verified pool, got {verified}"
+    assert reserved_manual == 8, "default stop() must not re-queue exported MANUAL batches"
+    assert verified == 8, f"all links must stay VERIFIED, got {verified}"
+
+    # Explicit release_manual=True releases the exported manual batch back to the pool.
+    asyncio.run(ctrl.stop(release_manual=True))
+    with db._connect() as conn:
+        stranded = conn.execute(
+            "SELECT COUNT(*) FROM urls WHERE batch_id IS NOT NULL AND status = 'VERIFIED'"
+        ).fetchone()[0]
+    assert stranded == 0, "stop(release_manual=True) must release exported manual payloads"
 
     # Also covers FAILED: a payload that failed twice is still non-terminal work until released.
     payload = ctrl._reserve_next_payload()

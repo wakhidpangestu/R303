@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 
 from r303.db import VaultDB
 from r303.engines.blocklist_discovery import run_blocklist_discovery
+from r303.engines.feed_harvester import run_feed_harvester
 from r303.engines.path_surface import run_path_surface
 from r303.telemetry import emit_log
 
@@ -64,7 +65,8 @@ class PipelineState:
 
 STATE = PipelineState()
 _TASK: asyncio.Task | None = None
-_STOP = asyncio.Event()
+_STOP: asyncio.Event | None = None
+_LOOP: asyncio.AbstractEventLoop | None = None
 
 # Each path_surface round expands up to 45 hosts (~25 entries each). Ten rounds per cycle
 # keeps a cycle to a few minutes so promotion and batch restock stay responsive.
@@ -114,16 +116,16 @@ async def _refresh_state(db: VaultDB) -> None:
         pass
 
 
-async def _stats_ticker(db: VaultDB) -> None:
-    while not _STOP.is_set():
+async def _stats_ticker(db: VaultDB, stop_event: asyncio.Event) -> None:
+    while not stop_event.is_set():
         await _refresh_state(db)
         try:
-            await asyncio.wait_for(_STOP.wait(), timeout=5.0)
+            await asyncio.wait_for(stop_event.wait(), timeout=5.0)
         except asyncio.TimeoutError:
             pass
 
 
-async def _cycle(db: VaultDB) -> None:
+async def _cycle(db: VaultDB, stop_event: asyncio.Event) -> None:
     STATE.cycle += 1
     await _refresh_state(db)
 
@@ -136,12 +138,12 @@ async def _cycle(db: VaultDB) -> None:
         # and ~280 live gambling portals. Mining several chunks per cycle keeps host discovery
         # ahead of page expansion instead of letting the surface stage starve.
         for _ in range(MINE_CHUNKS_PER_CYCLE):
-            if _STOP.is_set():
+            if stop_event.is_set():
                 break
             await _run_stage(
                 "blocklist",
                 lambda: run_blocklist_discovery(
-                    db, batch=2400, rounds=1, min_score=40, stop_event=_STOP
+                    db, batch=2400, rounds=1, min_score=40, stop_event=stop_event
                 ),
             )
 
@@ -149,14 +151,23 @@ async def _cycle(db: VaultDB) -> None:
         # ~25 entries per host, so this stage dominates while live hosts remain. Bounded so
         # the cycle can finish and the promotion/restock stages below actually run.
         rounds = 0
-        while not _STOP.is_set() and rounds < SURFACE_ROUNDS_PER_CYCLE:
+        while not stop_event.is_set() and rounds < SURFACE_ROUNDS_PER_CYCLE:
             rounds += 1
             await _run_stage(
                 "path_surface",
-                lambda: run_path_surface(db, limit=45, stop_event=_STOP),
+                lambda: run_path_surface(db, limit=45, stop_event=stop_event),
             )
 
-    await asyncio.gather(_mine(), _expand())
+    async def _feeds() -> None:
+        # Lightweight multi-category sweep (PHISHING_ID, PINJOL_ILEGAL, JUDOL) from URLScan/crt.sh/feeds
+        if stop_event.is_set():
+            return
+        await _run_stage(
+            "feeds_multi",
+            lambda: asyncio.to_thread(run_feed_harvester, db, limit=60, fast_mode=True),
+        )
+
+    await asyncio.gather(_mine(), _expand(), _feeds())
 
     # Stage 3: convert already-proven rows into submit-ready entries. The verify queue is
     # capped at a handful of targets per run, so without this thousands of rows that already
@@ -172,10 +183,12 @@ async def _cycle(db: VaultDB) -> None:
     except Exception as exc:
         emit_log("pipeline", f"promotion failed: {type(exc).__name__}: {exc}", "WARN")
 
-    # Stage 4: restock the submit queue so a batch is always ready.
+    # Stage 4: restock the submit queue so a batch is always ready (off event loop).
     try:
-        pending = db.count_pending_batches()
-        if pending < 8:
+        def _restock() -> int:
+            pending = db.count_pending_batches()
+            if pending >= 8:
+                return 0
             made = 0
             for _ in range(8 - pending):
                 res = db.create_batch(size=20, tier=1, notes="pipeline restock")
@@ -183,24 +196,27 @@ async def _cycle(db: VaultDB) -> None:
                     break
                 db.mark_batch_status(int(res["batch"]["id"]), "PENDING")
                 made += 1
-            if made:
-                emit_log("pipeline", f"restocked {made} submit batch(es)", "LOCK")
+            return made
+
+        made = await asyncio.to_thread(_restock)
+        if made:
+            emit_log("pipeline", f"restocked {made} submit batch(es)", "LOCK")
     except Exception as exc:
         emit_log("pipeline", f"restock failed: {type(exc).__name__}: {exc}", "WARN")
 
     await _refresh_state(db)
 
 
-async def _loop() -> None:
+async def _loop(stop_event: asyncio.Event) -> None:
     db = VaultDB()
     STATE.running = True
     STATE.started_at = time.time()
     emit_log("pipeline", "Continuous discovery pipeline started", "LOCK")
     # Keep the dashboard counters truthful throughout a long cycle, not just at its end.
-    ticker = asyncio.get_running_loop().create_task(_stats_ticker(db))
+    ticker = asyncio.get_running_loop().create_task(_stats_ticker(db, stop_event))
     try:
-        while not _STOP.is_set():
-            await _cycle(db)
+        while not stop_event.is_set():
+            await _cycle(db, stop_event)
             emit_log(
                 "pipeline",
                 f"cycle {STATE.cycle} done: vault={STATE.vault_total} "
@@ -209,39 +225,77 @@ async def _loop() -> None:
             )
             # Nudge the next cycle; short wait keeps a human stop responsive.
             try:
-                await asyncio.wait_for(_STOP.wait(), timeout=2.0)
+                await asyncio.wait_for(stop_event.wait(), timeout=2.0)
             except asyncio.TimeoutError:
                 pass
     finally:
         ticker.cancel()
+        try:
+            await ticker
+        except (asyncio.CancelledError, Exception):
+            pass
         STATE.running = False
         emit_log("pipeline", "Continuous discovery pipeline stopped", "WARN")
 
 
 def start() -> dict:
-    global _TASK
+    global _TASK, _STOP, _LOOP
     if _TASK is not None and not _TASK.done():
         return STATE.as_dict()
-    _STOP.clear()
+    loop = asyncio.get_running_loop()
+    stop_event = asyncio.Event()
+    _LOOP = loop
+    _STOP = stop_event
     # Mark running before the task is scheduled so callers never observe a false
     # "not running" immediately after a successful start.
     STATE.running = True
     STATE.started_at = time.time()
-    _TASK = asyncio.get_running_loop().create_task(_loop())
+    _TASK = loop.create_task(_loop(stop_event))
     return STATE.as_dict()
 
 
 async def stop() -> dict:
-    global _TASK
-    _STOP.set()
+    global _TASK, _STOP, _LOOP
     task = _TASK
+    stop_event = _STOP
+    task_loop = _LOOP
     _TASK = None
-    if task and not task.done():
-        task.cancel()
-        try:
-            await task
-        except (asyncio.CancelledError, Exception):
-            pass
+    _STOP = None
+    _LOOP = None
+
+    try:
+        current_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        current_loop = None
+
+    if task_loop is not None and task_loop is not current_loop and not task_loop.is_closed():
+        # Signal and cancel safely on the loop that owns the pipeline task; never await across loops.
+        if stop_event is not None:
+            task_loop.call_soon_threadsafe(stop_event.set)
+        if task is not None and not task.done():
+            async def _cancel_and_drain() -> None:
+                if not task.done():
+                    task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):
+                    pass
+
+            fut = asyncio.run_coroutine_threadsafe(_cancel_and_drain(), task_loop)
+            try:
+                await asyncio.to_thread(fut.result, 5.0)
+            except Exception:
+                pass
+    else:
+        if stop_event is not None:
+            stop_event.set()
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+
     STATE.running = False
     return STATE.as_dict()
 

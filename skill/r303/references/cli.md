@@ -1,4 +1,4 @@
-# Running R303 — commands and invocation
+# Running R303: commands and invocation
 
 ## How to invoke it
 
@@ -65,7 +65,7 @@ on a machine already saturated with queued hosts. Early on it is faster because 
 empty; later it settles. Per-stage rates are in `measurements.md`.
 
 ### `serve`
-Dashboard **and** pipeline in one process. This is what `START.bat` runs.
+Dashboard **and** pipeline in one process. `START.bat` launches `scripts/supervise.py --with-dashboard`, which runs `python -m r303 serve` under automatic restart supervision.
 
 ### `dashboard`
 Dashboard only, no pipeline. `--host 127.0.0.1 --port 8787`.
@@ -79,7 +79,7 @@ Three-stage verification for `CANDIDATE` rows.
 ### `verify-3x`
 Multi-pass lock to `BOUNTY_LOCKED_3X`. `--limit 80 --jitter 1.0`
 
-"3x" is two network probes plus one re-score — temporal stability, not three independent
+"3x" is two network probes plus one re-score: temporal stability, not three independent
 fetches.
 
 ### `reverify-all`
@@ -120,7 +120,7 @@ Evidence Markdown report. `--out data/writeup_report.md`
 
 ## Submission
 
-### `dayh` — the canonical path
+### `dayh`: the canonical path
 Drain verified entries into posts every 3 seconds.
 
 | Flag | Default | Meaning |

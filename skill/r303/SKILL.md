@@ -25,7 +25,7 @@ network view, and an always-on discovery pipeline.
 design decision below exists to maximise verified links per hour and to avoid spending a
 submit slot on an entry that will be rejected.
 
-## How to run it — read this before any command
+## How to run it: read this before any command
 
 **`r303` is usually NOT on PATH.** If you type `r303 ...` it will probably fail with
 "not recognized". Always invoke through the project's virtualenv:
@@ -82,8 +82,8 @@ blocklist Komdigi (1.89M adjudicated domains)
 1. **Never fabricate a path.** Every candidate must come from an `href` the site itself
    publishes. Brute-forcing invented paths is fabrication and gets entries rejected.
 2. **Respect `robots.txt`.** The surface expander already does; do not bypass it.
-3. **Do not defeat anti-bot protections.** `solve_cloudflare` is off by default. If a page
-   challenges, park it for a human — do not force it.
+3. **Do not defeat anti-bot protections.** `use_stealth=False` and `solve_cloudflare=False`
+   are off by default. If a page challenges, park it for a human; do not force it.
 4. **Never spend a slot on a weak page.** `privacy-policy`, `login`, `register`, `/lang/id`
    score high automatically (the footer carries gambling keywords) but a human reviewer
    rejects them. The quality gate exists for this; do not bypass it.
@@ -102,9 +102,9 @@ blocklist Komdigi (1.89M adjudicated domains)
 ```
 
 `dayh` is the **canonical submission path** (it drains the queue into posts of 20 and
-enforces the 3 s gap). `export-batch` is for inspection only — it reserves a single batch.
+enforces the 3 s gap). `export-batch` is for inspection only (it reserves a single batch).
 `dayh` is **dry-run by default** and writes paste-ready files under
-`data/exports/dayh_queue/`. It only POSTs when a form contract and session cookie are
+`data/exports/autosubmit_queue/`. It only POSTs when a form contract and session cookie are
 present in `.env` *and* `--live` is passed.
 
 ## Reporting results

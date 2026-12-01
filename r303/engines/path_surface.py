@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import re
 from dataclasses import dataclass, field
 from urllib.parse import urljoin, urlsplit
@@ -28,9 +29,12 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 
 from r303.db import VaultDB
-from r303.lexicon import score_page
+from r303.lexicon import is_allowlisted, score_page
 from r303.normalize import canonicalize_url
+from r303.ssrf import SSRFBlockedError, safe_async_get
 from r303.telemetry import emit_log
+
+logger = logging.getLogger(__name__)
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
@@ -94,9 +98,11 @@ def _clean_candidate(raw: str, host: str) -> str | None:
 
 async def _fetch_robots(client: httpx.AsyncClient, host: str) -> str:
     try:
-        r = await client.get(f"https://{host}/robots.txt", timeout=6.0)
+        r = await safe_async_get(client, f"https://{host}/robots.txt", timeout=6.0)
         if r.status_code == 200 and len(r.text) < 20000:
             return r.text
+    except SSRFBlockedError as exc:
+        logger.warning("SSRF blocked robots.txt fetch for %s: %s", host, exc)
     except Exception:
         pass
     return ""
@@ -140,12 +146,17 @@ async def _probe_page(client: httpx.AsyncClient, host: str, path: str) -> tuple[
     than mixed in with clean entries.
     """
     try:
-        r = await client.get(f"https://{host}{path}", timeout=12.0)
+        r = await safe_async_get(client, f"https://{host}{path}", timeout=12.0)
         if r.status_code == 404:
-            r = await client.get(f"http://{host}{path}", timeout=12.0)
-        final_path = (urlsplit(str(r.url)).path or "/").rstrip("/") or "/"
-        served = final_path == (path.rstrip("/") or "/")
+            r = await safe_async_get(client, f"http://{host}{path}", timeout=12.0)
+        final_parts = urlsplit(str(r.url))
+        final_path = (final_parts.path or "/").rstrip("/") or "/"
+        final_host = final_parts.hostname or final_parts.netloc
+        served = _same_site(final_host, host) and final_path == (path.rstrip("/") or "/")
         return r.status_code, r.content, served
+    except SSRFBlockedError as exc:
+        logger.warning("SSRF blocked page probe (%s%s): %s", host, path, exc)
+        return 0, b"", False
     except Exception:
         return 0, b"", False
 
@@ -167,9 +178,12 @@ async def expand_host(
     disallows = _robots_disallows(robots)
 
     try:
-        root = await client.get(f"https://{host}/", timeout=14.0)
+        root = await safe_async_get(client, f"https://{host}/", timeout=14.0)
         if root.status_code == 404:
-            root = await client.get(f"http://{host}/", timeout=14.0)
+            root = await safe_async_get(client, f"http://{host}/", timeout=14.0)
+    except SSRFBlockedError as exc:
+        logger.warning("SSRF blocked root fetch for %s: %s", host, exc)
+        return []
     except Exception:
         return []
     if root.status_code != 200 or len(root.content) < 200:
@@ -217,16 +231,37 @@ async def expand_host(
     rows: list[dict] = []
     content_seen: set[str] = {root_hash}
     shared_shell = 0
-    rows.append({
-        "raw_url": f"https://{host}/",
-        "source": "path_surface",
-        "category": "JUDOL",
-        "tier": 1,
-        "heuristic_score": 100,
-        "http_status": 200,
-        "title": root_title,
-        "evidence_snippet": f"[surface-root] {root_title}",
-    })
+
+    root_norm = canonicalize_url(f"https://{host}/")
+    if root_norm and not is_allowlisted(root_norm.host, root_norm.root_domain, "/"):
+        root_text = root_body.decode("utf-8", "ignore")
+        try:
+            root_ps = score_page(
+                host=root_norm.host,
+                path="/",
+                title=root_title,
+                body=root_text,
+                final_url=str(root.url),
+                root_domain=root_norm.root_domain,
+            )
+            root_sc = int(root_ps.score)
+            if (
+                not root_ps.blocked_or_parked
+                and root_ps.category in ("JUDOL", "DEFACEMENT_JUDOL", "PHISHING_ID", "PINJOL_ILEGAL")
+                and root_sc >= min_score
+            ):
+                rows.append({
+                    "raw_url": f"https://{host}/",
+                    "source": "path_surface",
+                    "category": root_ps.category,
+                    "tier": 1,
+                    "heuristic_score": root_sc,
+                    "http_status": 200,
+                    "title": root_title,
+                    "evidence_snippet": f"[surface-root score={root_sc}] {root_title}",
+                })
+        except Exception as exc:
+            logger.warning("Failed to score root page for %s: %s", host, exc)
 
     for path, _status, body, served in results:
         ch = _content_hash(body)
@@ -234,7 +269,7 @@ async def expand_host(
             continue          # identical page = padding, not a new entry
         content_seen.add(ch)
         norm = canonicalize_url(f"https://{host}{path}")
-        if not norm:
+        if not norm or is_allowlisted(norm.host, norm.root_domain, norm.path):
             continue
         title = ""
         mt = _TITLE.search(body)
@@ -251,7 +286,7 @@ async def expand_host(
                 root_domain=norm.root_domain,
             )
             sc = int(ps.score)
-            if ps.category not in ("JUDOL", "DEFACEMENT_JUDOL"):
+            if ps.blocked_or_parked or ps.category not in ("JUDOL", "DEFACEMENT_JUDOL", "PHISHING_ID", "PINJOL_ILEGAL"):
                 continue
         except Exception:
             continue
@@ -261,7 +296,7 @@ async def expand_host(
         rows.append({
             "raw_url": f"https://{host}{path}",
             "source": "path_surface",
-            "category": "JUDOL",
+            "category": ps.category,
             "tier": 1,
             # A route that renders the site's own shell is still a real, distinct recorded
             # form, but it is weaker evidence than a page serving its own document.
@@ -303,7 +338,7 @@ async def run_path_surface(
     sem = asyncio.Semaphore(14)
 
     async with httpx.AsyncClient(
-        verify=False, limits=limits, timeout=16.0, follow_redirects=True,
+        verify=True, limits=limits, timeout=16.0, follow_redirects=False,
         headers={"User-Agent": UA},
     ) as client:
         async def one(host: str) -> None:
@@ -319,8 +354,8 @@ async def run_path_surface(
                 # must not be re-crawled on every cycle, or it starves the whole stage.
                 try:
                     db.mark_host_crawled(host, len(rows))
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("Failed to mark host crawled (%s): %s", host, exc)
                 total_rows.extend(rows)
 
         await asyncio.gather(*[one(h) for h in hosts])
@@ -339,7 +374,8 @@ async def run_path_surface(
         if not norm:
             continue
         is_shell = "app-shell" in (r.get("evidence_snippet") or "")
-        if classify_path(norm.path or "", is_app_shell=is_shell).is_weak:
+        grade = classify_path(norm.path or "", is_app_shell=is_shell, host=norm.host, title=r.get("title") or "")
+        if grade.is_weak or getattr(grade, "hard_reject", False):
             continue
         promotable.append(norm.canonical_key)
     promoted = db.mark_verified_bulk(promotable) if promotable else 0

@@ -1,11 +1,22 @@
 """Validate the r303 skill package: frontmatter YAML, required fields, reference links."""
 from __future__ import annotations
 
+import argparse
 import re
 import sys
 from pathlib import Path
 
-SKILL_DIR = Path.home() / ".agents" / "skills" / "r303"
+DEFAULT_SKILL_DIR = Path(__file__).resolve().parent.parent / "skill" / "r303"
+
+_parser = argparse.ArgumentParser(description="Validate the r303 skill package.")
+_parser.add_argument(
+    "skill_dir",
+    nargs="?",
+    type=Path,
+    default=DEFAULT_SKILL_DIR,
+    help=f"Path to skill directory (default: {DEFAULT_SKILL_DIR})",
+)
+SKILL_DIR = _parser.parse_args().skill_dir.resolve()
 SKILL = SKILL_DIR / "SKILL.md"
 
 ok = True

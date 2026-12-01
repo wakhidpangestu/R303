@@ -1,4 +1,6 @@
-# R303 — Audit Kritis Total & Rencana Menang Hackathon
+> **Catatan Arsip Historis (30 Nov 2026):** Dokumen ini adalah snapshot audit awal sebelum rangkaian perbaikan keamanan, reliabilitas, dan arsitektur diterapkan pada codebase saat ini. Beberapa temuan dan metrik di bawah sudah diperbaiki atau berubah pada versi terbaru.
+
+# R303: Audit Kritis Total & Rencana Menang Hackathon
 
 **Tanggal audit:** 30 Nov 2026
 **Target event:** [IMPHNEN Hackathon Berantas Web Ilegal di Indo](https://imphnen.dev/hackaton-anti-judol)

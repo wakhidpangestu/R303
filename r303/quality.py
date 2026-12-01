@@ -13,15 +13,45 @@ illegal gambling operation. This module classifies every candidate by the *shape
 and gives each a confidence tier, so batching prefers real content pages and the weak ones
 never lead a post.
 
+Two further classes are rejected outright because a reviewer would never accept them as a
+gambling site, and the lexicon cannot tell:
+
+* **shorteners / link-in-bio aggregators** (`many.link`, `heylink.me`, `rebrand.ly`,
+  `telegram.me`, ...) -- infrastructure, not a gambling operation.
+* **parked / directory-listing / non-gambling pages** -- measured on a live batch, 16 of 100
+  selected roots were a real business site, an "Index of /" listing, or a redirect stub.
+
 Tiers
     A  deep content page  - article/category/game/promo content; strongest evidence
     B  top-level page     - a real named page one level deep (e.g. /promotion)
-    C  weak               - legal, account, language switch, or technical entry file
+    C  weak               - legal, account, language switch, technical entry file,
+                            shortener/aggregator host, or parked/listing page
 """
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+
+# Hosts that are link infrastructure, never the gambling operation itself. A shortener can
+# redirect to judol content, but the recorded entry is the shortener -- a reviewer rejects it.
+SHORTENER_HOSTS: frozenset[str] = frozenset({
+    "many.link", "heylink.me", "linktr.ee", "linksta.cc", "bio.link", "taplink.cc",
+    "rebrand.ly", "bit.ly", "tinyurl.com", "ln.run", "cutt.ly", "t.ly", "s.id",
+    "telegram.me", "t.me", "wa.me", "carrd.co", "msha.ke", "beacons.ai", "linkpop.com",
+    "solo.to", "linkin.bio", "tap.bio", "shor.by", "shorturl.at", "is.gd", "v.gd",
+    "rb.gy", "tiny.one", "clck.ru", "goo.gl", "ow.ly", "buff.ly", "snip.ly",
+})
+
+# Same idea under a path that announces itself as a shortener/redirect service.
+_SHORTENER_PATH = re.compile(
+    r"/(?:free-?url-?shortener|url-?shortener|shortlink|short-?link|link-?in-?bio|biolink|"
+    r"yourownurlshortener|yourls)(?:/|$)", re.I)
+
+# Pages that are technically live but carry no gambling evidence of their own.
+_PARKED_OR_LISTING = re.compile(
+    r"(?:^index of /|^\s*index of|directory listing|coming soon|under construction|"
+    r"domain (?:is )?for sale|this domain|parked (?:domain|page)|"
+    r"default web (?:page|site)|welcome to nginx|apache2? (?:ubuntu|debian) default)", re.I)
 
 # Pages that exist on every site and prove nothing about the operation itself.
 _LEGAL_ACCOUNT = re.compile(
@@ -63,15 +93,46 @@ class EntryQuality:
     tier: str            # "A" | "B" | "C"
     confidence: int      # 0-100, drives batching priority
     reason: str
+    hard_reject: bool = False
 
     @property
     def is_weak(self) -> bool:
         return self.tier == "C"
 
 
-def classify_path(path: str, *, is_app_shell: bool = False) -> EntryQuality:
-    """Score one recorded path by how much it actually evidences a judol operation."""
+# Public alias so callers referring to PathGrade or EntryQuality both work.
+PathGrade = EntryQuality
+
+
+def classify_path(
+    path: str,
+    *,
+    is_app_shell: bool = False,
+    host: str = "",
+    title: str = "",
+) -> EntryQuality:
+    """Score one recorded entry by how much it actually evidences a judol operation.
+
+    ``host`` and ``title`` are optional but strongly recommended: without them the gate cannot
+    reject a shortener host or a parked/non-gambling page, which is exactly how a live batch
+    shipped 24 unusable entries out of 100.
+    """
     p = (path or "").strip() or "/"
+    h = (host or "").strip().lower().removeprefix("www.")
+    t = (title or "").strip()
+
+    # A shortener or link-in-bio service is not the gambling operation, even when it
+    # redirects to one. A reviewer opening the recorded URL sees the shortener.
+    if (h and h in SHORTENER_HOSTS) or _SHORTENER_PATH.search(p):
+        return EntryQuality("C", 15, "shortener/link-in-bio host - not a gambling site", hard_reject=True)
+    if t and _SHORTENER_PATH.search(t):
+        return EntryQuality("C", 20, "page announces itself as a shortener", hard_reject=True)
+
+    # Live but not a gambling page: directory listings, parked domains, redirect stubs.
+    if t and _PARKED_OR_LISTING.search(t):
+        return EntryQuality("C", 20, "parked/directory-listing page - no gambling content", hard_reject=True)
+    if p.rstrip("/").lower().endswith("/index of /"):
+        return EntryQuality("C", 20, "directory listing", hard_reject=True)
 
     if _LEGAL_ACCOUNT.search(p):
         return EntryQuality("C", 30, "legal/account page - not gambling content")
@@ -100,5 +161,11 @@ def classify_path(path: str, *, is_app_shell: bool = False) -> EntryQuality:
     return EntryQuality("B", 70, "top-level page")
 
 
-def is_weak_evidence(path: str, *, is_app_shell: bool = False) -> bool:
-    return classify_path(path, is_app_shell=is_app_shell).is_weak
+def is_weak_evidence(
+    path: str,
+    *,
+    is_app_shell: bool = False,
+    host: str = "",
+    title: str = "",
+) -> bool:
+    return classify_path(path, is_app_shell=is_app_shell, host=host, title=title).is_weak

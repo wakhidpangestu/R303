@@ -31,7 +31,9 @@ Day-H hardening (highest-stakes code in the project — one bug here silently ze
 from __future__ import annotations
 
 import asyncio
+import html
 import json
+import logging
 import os
 import re
 import threading
@@ -39,9 +41,11 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urljoin, urlsplit
 
 from r303.config import settings
 from r303.db import VaultDB
+from r303.ssrf import SSRFBlockedError, validate_target_url
 from r303.submit_rules import (
     MAX_LINKS_PER_POST,
     MAX_PER_HOST_PER_POST,
@@ -52,17 +56,31 @@ from r303.submit_rules import (
 )
 from r303.telemetry import emit_log
 
+logger = logging.getLogger(__name__)
+
 STATE_FILENAME = "autosubmit_state.json"
 STATE_VERSION = 2
 
-# Payload states. TERMINAL_STATES are never released back to the pool (they are honestly finished).
+# Payload states. TERMINAL_STATES are never released back to the pool (they are honestly finished
+# or already exported for manual operator submission).
 STATE_QUEUED = "QUEUED"
 STATE_SENT = "SENT"
 STATE_MANUAL = "MANUAL"
 STATE_FAILED = "FAILED"
 STATE_DUPLICATE = "DUPLICATE"
 STATE_RELEASED = "RELEASED"
-TERMINAL_STATES: frozenset[str] = frozenset({STATE_SENT, STATE_DUPLICATE, STATE_RELEASED})
+TERMINAL_STATES: frozenset[str] = frozenset({STATE_SENT, STATE_MANUAL, STATE_DUPLICATE, STATE_RELEASED})
+
+_SCRIPT_STYLE_RE = re.compile(r"<(?:script|style|noscript)\b[^>]*>.*?</(?:script|style|noscript)>", re.I | re.S)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_PASSWORD_INPUT_RE = re.compile(r"<input\b[^>]*type\s*=\s*[\"']?password\b", re.I)
+_LOGIN_PATH_RE = re.compile(r"/(?:login|signin|sign-in|masuk|auth)(?:/|\?|$)", re.I)
+_SESSION_EXPIRED_RE = re.compile(
+    r"(?:sesi\s+(?:anda\s+)?(?:telah\s+)?(?:habis|berakhir|kedaluwarsa)|"
+    r"session\s+(?:has\s+)?expired|silakan\s+(?:login|masuk)|"
+    r"please\s+log\s*in|harus\s+(?:login|masuk)|unauthorized)",
+    re.I,
+)
 
 # A payload is retried (staying QUEUED) up to this many delivery attempts before it is parked as FAILED.
 MAX_PAYLOAD_ATTEMPTS = 2
@@ -265,7 +283,7 @@ class AutosubmitController:
             )
             return self.status()
 
-    async def stop(self) -> dict[str, Any]:
+    async def stop(self, *, release_manual: bool = False) -> dict[str, Any]:
         with self._lock:
             self._stop.set()
             task = self._task
@@ -276,24 +294,29 @@ class AutosubmitController:
                 await task
             except (asyncio.CancelledError, Exception):
                 pass
-        released = self._release_unsent_payloads()
+        released = await asyncio.to_thread(self._release_unsent_payloads, include_manual=release_manual)
         if released:
             emit_log("autosubmit", f"Released {released} reserved link(s) back to the verified queue.", "INFO")
         emit_log("autosubmit", "Autosubmit stopped by operator.", "WARN")
-        self._persist_state()
+        await asyncio.to_thread(self._persist_state)
         return self.status()
 
-    def _release_unsent_payloads(self) -> int:
-        """Return links of EVERY non-terminal payload (QUEUED / MANUAL / FAILED) to the verified pool."""
+    def _release_unsent_payloads(self, *, include_manual: bool = False) -> int:
+        """Return links of non-terminal payloads (QUEUED / FAILED) to the verified pool.
+
+        Already-exported MANUAL batches stay reserved by default so stop() never re-queues
+        links that were already written to manual paste files; pass `include_manual=True`
+        to explicitly release them as well.
+        """
         released = 0
         with self._lock:
             for p in self._payloads:
-                if p.is_terminal:
+                if p.is_terminal and not (include_manual and p.state == STATE_MANUAL):
                     continue
                 try:
                     released += int(self.db.mark_batch_status(p.batch_id, "RELEASED") or 0)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("Failed to release batch #%s on stop: %s", p.batch_id, exc)
                 p.state = STATE_RELEASED
                 if not p.last_error:
                     p.last_error = "released on stop"
@@ -328,7 +351,7 @@ class AutosubmitController:
                     emit_log("autosubmit", "Submit window duration reached; stopping.", "WARN")
                     break
                 try:
-                    payload = self._reserve_next_payload()
+                    payload = await asyncio.to_thread(self._reserve_next_payload)
                     if payload is None:
                         await asyncio.sleep(2.0)
                         continue
@@ -346,7 +369,7 @@ class AutosubmitController:
         except asyncio.CancelledError:
             raise
         finally:
-            self._persist_state()
+            await asyncio.to_thread(self._persist_state)
 
     async def _deliver(self, payload: Payload) -> None:
         """Deliver one payload. Exception-free by construction: a failure parks/fails the payload only."""
@@ -361,7 +384,7 @@ class AutosubmitController:
                 await self._release_dropped_async(payload, [v.link for v in bad])
                 if not ok:
                     self._fail_payload(payload, "semua link melanggar aturan")
-                    self._persist_state()
+                    await asyncio.to_thread(self._persist_state)
                     return
                 ok = self._drop_duplicate_links(ok)
 
@@ -375,7 +398,7 @@ class AutosubmitController:
                     "HIT",
                 )
                 self._note_post_time()
-                self._write_manual_payload(payload, ok)
+                await asyncio.to_thread(self._write_manual_payload, payload, ok)
             else:
                 note = self._driver.config.default_note
                 result = await self._driver.post(ok, note=note)
@@ -383,7 +406,7 @@ class AutosubmitController:
                 if result.ok:
                     self._sent += 1
                     payload.state = STATE_SENT
-                    self.db.mark_batch_status(payload.batch_id, "SUBMITTED")
+                    await asyncio.to_thread(self.db.mark_batch_status, payload.batch_id, "SUBMITTED")
                     emit_log(
                         "autosubmit",
                         f"POST #{self._sent} accepted — {len(ok)} links (batch #{payload.batch_id}) "
@@ -391,7 +414,7 @@ class AutosubmitController:
                         "LOCK",
                     )
                 elif result.duplicate:
-                    self._abandon_payload(payload, result.reason, phase="DUPLICATE")
+                    await asyncio.to_thread(self._abandon_payload, payload, result.reason, phase="DUPLICATE")
                     self._duplicate += 1
                     emit_log(
                         "autosubmit",
@@ -404,7 +427,7 @@ class AutosubmitController:
                     payload.state = STATE_MANUAL
                     payload.last_error = result.reason
                     emit_log("autosubmit", f"Challenge/login required, parked for manual: {result.reason}", "WARN")
-                    self._write_manual_payload(payload, ok)
+                    await asyncio.to_thread(self._write_manual_payload, payload, ok)
                 else:
                     self._fail_payload(payload, result.reason)
         except asyncio.CancelledError:
@@ -412,7 +435,7 @@ class AutosubmitController:
         except Exception as exc:
             self._fail_payload(payload, f"{type(exc).__name__}: {exc}")
         finally:
-            self._persist_state()
+            await asyncio.to_thread(self._persist_state)
 
     def _drop_duplicate_links(self, links: list[str]) -> list[str]:
         """De-duplicate the post body itself (same canonical key twice would be an instant self-duplicate)."""
@@ -438,12 +461,12 @@ class AutosubmitController:
                     [(k,) for k in keys],
                 )
             emit_log("autosubmit", f"Returned {len(keys)} link(s) from batch #{payload.batch_id} to the pool.", "INFO")
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed to release dropped links for batch #%s: %s", payload.batch_id, exc)
 
     async def _release_dropped_async(self, payload: Payload, raw_links: list[str]) -> None:
-        """Async wrapper so the delivery path can await one synchronous, transaction-safe release."""
-        self._release_dropped(payload, raw_links)
+        """Async wrapper running the synchronous DB release in a worker thread."""
+        await asyncio.to_thread(self._release_dropped, payload, raw_links)
 
     # ------------------------------------------------------------- queue/state
     def _reserve_next_payload(self) -> Payload | None:
@@ -489,7 +512,8 @@ class AutosubmitController:
                         "SELECT COUNT(*) FROM urls WHERE status = 'VERIFIED' AND batch_id IS NULL"
                     ).fetchone()[0]
                 )
-        except Exception:
+        except Exception as exc:
+            logger.warning("Failed to count queued verified links: %s", exc)
             return 0
 
     def _seconds_until_next_post(self) -> float:
@@ -534,8 +558,8 @@ class AutosubmitController:
                 conn.execute("UPDATE urls SET batch_id = NULL WHERE batch_id = ?", (payload.batch_id,))
             if keys:
                 self.db.bulk_mark_status(keys, "CLAIMED_OTHER")
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed to abandon duplicate batch #%s: %s", payload.batch_id, exc)
         self._mark_batch_phase(payload.batch_id, phase)
         payload.state = STATE_DUPLICATE
         payload.last_error = reason
@@ -548,13 +572,13 @@ class AutosubmitController:
             if callable(helper):
                 helper(batch_id, phase)
                 return
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("mark_batch_phase helper failed for batch #%s: %s", batch_id, exc)
         try:
             with self.db._connect() as conn:
                 conn.execute("UPDATE batches SET status = ? WHERE id = ?", (phase, int(batch_id)))
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed to update batch phase for batch #%s: %s", batch_id, exc)
 
     def _payload_view(self, p: Payload) -> dict[str, Any]:
         return {
@@ -583,8 +607,8 @@ class AutosubmitController:
             tmp = self._state_path.with_suffix(self._state_path.suffix + ".tmp")
             tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
             os.replace(tmp, self._state_path)  # atomic: a crash never leaves half a state file
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed to persist autosubmit state to %s: %s", self._state_path, exc)
 
     def _load_state(self) -> None:
         try:
@@ -664,8 +688,8 @@ class AutosubmitController:
                 f"Recovered {len(keys)} link(s) stranded at urls.status='STAGED' back to VERIFIED.",
                 "WARN",
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed to recover legacy STAGED rows: %s", exc)
 
     def _batch_rows(self, batch_id: int) -> list[dict[str, Any]]:
         try:
@@ -677,7 +701,8 @@ class AutosubmitController:
                         (int(batch_id),),
                     ).fetchall()
                 ]
-        except Exception:
+        except Exception as exc:
+            logger.warning("Failed to read rows for batch #%s: %s", batch_id, exc)
             return []
 
     def _batch_phase(self, batch_id: int) -> str:
@@ -685,7 +710,8 @@ class AutosubmitController:
             with self.db._connect() as conn:
                 row = conn.execute("SELECT status FROM batches WHERE id = ?", (int(batch_id),)).fetchone()
                 return str(row[0]).upper() if row else ""
-        except Exception:
+        except Exception as exc:
+            logger.warning("Failed to read phase for batch #%s: %s", batch_id, exc)
             return ""
 
     def _refresh_restored_payloads(self) -> None:
@@ -732,7 +758,8 @@ class AutosubmitController:
                     ORDER BY b.id
                     """
                 ).fetchall()
-        except Exception:
+        except Exception as exc:
+            logger.warning("Failed to query orphan batches during reconciliation: %s", exc)
             return
         adopted = 0
         for r in rows:
@@ -806,26 +833,76 @@ class HttpFormDriver:
             import httpx
 
             client_cm = httpx.AsyncClient(
-                timeout=30.0, follow_redirects=True, headers=cfg.build_headers()
+                timeout=30.0, follow_redirects=False, headers=cfg.build_headers()
             )
         try:
             async with client_cm as client:
                 resp = await client.post(cfg.form_action, data=payload)
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    headers = getattr(resp, "headers", None) or {}
+                    loc = str(headers.get("location") or headers.get("Location") or "").strip()
+                    if not loc:
+                        return PostResult(
+                            False,
+                            resp.status_code,
+                            f"HTTP {resp.status_code} redirect tanpa header Location",
+                            needs_human=True,
+                        )
+                    base_url = str(getattr(resp, "url", cfg.form_action) or cfg.form_action)
+                    next_url = urljoin(base_url, loc)
+                    next_parts = urlsplit(next_url)
+                    orig_parts = urlsplit(cfg.form_action)
+                    if _LOGIN_PATH_RE.search(next_parts.path or ""):
+                        return PostResult(
+                            False,
+                            resp.status_code,
+                            "sesi login kedaluwarsa (redirect ke halaman login)",
+                            needs_human=True,
+                        )
+                    same_origin = (
+                        next_parts.scheme.lower() == orig_parts.scheme.lower()
+                        and next_parts.netloc.lower() == orig_parts.netloc.lower()
+                    )
+                    if not same_origin:
+                        return PostResult(
+                            False,
+                            resp.status_code,
+                            f"redirect lintas domain tidak diikuti ({next_parts.netloc})",
+                            needs_human=True,
+                        )
+                    try:
+                        validate_target_url(next_url)
+                    except SSRFBlockedError as exc:
+                        return PostResult(
+                            False,
+                            resp.status_code,
+                            f"redirect diblokir SSRF guard: {exc}",
+                            needs_human=True,
+                        )
+                    if hasattr(client, "get"):
+                        resp = await client.get(next_url)
         except Exception as exc:  # transport-level: park instead of retrying blindly
             return PostResult(False, reason=f"transport: {type(exc).__name__}", needs_human=True)
 
-        body = (resp.text or "").lower()
-        head = body[:2000]
-        if resp.status_code in (401, 403, 419, 440) or ("login" in head and "masuk" in head):
+        raw_html = resp.text or ""
+        raw_lower = raw_html.lower()
+        visible_text = _extract_visible_text(raw_html)
+        visible_head = visible_text[:2500]
+
+        if resp.status_code in (401, 403, 419, 440):
             return PostResult(False, resp.status_code, "sesi login kedaluwarsa / tidak valid", needs_human=True)
-        if any(marker in body for marker in ("cf-challenge", "challenge-platform", "captcha", "turnstile")):
+        if _PASSWORD_INPUT_RE.search(raw_html) and _SESSION_EXPIRED_RE.search(visible_head):
+            return PostResult(False, resp.status_code, "sesi login kedaluwarsa / halaman login terdeteksi", needs_human=True)
+        if _SESSION_EXPIRED_RE.search(visible_head) and not _first_match(visible_text, _SUCCESS_PATTERNS):
+            return PostResult(False, resp.status_code, "sesi login kedaluwarsa / tidak valid", needs_human=True)
+        if any(marker in raw_lower for marker in ("cf-challenge", "challenge-platform", "captcha", "turnstile")):
             return PostResult(False, resp.status_code, "CAPTCHA/Cloudflare challenge terdeteksi", needs_human=True)
         if resp.status_code >= 400:
             return PostResult(False, resp.status_code, f"HTTP {resp.status_code}", needs_human=False)
 
-        # Success must be PROVEN by a positive marker; "no marker" is never treated as success.
-        # Duplicate/invalid wording always wins over a success marker (never credit a burn as a win).
-        duplicate_reason = _first_match(body, _DUPLICATE_PATTERNS)
+        # Success must be PROVEN by a positive marker on visible text (HTML tags/scripts/styles stripped
+        # to eliminate class="btn-success" and navbar false positives). Duplicate/invalid wording always wins.
+        duplicate_reason = _first_match(visible_text, _DUPLICATE_PATTERNS)
         if duplicate_reason:
             return PostResult(
                 False,
@@ -834,7 +911,7 @@ class HttpFormDriver:
                 needs_human=False,
                 duplicate=True,
             )
-        success_marker = _first_match(body, _SUCCESS_PATTERNS)
+        success_marker = _first_match(visible_text, _SUCCESS_PATTERNS)
         if success_marker:
             return PostResult(True, resp.status_code, f"success marker '{success_marker}'")
         return PostResult(
@@ -843,6 +920,16 @@ class HttpFormDriver:
             "respons HTTP 2xx tanpa penanda sukses yang jelas — tidak diklaim terkirim",
             needs_human=True,
         )
+
+
+def _extract_visible_text(raw_html: str) -> str:
+    """Strip <script>/<style>/<noscript> blocks and HTML tags before matching response markers."""
+    if not raw_html:
+        return ""
+    stripped = _SCRIPT_STYLE_RE.sub(" ", raw_html)
+    stripped = _HTML_TAG_RE.sub(" ", stripped)
+    stripped = html.unescape(stripped)
+    return re.sub(r"\s+", " ", stripped).strip()
 
 
 def _first_match(body: str, patterns: tuple[re.Pattern[str], ...]) -> str:

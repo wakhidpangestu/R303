@@ -30,6 +30,7 @@ from r303.lexicon import (
     score_page,
 )
 from r303.normalize import canonicalize_url, unwrap_redirect_url
+from r303.ssrf import SSRFBlockedError, safe_async_get, validate_target_url
 from r303.telemetry import emit_log
 from r303.trustpositif import TrustPositifCache
 
@@ -100,8 +101,8 @@ def _locked_safe_update(db: VaultDB, row: dict[str, Any], **kwargs: Any) -> None
         kwargs["verify_passes"] = max(_prior_passes(row), 3)
     try:
         db.update_verification(str(row["canonical_key"]), **kwargs)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Failed to update verification for %s: %s", row.get("canonical_key"), exc)
 
 
 def _grade_for_update(row: dict[str, Any], passes_done: int, grade_done: str) -> tuple[int, str]:
@@ -127,15 +128,9 @@ def _transient_status_reason(http_status: int | None) -> str | None:
     return None
 
 
-def _transient_reason(http_status: int | None, html_raw: str, body_text: str = "") -> str | None:
-    """Return a retry reason when the answer proves nothing, or None when it is a real adjudication."""
-    if http_status is None:
-        return "tidak ada respons HTTP (timeout/DNS/TLS)"
-    if http_status in TERMINAL_GONE_STATUSES:
-        return None
-    if http_status in TRANSIENT_STATUSES or http_status >= 500:
-        return f"HTTP {http_status} sementara (blokir lunak / rate limit / server error)"
-    return None
+def _transient_reason(http_status: int | None, html_raw: str = "", body_text: str = "") -> str | None:
+    """Backward-compatible alias delegating to `_transient_status_reason`."""
+    return _transient_status_reason(http_status)
 
 
 def _apply_transient_retry(
@@ -197,8 +192,8 @@ def _apply_transient_retry(
         kwargs["http_status"] = http_status
     try:
         db.update_verification(ckey, **kwargs)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Failed to record transient retry for %s: %s", ckey, exc)
     emit_log(
         "verifier",
         f"[RETRY {attempts}/{MAX_VERIFY_RETRIES}] {ckey} stays {status} — {reason}",
@@ -236,9 +231,18 @@ def _stage_a_pd_httpx(urls: list[str], resolvers: str = "1.1.1.1,8.8.8.8") -> di
     if not pd_bin or not urls:
         return results
 
-    emit_log("pd-httpx", f"Probing {len(urls)} targets via resolvers={resolvers} (threads=40, tls+favicon)", "INFO")
+    safe_urls: list[str] = []
+    for u in urls:
+        try:
+            safe_urls.append(validate_target_url(u))
+        except SSRFBlockedError as exc:
+            logger.warning("SSRF blocked in pd-httpx probe (%s): %s", u, exc)
+    if not safe_urls:
+        return results
+
+    emit_log("pd-httpx", f"Probing {len(safe_urls)} targets via resolvers={resolvers} (threads=40, tls+favicon)", "INFO")
     with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as tmp:
-        tmp.write("\n".join(urls) + "\n")
+        tmp.write("\n".join(safe_urls) + "\n")
         tmp_path = Path(tmp.name)
 
     try:
@@ -253,7 +257,6 @@ def _stage_a_pd_httpx(urls: list[str], resolvers: str = "1.1.1.1,8.8.8.8") -> di
             "-title",
             "-server",
             "-tls-grab",
-            "-follow-redirects",
             "-location",
             "-favicon",
             "-cl",
@@ -269,8 +272,8 @@ def _stage_a_pd_httpx(urls: list[str], resolvers: str = "1.1.1.1,8.8.8.8") -> di
         res = run_bounded_subprocess(
             cmd,
             stdin_text=None,
-            timeout_sec=max(8.0, min(35.0, len(urls) * 0.9 + 6.0)),
-            max_lines=max(50, len(urls) * 2),
+            timeout_sec=max(8.0, min(35.0, len(safe_urls) * 0.9 + 6.0)),
+            max_lines=max(50, len(safe_urls) * 2),
             cancellable=True,
         )
         for line in res.lines:
@@ -287,23 +290,34 @@ def _stage_a_pd_httpx(urls: list[str], resolvers: str = "1.1.1.1,8.8.8.8") -> di
     finally:
         tmp_path.unlink(missing_ok=True)
 
-    emit_log("pd-httpx", f"Completed probe: {len(results)}/{len(urls)} live HTTP responses received", "INFO")
+    emit_log("pd-httpx", f"Completed probe: {len(results)}/{len(safe_urls)} live HTTP responses received", "INFO")
     return results
 
 
 def _scrapling_fetch(url: str, *, stealth: bool = False) -> tuple[int | None, str, str]:
     """Fetch HTML passively using Scrapling Fetcher or StealthyFetcher."""
     try:
+        safe_url = validate_target_url(url)
+    except SSRFBlockedError as exc:
+        logger.warning("SSRF blocked in _scrapling_fetch (%s): %s", url, exc)
+        return None, url, ""
+
+    try:
         from scrapling.fetchers import Fetcher, StealthyFetcher
 
         if not stealth:
-            resp = Fetcher.get(url, stealthy_headers=True, timeout=12, follow_redirects=True, retries=1)
+            resp = Fetcher.get(safe_url, stealthy_headers=True, timeout=12, follow_redirects=False, retries=1)
         else:
-            emit_log("scrapling", f"Launching StealthyFetcher anti-CF check on {url}", "INFO")
-            resp = StealthyFetcher.fetch(url, headless=True, solve_cloudflare=True, timeout=25000, network_idle=False)
+            emit_log("scrapling", f"Launching StealthyFetcher check on {safe_url}", "INFO")
+            resp = StealthyFetcher.fetch(safe_url, headless=True, solve_cloudflare=False, timeout=25000, network_idle=False)
 
         status = getattr(resp, "status", None)
-        final_url = str(getattr(resp, "url", url) or url)
+        final_url = str(getattr(resp, "url", safe_url) or safe_url)
+        try:
+            validate_target_url(final_url)
+        except SSRFBlockedError as exc:
+            logger.warning("SSRF blocked final_url in _scrapling_fetch (%s -> %s): %s", safe_url, final_url, exc)
+            return None, safe_url, ""
         html_raw = getattr(resp, "html_content", None)
         if not html_raw:
             body_attr = getattr(resp, "body", b"")
@@ -313,8 +327,8 @@ def _scrapling_fetch(url: str, *, stealth: bool = False) -> tuple[int | None, st
                 html_raw = str(body_attr or "")
         return status, final_url, str(html_raw or "")
     except Exception as exc:
-        logger.debug("Scrapling fetch failed (%s, stealth=%s): %s", url, stealth, exc)
-        return None, url, ""
+        logger.debug("Scrapling fetch failed (%s, stealth=%s): %s", safe_url, stealth, exc)
+        return None, safe_url, ""
 
 
 def _harvest_outbound_from_html(
@@ -453,7 +467,7 @@ async def _batch_fetch_verified_for_mirrors(targets: list[tuple[dict[str, Any], 
 
     async with httpx.AsyncClient(
         timeout=6.5,
-        follow_redirects=True,
+        follow_redirects=False,
         headers={
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
             "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
@@ -463,9 +477,11 @@ async def _batch_fetch_verified_for_mirrors(targets: list[tuple[dict[str, Any], 
         async def _pull(row: dict[str, Any], url: str) -> None:
             async with sem:
                 try:
-                    resp = await client.get(url)
+                    resp = await safe_async_get(client, url)
                     if 200 <= resp.status_code < 400 and resp.text:
                         discovered.extend(_harvest_outbound_from_html(resp.text[:150000], str(resp.url), row))
+                except SSRFBlockedError as exc:
+                    logger.warning("SSRF blocked mirror fetch (%s): %s", url, exc)
                 except Exception:
                     pass
 
@@ -478,7 +494,7 @@ async def _async_pass2_recheck(
     targets: list[dict[str, Any]],
     *,
     jitter_seconds: float = 1.0,
-    use_stealth: bool = True,
+    use_stealth: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """Pass 2 independent HTTP/Scrapling consistency probe after jitter delay with distinct User-Agent."""
     results: dict[str, dict[str, Any]] = {}
@@ -491,7 +507,7 @@ async def _async_pass2_recheck(
 
     async with httpx.AsyncClient(
         timeout=9.0,
-        follow_redirects=True,
+        follow_redirects=False,
         headers={
             "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -516,22 +532,48 @@ async def _async_pass2_recheck(
                 server_hdr = ""
 
                 try:
-                    resp = await client.get(fetch_url)
+                    resp = await safe_async_get(client, fetch_url)
                     status_code = resp.status_code
                     final_u = str(resp.url)
                     server_hdr = resp.headers.get("server", "")
                     if 200 <= resp.status_code < 400:
                         html = resp.text or ""
+                except SSRFBlockedError as exc:
+                    logger.warning("SSRF blocked in Pass 2 (%s): %s", fetch_url, exc)
+                    results[ckey] = {
+                        "status_code": None,
+                        "final_url": fetch_url,
+                        "title": "",
+                        "body_text": "",
+                        "html_raw": "",
+                        "cf_bypassed": False,
+                        "server": "",
+                        "ssrf_blocked": True,
+                    }
+                    return
                 except Exception:
                     # Fallback to HTTP port 80 (matching pd-httpx automatic http:// fallback on legacy gov/edu servers)
                     try:
                         http_fallback = f"http://{ckey}"
-                        resp = await client.get(http_fallback)
+                        resp = await safe_async_get(client, http_fallback)
                         status_code = resp.status_code
                         final_u = str(resp.url)
                         server_hdr = resp.headers.get("server", "")
                         if 200 <= resp.status_code < 400:
                             html = resp.text or ""
+                    except SSRFBlockedError as exc:
+                        logger.warning("SSRF blocked in Pass 2 HTTP fallback (%s): %s", http_fallback, exc)
+                        results[ckey] = {
+                            "status_code": None,
+                            "final_url": http_fallback,
+                            "title": "",
+                            "body_text": "",
+                            "html_raw": "",
+                            "cf_bypassed": False,
+                            "server": "",
+                            "ssrf_blocked": True,
+                        }
+                        return
                     except Exception:
                         pass
 
@@ -565,7 +607,8 @@ async def _async_pass2_recheck(
     os_dns_failed = [
         f"https://{r['canonical_key']}"
         for r in targets
-        if results.get(r["canonical_key"], {}).get("status_code") in (None, 403, 404, 502, 503)
+        if not results.get(r["canonical_key"], {}).get("ssrf_blocked")
+        and results.get(r["canonical_key"], {}).get("status_code") in (None, 403, 404, 502, 503)
     ]
     if os_dns_failed and settings.pd_httpx_bin:
         g_map = await asyncio.to_thread(_stage_a_pd_httpx_with_body, os_dns_failed, "8.8.8.8")
@@ -594,8 +637,16 @@ def _stage_a_pd_httpx_with_body(urls: list[str], resolvers: str = "8.8.8.8") -> 
     pd_bin = settings.pd_httpx_bin
     if not pd_bin or not urls:
         return results
+    safe_urls: list[str] = []
+    for u in urls:
+        try:
+            safe_urls.append(validate_target_url(u))
+        except SSRFBlockedError as exc:
+            logger.warning("SSRF blocked in pd-httpx body probe (%s): %s", u, exc)
+    if not safe_urls:
+        return results
     with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as tmp:
-        tmp.write("\n".join(urls) + "\n")
+        tmp.write("\n".join(safe_urls) + "\n")
         tmp_path = Path(tmp.name)
     try:
         res = run_bounded_subprocess(
@@ -604,13 +655,13 @@ def _stage_a_pd_httpx_with_body(urls: list[str], resolvers: str = "8.8.8.8") -> 
                 "-json", "-silent", "-duc",
                 "-status-code", "-title", "-server", "-irr",
                 "-H", "Referer: https://www.google.com/",
-                "-follow-redirects", "-location",
+                "-location",
                 "-resolvers", resolvers,
                 "-timeout", "5", "-retries", "0", "-threads", "20",
             ],
             stdin_text=None,
-            timeout_sec=max(8.0, min(25.0, len(urls) * 1.0 + 6.0)),
-            max_lines=max(40, len(urls) * 2),
+            timeout_sec=max(8.0, min(25.0, len(safe_urls) * 1.0 + 6.0)),
+            max_lines=max(40, len(safe_urls) * 2),
             cancellable=True,
         )
         for line in res.lines:
@@ -621,8 +672,8 @@ def _stage_a_pd_httpx_with_body(urls: list[str], resolvers: str = "8.8.8.8") -> 
                     results[inp] = rec
             except json.JSONDecodeError:
                 continue
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("pd-httpx body probe failed: %s", exc)
     finally:
         tmp_path.unlink(missing_ok=True)
     return results
@@ -634,7 +685,7 @@ def run_multipass_verification(
     canonical_keys: list[str] | None = None,
     limit: int = 60,
     jitter_seconds: float = 1.0,
-    use_stealth: bool = True,
+    use_stealth: bool = False,
     use_ai: bool = True,
     stop_event: threading.Event | None = None,
     pass1_probe_fn: Callable[[list[str]], dict[str, dict[str, Any]]] | None = None,
@@ -678,6 +729,7 @@ def run_multipass_verification(
     pass1_survivors: list[dict[str, Any]] = []
     p1_records: dict[str, dict[str, Any]] = {}
     dead_cnt = 0
+    retry_cnt = 0
 
     for row in probe_rows:
         ckey = row["canonical_key"]
@@ -769,13 +821,27 @@ def run_multipass_verification(
     locked_cnt = 0
     pass2_cnt = 0
     flaky_cnt = 0
-    retry_cnt = 0
     discovered_mirrors: list[dict[str, Any]] = []
 
     for row in pass1_survivors:
         ckey = row["canonical_key"]
         p1 = p1_records[ckey]
         p2 = p2_map.get(ckey) or {}
+
+        if p2.get("ssrf_blocked"):
+            _locked_safe_update(
+                db,
+                row,
+                status="REJECTED",
+                category="SAFE",
+                tier=3,
+                heuristic_score=0,
+                verify_passes=1,
+                verify_grade="REJECTED_FP",
+                evidence_snippet="Blocked by SSRF private/internal network guard",
+            )
+            rejected_cnt += 1
+            continue
 
         p2_status: int | None = p2.get("status_code")
         p2_final = str(p2.get("final_url") or p1["final_url"])
@@ -1021,7 +1087,7 @@ def run_verifier(
     db: VaultDB,
     *,
     limit: int = 100,
-    use_stealth: bool = True,
+    use_stealth: bool = False,
     use_ai: bool = True,
     include_verified: bool = False,
     stop_event: threading.Event | None = None,
@@ -1127,7 +1193,7 @@ def run_verifier(
         # Only a definitive 404/410 (or an adjudicated SAFE verdict on a successfully fetched body)
         # may reject. Timeouts, 403 soft blocks, 429 rate limits and 5xx stay CANDIDATE with a retry
         # counter; they are NOT proof the resource is gone.
-        transient = _transient_reason(http_status, html_raw, body_text)
+        transient = _transient_status_reason(http_status)
         if transient:
             _apply_transient_retry(
                 db,
@@ -1178,7 +1244,7 @@ def run_verifier(
                 verify_grade="FLAKY_TRANSIENT",
                 evidence_snippet=f"Parked/block page (non-terminal): {pscore.evidence_snippet}"[:240],
             )
-            dead_count += 1
+            retry_count += 1
             continue
 
         if pscore.category == "SAFE" or pscore.score < 30:

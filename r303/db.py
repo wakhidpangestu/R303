@@ -291,7 +291,6 @@ class VaultDB:
         conn = sqlite3.connect(self.db_path, timeout=30.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout=30000;")
-        conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
         try:
@@ -301,6 +300,7 @@ class VaultDB:
 
     def init_schema(self) -> None:
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS batches (
@@ -391,15 +391,20 @@ class VaultDB:
 
             conn.execute("CREATE INDEX IF NOT EXISTS idx_urls_verify_grade ON urls(verify_grade, verify_passes DESC);")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_urls_favicon ON urls(favicon_hash);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_urls_host_source ON urls(host, source);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_urls_http_status ON urls(http_status);")
 
-            # Backfill legacy VERIFIED rows that still have UNVERIFIED grade as PASS_1_HTTP so state is accurate
-            conn.execute(
-                """
-                UPDATE urls
-                SET verify_passes = 1, verify_grade = 'PASS_1_HTTP'
-                WHERE status IN ('VERIFIED', 'SUBMITTED') AND verify_passes = 0 AND verify_grade = 'UNVERIFIED'
-                """
-            )
+            user_ver = int(conn.execute("PRAGMA user_version;").fetchone()[0])
+            if user_ver < 2:
+                # One-time backfill for legacy VERIFIED rows still carrying UNVERIFIED grade
+                conn.execute(
+                    """
+                    UPDATE urls
+                    SET verify_passes = 1, verify_grade = 'PASS_1_HTTP'
+                    WHERE status IN ('VERIFIED', 'SUBMITTED') AND verify_passes = 0 AND verify_grade = 'UNVERIFIED'
+                    """
+                )
+                conn.execute("PRAGMA user_version = 2;")
 
     def start_run(self, engine: str, notes: str = "") -> int:
         with self._connect() as conn:
@@ -625,6 +630,7 @@ class VaultDB:
             return 0
         now = utc_now_iso()
         with self._connect() as conn:
+            before = conn.total_changes
             conn.execute("BEGIN IMMEDIATE;")
             try:
                 conn.executemany(
@@ -640,7 +646,7 @@ class VaultDB:
                     """,
                     [(grade, now, k) for k in keys],
                 )
-                n = conn.total_changes
+                n = conn.total_changes - before
                 conn.execute("COMMIT;")
             except Exception:
                 conn.execute("ROLLBACK;")
@@ -680,7 +686,7 @@ class VaultDB:
             )
             rows = conn.execute(
                 """
-                SELECT canonical_key, path, evidence_snippet
+                SELECT canonical_key, host, path, title, evidence_snippet
                 FROM urls
                 WHERE status = 'CANDIDATE'
                   AND http_status = 200
@@ -695,8 +701,8 @@ class VaultDB:
             own_doc = 0
             for r in rows:
                 is_shell = "app-shell" in (r["evidence_snippet"] or "")
-                q = classify_path(r["path"] or "", is_app_shell=is_shell)
-                if q.is_weak:
+                q = classify_path(r["path"] or "", is_app_shell=is_shell, host=r["host"] or "", title=r["title"] or "")
+                if q.is_weak or q.hard_reject:
                     continue
                 usable.append(r["canonical_key"])
                 if not is_shell:
@@ -705,6 +711,7 @@ class VaultDB:
             if not usable:
                 return 0, 0
 
+            before = conn.total_changes
             conn.execute("BEGIN IMMEDIATE;")
             try:
                 conn.executemany(
@@ -718,7 +725,7 @@ class VaultDB:
                     """,
                     [(now, k) for k in usable],
                 )
-                n = conn.total_changes
+                n = conn.total_changes - before
                 conn.execute("COMMIT;")
             except Exception:
                 conn.execute("ROLLBACK;")
@@ -851,104 +858,118 @@ class VaultDB:
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE;")
             try:
-                # Pull a wider candidate pool, then cap per host in Python so the ordering
-                # policy still decides which hosts win.
-                pool_size = min(400, clamped_size * 20)
-                rows = conn.execute(
-                    f"""
-                    SELECT canonical_key, host, root_domain, path, category, tier,
-                           http_status, title, heuristic_score, trustpositif_blocked,
-                           verify_passes, verify_grade, evidence_snippet
-                    FROM urls
-                    WHERE {' AND '.join(where_clauses)}
-                    ORDER BY
-                        CASE verify_grade
-                            WHEN 'BOUNTY_LOCKED_3X' THEN 0
-                            WHEN 'PASS_2_CONSISTENT' THEN 1
-                            ELSE 2
-                        END ASC,
-                        tier ASC,
-                        {length_order}trustpositif_blocked ASC,
-                        heuristic_score DESC,
-                        discovered_at ASC
-                    LIMIT ?
-                    """,
-                    (*params, pool_size),
-                ).fetchall()
-                if not rows:
-                    conn.execute("COMMIT;")
-                    return {"batch": None, "urls": []}
-                selected: list[Any] = []
-                seen_hosts: dict[str, int] = {}
-
                 # Evidence gate + ranking. Automatic lexicon scoring cannot distinguish a
                 # gambling content page from the same site's privacy policy (the footer
                 # carries the keywords everywhere), so every candidate is classified by path
                 # shape and the strongest evidence wins the limited slots.
                 from r303.quality import classify_path
 
-                # Distinctness gate. IMPHNEN dedups on the recorded form, so four internal
-                # routes of one portal are four entries mechanically -- but a panitia opening
-                # them sees one site with four route names when every page renders the same
-                # <title>. Measured on the worst hosts: identical titles there, and 6 such
-                # paths yielded only 1 visibly-different page. Rows whose title is a duplicate
-                # of another row on the same host therefore rank below title-distinct rows.
-                title_counts: dict[tuple[str, str], int] = {}
-                for r in rows:
-                    t = (r["title"] or "").strip().lower()
-                    if t:
-                        title_counts[(r["host"] or "", t)] = title_counts.get((r["host"] or "", t), 0) + 1
+                # Paginate across VERIFIED rows (up to max_scan) so a dominant one-page host
+                # or per-host cap in the first slice cannot exhaust the batch prematurely.
+                page_size = min(400, clamped_size * 20)
+                max_scan = 5000
+                offset = 0
 
-                ranked: list[tuple[int, int, int, Any]] = []
-                for r in rows:
-                    is_shell = "app-shell" in (r["evidence_snippet"] or "")
-                    q = classify_path(r["path"] or "", is_app_shell=is_shell)
-                    t = (r["title"] or "").strip().lower()
-                    dup_title = 1 if (t and title_counts.get((r["host"] or "", t), 0) > 1) else 0
-                    # ascending: non-weak, then title-distinct, then most confident
-                    ranked.append((1 if q.is_weak else 0, dup_title, -q.confidence, r))
-                ranked.sort(key=lambda x: (x[0], x[1], x[2]))
-                ordered = [r for _w, _d, _c, r in ranked]
-
-                # Same-title host cap. A portal whose every route renders one identical page is
-                # one site wearing many URLs -- submitting 20 of them invites the committee to
-                # reject the batch as padding and, worse, to question the whole submission.
-                # Such a host is limited to ONE entry per post, regardless of how many rows it
-                # has. Measured: vpnslotfafa88.fun had 84 entries behind a single title.
-                host_title_variety: dict[str, set[str]] = {}
-                for (h, t) in title_counts:
-                    host_title_variety.setdefault(h, set()).add(t)
-                one_page_hosts = {
-                    h for h, ts in host_title_variety.items() if len(ts) == 1
-                }
-
+                selected: list[Any] = []
+                seen_hosts: dict[str, int] = {}
                 weak_reserve: list[Any] = []
-                for r in ordered:
-                    is_shell = "app-shell" in (r["evidence_snippet"] or "")
-                    q = classify_path(r["path"] or "", is_app_shell=is_shell)
-                    h = r["host"] or ""
-                    cap = 1 if h in one_page_hosts else per_host_cap
-                    if q.is_weak:
-                        weak_reserve.append(r)
-                        continue
-                    if seen_hosts.get(h, 0) >= cap:
-                        continue
-                    seen_hosts[h] = seen_hosts.get(h, 0) + 1
-                    selected.append(r)
-                    if len(selected) >= clamped_size:
-                        break
+                title_counts: dict[tuple[str, str], int] = {}
+                host_title_variety: dict[str, set[str]] = {}
+                one_page_hosts: set[str] = set()
 
-                if len(selected) < clamped_size:
-                    # Only fill a short post from weak reserve, never displace a strong entry.
-                    for r in weak_reserve:
+                while offset < max_scan and len(selected) < clamped_size:
+                    chunk = conn.execute(
+                        f"""
+                        SELECT canonical_key, host, root_domain, path, category, tier,
+                               http_status, title, heuristic_score, trustpositif_blocked,
+                               verify_passes, verify_grade, evidence_snippet
+                        FROM urls
+                        WHERE {' AND '.join(where_clauses)}
+                        ORDER BY
+                            CASE verify_grade
+                                WHEN 'BOUNTY_LOCKED_3X' THEN 0
+                                WHEN 'PASS_2_CONSISTENT' THEN 1
+                                ELSE 2
+                            END ASC,
+                            tier ASC,
+                            {length_order}trustpositif_blocked ASC,
+                            heuristic_score DESC,
+                            discovered_at ASC
+                        LIMIT ? OFFSET ?
+                        """,
+                        (*params, page_size, offset),
+                    ).fetchall()
+                    if not chunk:
+                        break
+                    offset += len(chunk)
+
+                    # Distinctness gate. Rows whose title is a duplicate of another row on the
+                    # same host rank below title-distinct rows; hosts whose every observed route
+                    # renders one single title are capped at ONE entry per post.
+                    for r in chunk:
                         h = r["host"] or ""
-                        if seen_hosts.get(h, 0) >= per_host_cap:
+                        t = (r["title"] or "").strip().lower()
+                        if t:
+                            title_counts[(h, t)] = title_counts.get((h, t), 0) + 1
+                            host_title_variety.setdefault(h, set()).add(t)
+
+                    one_page_hosts = {
+                        h for h, ts in host_title_variety.items() if len(ts) == 1
+                    }
+
+                    ranked: list[tuple[int, int, int, Any, Any]] = []
+                    for r in chunk:
+                        is_shell = "app-shell" in (r["evidence_snippet"] or "")
+                        q = classify_path(
+                            r["path"] or "",
+                            is_app_shell=is_shell,
+                            host=r["host"] or "",
+                            title=r["title"] or "",
+                        )
+                        if q.hard_reject:
+                            # Shorteners and parked/directory-listing pages are never usable,
+                            # not even as weak_reserve fallback.
+                            continue
+                        t = (r["title"] or "").strip().lower()
+                        dup_title = 1 if (t and title_counts.get((r["host"] or "", t), 0) > 1) else 0
+                        # ascending: non-weak, then title-distinct, then most confident
+                        ranked.append((1 if q.is_weak else 0, dup_title, -q.confidence, q, r))
+                    ranked.sort(key=lambda x: (x[0], x[1], x[2]))
+
+                    for _w, _d, _c, q, r in ranked:
+                        h = r["host"] or ""
+                        cap = 1 if h in one_page_hosts else per_host_cap
+                        if q.is_weak:
+                            if len(weak_reserve) < clamped_size * 4:
+                                weak_reserve.append(r)
+                            continue
+                        if seen_hosts.get(h, 0) >= cap:
                             continue
                         seen_hosts[h] = seen_hosts.get(h, 0) + 1
                         selected.append(r)
                         if len(selected) >= clamped_size:
                             break
+
+                    if len(chunk) < page_size:
+                        break
+
+                if len(selected) < clamped_size:
+                    # Only fill a short post from soft-weak reserve (never hard_reject),
+                    # never displace a strong entry.
+                    for r in weak_reserve:
+                        h = r["host"] or ""
+                        cap = 1 if h in one_page_hosts else per_host_cap
+                        if seen_hosts.get(h, 0) >= cap:
+                            continue
+                        seen_hosts[h] = seen_hosts.get(h, 0) + 1
+                        selected.append(r)
+                        if len(selected) >= clamped_size:
+                            break
+
                 rows = selected
+                if not rows:
+                    conn.execute("COMMIT;")
+                    return {"batch": None, "urls": []}
 
                 keys = [r["canonical_key"] for r in rows]
                 cur = conn.execute(
@@ -999,11 +1020,13 @@ class VaultDB:
                         """,
                         (now, batch_id),
                     )
+                    updated_count = max(0, int(cur.rowcount))
                 elif status_upper == "RELEASED":
                     cur = conn.execute(
                         "UPDATE urls SET batch_id = NULL WHERE batch_id = ? AND status = 'VERIFIED'",
                         (batch_id,),
                     )
+                    updated_count = max(0, int(cur.rowcount))
                 elif status_upper == "CLAIMED_OTHER":
                     # Someone else holds this recorded form. The link can never score, but the
                     # rows are marked (not deleted) so they are never retried as a duplicate.
@@ -1011,17 +1034,19 @@ class VaultDB:
                         "UPDATE urls SET status = 'CLAIMED_OTHER' WHERE batch_id = ? AND status = 'VERIFIED'",
                         (batch_id,),
                     )
+                    updated_count = max(0, int(cur.rowcount))
                 elif status_upper in ("PENDING", "PARKED"):
                     # Park state lives on the batch row only. The URL rows must stay VERIFIED
                     # with their batch_id so they remain findable and are never stranded.
-                    cur = conn.execute("SELECT 0 WHERE 0")
+                    updated_count = 0
                 else:
                     cur = conn.execute(
                         "UPDATE urls SET status = ? WHERE batch_id = ? AND status = 'VERIFIED'",
                         (status_upper, batch_id),
                     )
+                    updated_count = max(0, int(cur.rowcount))
                 conn.execute("COMMIT;")
-                return cur.rowcount
+                return updated_count
             except Exception:
                 conn.execute("ROLLBACK;")
                 raise

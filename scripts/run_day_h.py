@@ -31,7 +31,7 @@ def main() -> None:
     args = parser.parse_args()
 
     print("=" * 70)
-    print(" R303 OS // v3.2 — DAY-H LAUNCH PREPARATION CONTROLLER")
+    print(" R303 OS // v3.2 | DAY-H LAUNCH PREPARATION CONTROLLER")
     print("=" * 70)
 
     db = VaultDB()
@@ -54,7 +54,7 @@ def main() -> None:
         r_gold = run_goldmine_pivots(db, limit=250)
         print(f"  - hunt-goldmines: found={r_gold['found']}, inserted={r_gold['inserted']}")
 
-        r_v1 = run_verifier(db, limit=300, use_stealth=True, use_ai=False)
+        r_v1 = run_verifier(db, limit=300, use_stealth=False, use_ai=False)
         print(f"  - verify pass 1: verified={r_v1['verified']}, dead={r_v1['dead']}")
 
         r_mir = run_mirror_expander(db, limit=40)
@@ -64,7 +64,7 @@ def main() -> None:
 
     # 3. 3-Pass Bug-Bounty Verification Lock
     print("\n[3/4] Running 3-Pass Deterministic Bug-Bounty Verification (verify-3x)...")
-    r_3x = run_multipass_verification(db, limit=150, jitter_seconds=0.5, use_stealth=True, use_ai=False)
+    r_3x = run_multipass_verification(db, limit=150, jitter_seconds=0.5, use_stealth=False, use_ai=False)
     print(
         f"  -> 3x Bounty Locked: {r_3x['bounty_locked_3x']} targets, "
         f"flaky={r_3x['flaky_transient']}, dead={r_3x['dead']}, rejected={r_3x['rejected']}"

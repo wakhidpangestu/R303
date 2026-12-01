@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import json
 import logging
 import re
@@ -24,6 +25,7 @@ from r303.lexicon import (
     score_page,
 )
 from r303.normalize import canonicalize_url, unwrap_redirect_url
+from r303.ssrf import SSRFBlockedError, safe_async_get, safe_sync_get, validate_target_url
 
 logger = logging.getLogger(__name__)
 
@@ -118,17 +120,38 @@ def _urlscan_headers() -> dict[str, str]:
     return headers
 
 
+def _run_coro_sync(coro_factory: Any, *, timeout: float | None = None) -> Any:
+    """Run an async coroutine safely whether or not an event loop is already running in this thread."""
+    async def _runner() -> Any:
+        coro = coro_factory()
+        if timeout is not None:
+            return await asyncio.wait_for(coro, timeout=timeout)
+        return await coro
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(_runner())
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+        fut = ex.submit(asyncio.run, _runner())
+        return fut.result(timeout=(timeout + 2.0) if timeout is not None else None)
+
+
 def _get_commoncrawl_cdx_apis(client: httpx.Client, max_indexes: int = 1) -> list[str]:
     apis: list[str] = []
     try:
-        resp = client.get("https://index.commoncrawl.org/collinfo.json", timeout=8.0)
+        resp = safe_sync_get(client, "https://index.commoncrawl.org/collinfo.json", timeout=8.0)
         if resp.status_code == 200:
             colls = resp.json()
             if isinstance(colls, list):
                 for item in colls[:max_indexes]:
                     api = item.get("cdx-api")
                     if api:
-                        apis.append(str(api))
+                        try:
+                            apis.append(validate_target_url(str(api)))
+                        except SSRFBlockedError:
+                            continue
     except Exception as exc:
         logger.debug("CommonCrawl collinfo lookup skipped: %s", exc)
     return apis
@@ -159,7 +182,7 @@ async def _fetch_biolink_hubs_and_extract(hub_urls: list[str], max_hubs: int = 4
 
     async with httpx.AsyncClient(
         timeout=8.5,
-        follow_redirects=True,
+        follow_redirects=False,
         headers={
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -177,31 +200,39 @@ async def _fetch_biolink_hubs_and_extract(hub_urls: list[str], max_hubs: int = 4
                 final_u = norm_hub.fetch_url
                 html = ""
                 try:
-                    resp = await aclient.get(norm_hub.fetch_url)
+                    resp = await safe_async_get(aclient, norm_hub.fetch_url)
                     status_code = resp.status_code
                     final_u = str(resp.url)
                     if 200 <= resp.status_code < 400:
                         html = resp.text or ""
+                except SSRFBlockedError as exc:
+                    logger.warning("SSRF blocked biolink hub fetch (%s): %s", norm_hub.fetch_url, exc)
+                    return
                 except Exception:
                     pass
 
                 # Fallback to Scrapling Fetcher if blocked by basic TLS fingerprint
                 if not html and status_code in (403, 503, None):
                     try:
+                        safe_hub_url = validate_target_url(norm_hub.fetch_url)
                         from scrapling.fetchers import Fetcher
 
                         s_resp = await asyncio.to_thread(
                             Fetcher.get,
-                            norm_hub.fetch_url,
+                            safe_hub_url,
                             stealthy_headers=True,
                             timeout=8,
-                            follow_redirects=True,
+                            follow_redirects=False,
                             retries=0,
                         )
                         status_code = getattr(s_resp, "status", status_code)
                         final_u = str(getattr(s_resp, "url", final_u) or final_u)
+                        validate_target_url(final_u)
                         raw_body = getattr(s_resp, "html_content", None) or getattr(s_resp, "body", b"")
                         html = raw_body.decode("utf-8", errors="ignore") if isinstance(raw_body, bytes) else str(raw_body or "")
+                    except SSRFBlockedError as exc:
+                        logger.warning("SSRF blocked Scrapling biolink fetch (%s): %s", norm_hub.fetch_url, exc)
+                        return
                     except Exception:
                         pass
 
@@ -218,11 +249,17 @@ async def _fetch_biolink_hubs_and_extract(hub_urls: list[str], max_hubs: int = 4
                     root_domain=norm_hub.root_domain,
                 )
 
-                # Extract outbound mirrors if hub either scores >= 25 or slug/title carries judol tokens
-                hub_is_judol = pscore.category == "JUDOL" and (
-                    pscore.score >= 28 or _has_judol_token(f"{norm_hub.canonical_key} {title}")
-                )
-                if not hub_is_judol and not _has_judol_token(f"{norm_hub.canonical_key} {title}"):
+                # Never extract outbound links from blocked/parked, SAFE, or non-biolink allowlisted pages
+                # solely because URL/title contains a generic token like "88" or "slot".
+                if pscore.blocked_or_parked or pscore.category == "SAFE":
+                    return
+                final_norm = canonicalize_url(final_u)
+                if final_norm and not is_biolink_hub_host(final_norm.host, final_norm.root_domain):
+                    if is_allowlisted(final_norm.host, final_norm.root_domain, final_norm.path):
+                        return
+
+                hub_is_judol = pscore.category in ("JUDOL", "DEFACEMENT_JUDOL") and pscore.score >= 28
+                if not hub_is_judol:
                     return
 
                 out_links = extract_link_alternatif_urls(html, final_u, aggressive=True, max_links=35)
@@ -297,7 +334,7 @@ def harvest_biolink_pivots(
         if len(discovered_hub_urls) >= 60:
             break
         try:
-            resp = client.get("https://urlscan.io/api/v1/search/", params={"q": q, "size": 50}, headers=headers, timeout=12.0)
+            resp = safe_sync_get(client, "https://urlscan.io/api/v1/search/", params={"q": q, "size": 50}, headers=headers, timeout=12.0)
             if resp.status_code == 200:
                 for hit in resp.json().get("results", []):
                     page = hit.get("page") or {}
@@ -332,7 +369,7 @@ def harvest_biolink_pivots(
                 "https://web.archive.org/cdx/search/cdx"
                 f"?url={quote(pat, safe='*/.')}&output=json&filter=statuscode:200&from=20250101&limit=25&collapse=urlkey"
             )
-            resp = client.get(wb_url, timeout=7.0)
+            resp = safe_sync_get(client, wb_url, timeout=7.0)
             if resp.status_code == 200:
                 rows = resp.json()
                 if isinstance(rows, list) and len(rows) > 1:
@@ -350,7 +387,7 @@ def harvest_biolink_pivots(
             if len(discovered_hub_urls) >= 85:
                 break
             try:
-                resp = client.get(api, params={"url": pat, "output": "json", "limit": 25, "filter": "status:200"}, timeout=7.0)
+                resp = safe_sync_get(client, api, params={"url": pat, "output": "json", "limit": 25, "filter": "status:200"}, timeout=7.0)
                 if resp.status_code == 200:
                     for line in resp.text.splitlines():
                         if not line.strip():
@@ -361,14 +398,9 @@ def harvest_biolink_pivots(
                 pass
 
     # Passively inspect live hubs and extract outbound syndicate mirrors
-    try:
-        live_hubs, outbound_mirrors = asyncio.run(_fetch_biolink_hubs_and_extract(discovered_hub_urls, max_hubs=45))
-    except RuntimeError:
-        loop = asyncio.new_event_loop()
-        try:
-            live_hubs, outbound_mirrors = loop.run_until_complete(_fetch_biolink_hubs_and_extract(discovered_hub_urls, max_hubs=45))
-        finally:
-            loop.close()
+    live_hubs, outbound_mirrors = _run_coro_sync(
+        lambda: _fetch_biolink_hubs_and_extract(discovered_hub_urls, max_hubs=45)
+    )
 
     # Also keep unprobed high-signal hub candidates if we still have room
     probed_keys = {c["normalized"].canonical_key for c in live_hubs}
@@ -450,7 +482,7 @@ def harvest_cloud_amp_pivots(
         if len(candidates) >= limit:
             break
         try:
-            resp = client.get("https://urlscan.io/api/v1/search/", params={"q": q, "size": 60}, headers=headers, timeout=12.0)
+            resp = safe_sync_get(client, "https://urlscan.io/api/v1/search/", params={"q": q, "size": 60}, headers=headers, timeout=12.0)
             if resp.status_code == 200:
                 for hit in resp.json().get("results", []):
                     page = hit.get("page") or {}
@@ -476,7 +508,7 @@ def harvest_cloud_amp_pivots(
         if len(candidates) >= limit:
             break
         try:
-            resp = client.get("https://crt.sh/", params={"q": pat, "output": "json"}, timeout=9.0)
+            resp = safe_sync_get(client, "https://crt.sh/", params={"q": pat, "output": "json"}, timeout=9.0)
             if resp.status_code == 200:
                 data = resp.json()
                 if isinstance(data, list):
@@ -504,7 +536,7 @@ def harvest_cloud_amp_pivots(
                 "https://web.archive.org/cdx/search/cdx"
                 f"?url={quote(pat, safe='*/.')}&output=json&filter=statuscode:200&from=20250101&limit=25&collapse=urlkey"
             )
-            resp = client.get(wb_url, timeout=7.0)
+            resp = safe_sync_get(client, wb_url, timeout=7.0)
             if resp.status_code == 200:
                 rows = resp.json()
                 if isinstance(rows, list) and len(rows) > 1:
@@ -519,7 +551,8 @@ def harvest_cloud_amp_pivots(
         if len(candidates) >= limit:
             break
         try:
-            resp = client.get(
+            resp = safe_sync_get(
+                client,
                 api,
                 params={"url": "sites.google.com/view/*slot*", "output": "json", "limit": 25, "filter": "status:200"},
                 timeout=7.0,
@@ -592,7 +625,7 @@ def harvest_cluster_pivots(client: httpx.Client, db: VaultDB, limit: int = 100) 
         if len(candidates) >= limit:
             break
         try:
-            resp = client.get("https://urlscan.io/api/v1/search/", params={"q": q, "size": 50}, headers=headers, timeout=12.0)
+            resp = safe_sync_get(client, "https://urlscan.io/api/v1/search/", params={"q": q, "size": 50}, headers=headers, timeout=12.0)
             if resp.status_code != 200:
                 continue
             for hit in resp.json().get("results", []):
@@ -656,8 +689,8 @@ def run_goldmine_pivots(
         def _fetch_q(src_tag: str, q_str: str) -> list[dict[str, Any]]:
             out: list[dict[str, Any]] = []
             try:
-                with httpx.Client(timeout=5.5, follow_redirects=True, headers=headers) as cl:
-                    r = cl.get("https://urlscan.io/api/v1/search/", params={"q": q_str, "size": 40})
+                with httpx.Client(timeout=5.5, follow_redirects=False, headers=headers) as cl:
+                    r = safe_sync_get(cl, "https://urlscan.io/api/v1/search/", params={"q": q_str, "size": 40})
                     if r.status_code == 200:
                         for hit in r.json().get("results", []):
                             page = hit.get("page") or {}
@@ -709,10 +742,12 @@ def run_goldmine_pivots(
         biolink_out_cands: list[dict[str, Any]] = []
         if hub_urls:
             try:
-                _, biolink_out_cands = asyncio.run(
-                    asyncio.wait_for(_fetch_biolink_hubs_and_extract(hub_urls, max_hubs=8), timeout=4.2)
+                _, biolink_out_cands = _run_coro_sync(
+                    lambda: _fetch_biolink_hubs_and_extract(hub_urls, max_hubs=8),
+                    timeout=4.2,
                 )
-            except Exception:
+            except Exception as exc:
+                logger.warning("Fast biolink hub unwrap failed: %s", exc)
                 biolink_out_cands = []
 
         all_fast = [*biolink_out_cands, *gathered][:limit]
@@ -737,7 +772,7 @@ def run_goldmine_pivots(
     cloud_cap = max(40, int(limit * 0.38))
     cluster_cap = max(25, limit - biolink_cap - cloud_cap + 30)
 
-    with httpx.Client(timeout=12.0, follow_redirects=True, headers={"User-Agent": "R303/3.1"}) as client:
+    with httpx.Client(timeout=12.0, follow_redirects=False, headers={"User-Agent": "R303/3.1"}) as client:
         cdx_apis = _get_commoncrawl_cdx_apis(client, max_indexes=1)
         biolink_cands = harvest_biolink_pivots(client, db, limit=biolink_cap, cdx_apis=cdx_apis)
         cloud_cands = harvest_cloud_amp_pivots(client, limit=cloud_cap, cdx_apis=cdx_apis)

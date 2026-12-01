@@ -3,14 +3,15 @@
 ## Start it
 
 ```powershell
-.\.venv\Scripts\python.exe -m r303 serve                 # dashboard + discovery pipeline (what START.bat runs)
-.\.venv\Scripts\python.exe -m r303 dashboard             # dashboard only
+.\.venv\Scripts\python.exe scripts\supervise.py --with-dashboard   # supervised dashboard + discovery (what START.bat runs)
+.\.venv\Scripts\python.exe -m r303 serve                           # dashboard + discovery pipeline (direct)
+.\.venv\Scripts\python.exe -m r303 dashboard                       # dashboard only
 ```
 
 Serves `http://127.0.0.1:8787`.
 
-- `START.bat` — starts everything under the supervisor
-- `STATUS.bat` — read-only status probe, does not disturb a running instance
+- `START.bat`: launches `scripts/supervise.py --with-dashboard` (dashboard + discovery under auto-restart supervision)
+- `STATUS.bat`: read-only status probe, does not disturb a running instance
 
 ## Realtime architecture
 
@@ -38,7 +39,7 @@ Frame keys:
 
 | Endpoint | Cost |
 |---|---|
-| `/api/stats` (cold) | ~1.9 s — it rebuilds the whole 3D graph |
+| `/api/stats` (cold) | ~1.9 s (rebuilds the whole 3D graph) |
 | `/api/stats` (warm, 10 s TTL) | **2–3 ms** |
 | `/api/stats/live` (cheap counters) | ~40 ms |
 | `/api/graph` | ~2.5 s, ~477 KB |
@@ -92,15 +93,15 @@ with connect("ws://127.0.0.1:8787/ws/live", open_timeout=10) as ws:
 
 - The 3D view is Three.js; nodes animate in as `new_nodes` arrive.
 - CSP note: `three.min.js` is the deprecated UMD build and prints a console warning.
-- Inline `onclick` handlers receive scraped titles and URLs. `esc()` must map `'` to
-  `\u0027` (a JS-inert form) — plain HTML entity escaping is **not** safe inside a JS string
-  literal, because the browser decodes entities before the JS parser sees them.
+- Inline `onclick` handlers receive scraped titles and URLs. `esc()` must escape `\` first
+  and map `'` to `\u0027` (a JS-inert form): plain HTML entity escaping is **not** safe inside
+  a JS string literal, because the browser decodes entities before the JS parser sees them.
 
 ## Troubleshooting
 
 | Symptom | Cause |
 |---|---|
-| counters show 0 while pipeline runs | stats refreshed only at cycle end — use `quick_counts` |
+| counters show 0 while pipeline runs | stats refreshed only at cycle end; use `quick_counts` |
 | port 8787 already in use | an earlier instance is still running; stop it or restart |
 | `/api/stats` slow every call | cache TTL bypassed, or `get_stats()` called on a tick |
 | dashboard loads but no live updates | WebSocket blocked by a proxy; a slow fallback poll still runs |

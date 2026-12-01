@@ -1,8 +1,8 @@
-# R303 skill — installation and portability
+# R303 skill: installation and portability
 
 This directory is a self-contained **agent skill**. It works with any agent that reads
 `SKILL.md` + YAML frontmatter (Claude Code, Codex, Cursor, DSH, and similar), because it
-contains no tool-calling or framework-specific instructions — only Markdown that tells an
+contains no tool-calling or framework-specific instructions: only Markdown that tells an
 agent how to operate the R303 CLI.
 
 ## Install
@@ -38,6 +38,7 @@ r303/
     submission.md          official rules, batching, Day-H runner safety
     dashboard.md           API, WebSocket, latency, troubleshooting
     operations.md          24/7 running, supervisor, failure modes
+    troubleshooting.md     diagnosing stalled stages, zero counters, recovery
     measurements.md        all measured numbers + honest gaps
 ```
 
@@ -77,4 +78,4 @@ carries double-encoding damage.
 
 If you change behaviour in the code, update the matching reference file and re-run
 `validate_skill.py`. The skill is documentation an agent will act on, so a stale figure is a
-real defect — the measurements file states this explicitly.
+real defect (the measurements file states this explicitly).

@@ -2,99 +2,105 @@
 
 **R** = radar. **303** = angka judol.
 
-Radar untuk infrastruktur judi online ilegal Indonesia: penemuan, verifikasi, dan pelaporan.
+Radar otonom untuk infrastruktur judi online ilegal Indonesia: **penemuan diferensial, verifikasi forensik 3-pass, pemetaan sindikat 3D, dan pelaporan presisi.**
 
-Dibuat untuk [IMPHNEN Hackathon Berantas Web Ilegal di Indo](https://imphnen.dev/hackaton-anti-judol) — **satu entri valid = satu poin**, jendela submit 5 Des 00.00 → 6 Des 00.00 WIB 2026.
+Dibuat untuk [IMPHNEN Hackathon Berantas Web Ilegal di Indo](https://imphnen.dev/hackaton-anti-judol) (jendela submit 5 Des 00.00 -> 6 Des 00.00 WIB 2026: **satu entri valid = satu poin**).
 
 ---
 
-## 0. Cara menyalakan
+## Ringkasan Kapasitas & Keunggulan
 
-> **Punya agent AI?** Skill `r303` sudah tersedia — agent mana pun bisa langsung
-> mengoperasikan tool ini tanpa membaca kode. Lihat [bagian 8](#8-skill-untuk-agent-ai).
+- **Korpus Pra-Adjudikasi:** menambang `1.888.914` domain TrustPositif Komdigi secara diferensial + perluasan path on-site (`path_surface`), dengan **100.000+ entri `VERIFIED`** (`>99%` berstatus `BOUNTY_LOCKED_3X`) dan **4.900+ root cluster** di Vault lokal.
+- **Zero-False-Positive Quality Gate:** memisahkan target kuat (Tier A/B), soft weak routes (Tier C seperti `/login`, `/privacy-policy`), serta `hard_reject` (shortener & halaman parkir) agar slot submit tidak terbuang.
+- **Security-Hardened Workbench:** dilengkapi shared SSRF & DNS-rebinding guard (`r303/ssrf.py`), proteksi CSRF/Origin/Host pada dashboard lokal, sanitasi XSS & CSV formula injection, serta prompt-injection guard untuk AI verifier.
+- **Agent-Ready:** dilengkapi skill portabel (`skill/r303/`) sehingga agent AI apa pun bisa mengoperasikan pipeline, mendiagnosa bottleneck, dan mengekspor batch siap submit.
 
-**Klik dua kali `START.bat`.** Jendela akan terbuka:
+---
 
-```
+## 0. Cara Menyalakan
+
+> **Punya agent AI?** Skill `r303` sudah tersedia di `skill/r303/`, jadi agent mana pun bisa langsung mengoperasikan tool ini tanpa membaca kode sumber. Lihat [Bagian 8](#8-skill-untuk-agent-ai).
+
+**Klik dua kali [`START.bat`](START.bat).** Jendela terminal akan terbuka:
+
+```text
  R303 sedang dinyalakan...
  Dashboard : http://127.0.0.1:8787
  Hentikan  : tutup jendela ini (atau Ctrl+C)
 ```
 
-Lalu buka <http://127.0.0.1:8787>.
+Lalu buka **<http://127.0.0.1:8787>**.
 
-> **Biarkan jendela itu terbuka.** Menutupnya = sistem berhenti. Supervisor di dalamnya
-> otomatis menyalakan ulang pipeline kalau proses mati, tapi tidak bisa membangunkan laptop
-> yang sleep atau shutdown.
+> **Biarkan jendela itu terbuka.** Menutupnya = sistem berhenti. Supervisor di dalamnya otomatis menyalakan ulang pipeline jika proses mati, tetapi tidak bisa membangunkan komputer yang sleep atau shutdown.
 
 | File | Fungsi |
-|---|---|
-| **`START.bat`** | Nyalakan semuanya: dashboard + penemuan kontinu + supervisor |
-| **`STATUS.bat`** | Cek status tanpa mengganggu proses yang jalan |
+| :--- | :--- |
+| **`START.bat`** | Menyalakan semuanya sekaligus: Dashboard 3D + Pipeline penemuan kontinu + Supervisor |
+| **`STATUS.bat`** | Cek ringkasan status Vault dan proses tanpa mengganggu pipeline yang berjalan |
 
-### Manual (tanpa `.bat`)
+### Menjalankan Manual (tanpa `.bat`)
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\supervise.py --with-dashboard   # produksi
-.\.venv\Scripts\python.exe -m r303 serve                           # dashboard + penemuan
-.\.venv\Scripts\python.exe -m r303 continuous                      # penemuan saja
+.\.venv\Scripts\python.exe scripts\supervise.py --with-dashboard   # produksi (recommended)
+.\.venv\Scripts\python.exe -m r303 serve                           # dashboard + pipeline kontinu
+.\.venv\Scripts\python.exe -m r303 continuous                      # pipeline penemuan saja
 ```
 
-### Instalasi dari nol (sekali, di mesin baru)
+### Instalasi dari Nol (Mesin Baru)
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -U pip
 .\.venv\Scripts\python.exe -m pip install -e .
+Copy-Item .env.example .env
 ```
 
-Butuh binary Go di `GO_BIN_DIR` (default `C:\Users\<you>\go\bin`): `dnsx`, `subfinder`, `pd-httpx`, `katana`, `gau`, `xurlfind3r`, `certstream-server-go`.
+- **Binary Go opsional/OSINT** di `GO_BIN_DIR` (default `~/go/bin`): `dnsx`, `subfinder`, `pd-httpx`, `katana`, `gau`, `xurlfind3r`, `certstream-server-go`.
+- **API Key AI (Opsional):** DeepSeek/Gemini bisa dimasukkan langsung lewat tab **Settings & Write-Up** di dashboard (`Save & Hot-Reload .env`) untuk second-opinion pada kasus borderline. Tanpa API key pun sistem tetap berjalan penuh menggunakan **Local Deep DOM Forensic Engine**.
 
 ---
 
-## 1. Yang membuat R303 berbeda
+## 1. Yang Membuat R303 Berbeda
 
-Sebagian besar peserta akan memakai sumber publik yang sama: URLScan, crt.sh, CertStream, subfinder. Report mereka akan mirip. R303 mengambil dua jalur yang tidak dipakai publik, dan keduanya **diukur**, bukan diasumsikan.
+Sebagian besar peserta memakai sumber publik yang sama (URLScan, crt.sh, CertStream, subfinder), sehingga daftar temuan mereka cenderung mirip. R303 mengambil dua jalur yang jarang dipakai dan **keduanya terukur**:
 
-### A. Blocklist Komdigi sebagai *sumber*, bukan sekadar filter
+### A. Blocklist Komdigi sebagai *Sumber*, Bukan Sekadar Filter
 
-`data/trustpositif_domains.txt` berisi **1.888.914 domain** yang sudah **diadjudikasi negara** sebagai infrastruktur judi ilegal. Tool publik memakainya sebagai daftar blokir. R303 memakainya sebagai korpus benih pra-adjudikasi dan menambangnya secara diferensial: hanya domain yang belum ada di vault dan masih hidup hari ini.
+`data/trustpositif_domains.txt` berisi **1.888.914 domain** yang sudah **diadjudikasi negara** sebagai infrastruktur judi ilegal. Tool biasa memakainya sebagai daftar blokir. R303 memakainya sebagai korpus benih dan menambangnya secara diferensial: hanya domain yang belum ada di Vault dan masih merespons aktif hari ini.
 
-Kapasitas terukur di mesin ini:
+Kapasitas terukur di mesin lokal:
 
-| Tahap | Kapasitas |
-|---|---|
-| `dnsx` batch 2.400, 300 thread | 14.365 domain diuji/menit → 26% resolve |
-| HTTP probe konkurensi 300, timeout 8s | ~53 host/detik |
-| Live rate pada host ter-resolve | **47%** |
+| Tahap | Kapasitas Terukur |
+| :--- | :--- |
+| `dnsx` batch 2.400, 300 thread | `14.365` domain diuji/menit -> `26%` resolve |
+| HTTP probe konkurensi 300, timeout 8s | `~53` host/detik |
+| Live rate pada host ter-resolve | **`47%`** |
 
-Presisinya tinggi karena asalnya bukan tebakan: negara sudah menyatakan domain itu judi.
+### B. Permukaan Path (`path_surface`): Satu Situs = Puluhan Entri Sah
 
-### B. Permukaan path: satu situs = puluhan entri sah
+Aturan resmi mempertahankan **path** secara case-sensitive (`site.com` dan `site.com/amp.html` dihitung sebagai **dua entri berbeda**). Tool lain berhenti di root domain.
 
-Aturan resmi mempertahankan **path** secara case-sensitive dan menyatakan `site.com` dan `site.com/amp.html` sebagai **dua entri berbeda**. Tool lain berhenti di root domain.
+- Terukur: **rata-rata `25` entri per host** (maksimum `2.269` path pada satu portal).
+- Root domain yang masuk allowlist (seperti `.go.id` / `.ac.id`) dijaga ketat: hanya subpath defacement yang lolos, domain induk instansi tidak pernah dipromosikan ke `VERIFIED`.
 
-Terukur: **rata-rata 25 entri per host** (maksimum 2.269 path pada satu portal).
+### C. Quality Gate (`Tier A/B/C` + `hard_reject`)
 
-Namun ini punya batas yang jujur harus disebut — lihat bagian 3.
+Skor leksikon otomatis tidak bisa membedakan halaman konten judi dari *privacy policy* situs yang sama, karena footer situs judi memuat kata `"slot/togel/deposit"` di setiap halaman. R303 memisahkan:
 
-### C. Quality gate
+| Kelas | Arti | Contoh | Status Submit |
+| :--- | :--- | :--- | :--- |
+| **Tier A** | Halaman konten dalam | `/game/slot/joker`, `/category/188bet-slot` | Prioritas tinggi |
+| **Tier B** | Halaman bernama level-1 | `/promotion`, `/sportsbook` | Prioritas normal |
+| **Tier C (Soft Weak)** | Rute fungsional/boilerplate | `/privacy-policy`, `/login`, `/register`, `/lang/id` | Tidak dipromosikan |
+| **`hard_reject`** | Shortener, bio-link root, atau halaman parkir/dijual | `heylink.me/...`, `Sedo domain for sale` | Diblokir permanen dari batch |
 
-Skor leksikon otomatis tidak bisa membedakan halaman konten judi dari *privacy policy* situs yang sama, karena footer situs judi memuat kata "slot/togel/deposit" di **setiap** halaman. R303 mengklasifikasikan bentuk path:
-
-| Tier | Arti | Contoh |
-|---|---|---|
-| **A** | halaman konten dalam | `/game/slot/joker`, `/category/188bet-slot` |
-| **B** | halaman bernama level-1 | `/promotion`, `/sportsbook` |
-| **C** | lemah, **tidak pernah dikirim** | `/privacy-policy`, `/login`, `/register`, `/lang/id` |
-
-Terukur: **19,9%** entri yang terkumpul otomatis adalah tier C. Tidak pernah memakan slot submit.
+Terukur: **19,9%** entri yang terkumpul otomatis adalah Tier C dan ditahan agar tidak pernah memakan kuota submit.
 
 ---
 
-## 2. Arsitektur
+## 2. Arsitektur Sistem
 
-```
+```text
               data/trustpositif_domains.txt   (1.89M, adjudikasi Komdigi)
                                  |
                                  v
@@ -106,13 +112,13 @@ Terukur: **19,9%** entri yang terkumpul otomatis adalah tier C. Tidak pernah mem
                                  |  host hidup + konten judi
                                  v
               +------------------+------------------+
-              |            path_surface             |   crawl navigasi situs
-              |           (pengali skor)            |   sendiri, robots.txt
-              +------------------+------------------+   dihormati, dedup isi
+              |            path_surface             |   crawl navigasi situs,
+              |     (allowlist & SSRF guarded)      |   robots.txt dihormati,
+              +------------------+------------------+   dedup isi & cross-host
                                  |  ~25 entri / host
                                  v
               +------------------+------------------+
-              |            quality gate             |   tier A/B/C +
+              |            quality gate             |   tier A/B/C, hard_reject,
               |                                     |   konsistensi judul
               +------------------+------------------+
                                  |
@@ -124,202 +130,172 @@ Terukur: **19,9%** entri yang terkumpul otomatis adalah tier C. Tidak pernah mem
                                  |
                                  v
               +------------------+------------------+     +---------------------+
-              |           submit queues             |---->|     dayh_runner     |
-              |        (batch 20 / post)            |     |   jeda 3 detik      |
+              |           submit queues             |---->|  dayh_runner / API  |
+              |   (batch 20/post, root-first opt)   |     |   jeda 3 detik      |
               +------------------+------------------+     +---------------------+
                                  |
                                  v
               +------------------+------------------+
-              |          pipeline (24/7)            |--->  dashboard
-              |                                     |      /ws/live (3D realtime)
+              |          pipeline (24/7)            |--->  dashboard (:8787)
+              |      (single-loop lifespan)         |      /ws/live (3D realtime)
               +-------------------------------------+
 ```
 
-Setiap tahap mengukur dirinya; tahap yang berhenti menghasilkan dicatat `WARN`, bukan berputar diam-diam.
+Setiap tahap mengukur dirinya sendiri; tahap yang berhenti menghasilkan dicatat `WARN`, bukan berputar diam-diam.
 
 ---
 
-## 3. Batas yang harus diketahui (jujur)
+## 3. Batas yang Harus Diketahui (Jujur)
 
-Ini bukan sistem yang "menang otomatis". Tiga batasan nyata:
+Tiga batasan nyata yang tetap harus diperhatikan operator saat hari-H:
 
-**1. Path-level entries berisiko ditolak panitia.**
+1. **Path-level entries berisiko ditolak reviewer manual.**
+   Aturan dedup memang menghitung empat rute internal satu portal sebagai empat entri sah. Namun reviewer membuka link satu per satu. Pengukuran pada host terburuk (`vpnslotfafa88.fun`: 84 entri dengan 1 judul unik) dan simulasi reviewer pada 14 host terbesar memberi **survival rate `78,6%`** (3 host terburuk `17%`).
+   Mitigasi aktif di `db.py`:
+   - Host dengan semua entri berjudul identik dibatasi **1 entri per post**.
+   - Maksimum **4 entri per host** per post (dari 20).
+   - Tier C dan `hard_reject` tidak pernah masuk batch.
+   - Mode `--root-first --per-host 1` tersedia untuk menghabiskan klaim domain-root terkuat lebih dulu.
 
-Aturan dedup memang menghitung empat rute internal satu portal sebagai empat entri. Tapi panitia membuka linknya satu per satu. Diukur pada host terburuk: `vpnslotfafa88.fun` punya **84 entri dengan 1 judul unik** — semuanya halaman identik. Uji simulasi reviewer teliti (uji judul) pada 14 host terbesar memberi **survival rate 78,6%**; tiga host terburuk hanya **17%**.
+2. **Vektor non-standar yang diukur rendah (tidak dipaksakan sebagai sumber utama).**
 
-Mitigasi yang sudah terpasang:
+| Vektor | Hasil Terukur | Keputusan |
+| :--- | :--- | :--- |
+| Nameserver reverse-clustering | 4 grup NS berisi >=3 domain dari 400 | Dibuang sebagai sumber utama |
+| Certificate SAN siblings | 3 dari 83 cert membawa domain lain | Sekunder (graf 3D saja) |
+| Reverse-WHOIS | Mayoritas email `abuse@` registrar | Dibuang |
+| Favicon / kit fingerprint | 65 hash unik dari 66 sampel | Sekunder (graf 3D saja) |
 
-- Host yang semua entrinya berjudul sama dibatasi **1 entri per post**
-- Maksimum 4 entri per host per post (dari 20)
-- Tier C tidak pernah dikirim
-
-Tapi entri path tetap **bukti lebih lemah** daripada domain root. Antrean saat ini ~15% domain root, ~85% path. Kalau ingin aman, kirim yang root-heavy lebih dulu.
-
-**2. Vektor non-standar saya yang gagal (dibuang, bukan dipaksakan).**
-
-| Vektor | Hasil terukur | Keputusan |
-|---|---|---|
-| Nameserver reverse-clustering | 4 grup NS berisi ≥3 domain dari 400 | dibuang |
-| Certificate SAN siblings | 3 dari 83 cert membawa domain lain | dibuang |
-| Reverse-WHOIS | semua email `abuse@` registrar, bukan registrant | dibuang |
-| Favicon / kit fingerprint | 65 hash unik dari 66 | dibuang |
-
-Yang bertahan hanya dua (blocklist diferensial + permukaan path), karena keduanya bertumpu pada data yang sudah diadjudikasi negara.
-
-**3. `dayh --live` belum pernah diuji ke form sungguhan.**
-
-Runner sudah punya pengaman (dry-run default, jeda 3s dipersist, validasi ulang, deteksi duplikat), tapi belum ada POST nyata ke kompetisi. Uji satu post kecil sebelum 00.00.
+3. **`dayh --live` belum diuji ke form kompetisi sungguhan.**
+   Runner memiliki pengaman lengkap (dry-run default, jeda 3 detik dipersist lintas restart, validasi ulang aturan resmi, deteksi `DUPLICATE`, detach link invalid). Tetap uji **1 post kecil** saat form resmi baru dibuka sebelum menjalankan loop penuh.
 
 ---
 
-## 4. Perintah
+## 4. Perintah CLI
 
 | Perintah | Fungsi |
-|---|---|
-| `r303 serve` | dashboard + penemuan kontinu |
-| `r303 continuous` | penemuan kontinu saja |
-| `r303 surface --limit 60` | perluas host hidup menjadi semua halaman nyatanya |
-| `r303 mine-blocklist --batch 2400` | tambang blocklist Komdigi secara diferensial |
-| `r303 export-batch --root-first` | cetak 20 link, domain-root diutamakan |
-| `r303 dayh` | **dry-run**: tulis batch siap-tempel tiap 3 detik |
-| `r303 dayh --root-first` | posting urutan aman: domain dulu, path belakangan |
-| `r303 dayh --live` | posting sungguhan (butuh kontrak form + cookie sesi) |
-| `r303 stats` | ringkasan vault |
+| :--- | :--- |
+| `r303 serve` | Menyalakan dashboard (`:8787`) + continuous discovery pipeline dalam satu event loop |
+| `r303 continuous` | Menjalankan continuous discovery pipeline saja |
+| `r303 surface --limit 60` | Memperluas host hidup menjadi halaman-halaman nyatanya |
+| `r303 mine-blocklist --batch 2400` | Menambang blocklist Komdigi secara diferensial |
+| `r303 export-batch --root-first` | Mencetak 20 link dengan domain-root diutamakan |
+| `r303 dayh` | **Dry-run:** menulis batch siap-tempel tiap 3 detik ke `data/exports/` |
+| `r303 dayh --root-first` | Urutan aman: domain-root dulu, path belakangan |
+| `r303 dayh --live` | Posting langsung (butuh kontrak form + cookie sesi) |
+| `r303 stats` | Ringkasan statistik Vault |
 
-### Mode urutan batch
+### Mode Urutan Batch
 
-Antrean saat ini **15% domain-root, 85% path**. Keduanya sah menurut aturan dedup, tapi domain-root adalah bukti yang tidak bisa dibantah, sedangkan empat rute satu portal bisa dibaca panitia sebagai satu situs. Karena itu ada tiga mode:
+Untuk hari-H, disarankan menghabiskan klaim **root-first** lebih dulu:
 
-| Mode | Perintah | Isi batch (contoh nyata) |
-|---|---|---|
-| Campur (default) | `r303 export-batch` | 8 root + 12 path, 11 host |
-| **Root-first** | `r303 export-batch --root-first --per-host 1` | **20 root, 20 host, 0 path** |
-| Ketat | `r303 dayh --root-first --per-host 1` | 20 domain berbeda, maks 1/host |
+| Mode | Perintah | Karakter Batch |
+| :--- | :--- | :--- |
+| Campur (default) | `r303 export-batch` | Gabungan root + path (maks 4/host) |
+| **Root-first** | `r303 export-batch --root-first --per-host 1` | **20 domain-root berbeda, 20 host, 0 path** |
+| Ketat Day-H | `r303 dayh --root-first --per-host 1` | 20 domain berbeda, maks 1/host, jeda 3s |
 
-Untuk hari-H, gunakan `--root-first`: habiskan klaim terkuat lebih dulu.
-
-Script pendukung: `scripts\supervise.py`, `scripts\status.py`, `scripts\backfill_titles.py`, `scripts\queue_mix.py`, `scripts\batch_modes.py`, `scripts\run_day_h.py`.
+Script pendukung di `scripts/`: `supervise.py`, `status.py`, `backfill_titles.py`, `queue_mix.py`, `batch_modes.py`, `run_day_h.py`, `validate_skill.py`, `package_skill.py`.
 
 ---
 
 ## 5. Runbook Day-H
 
-**Sebelum window.**
+**Sebelum window buka:**
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\status.py      # cek siap-submit
+.\.venv\Scripts\python.exe scripts\status.py      # cek stok siap-submit
 .\.venv\Scripts\python.exe -m r303 dayh           # uji format batch (dry-run)
 ```
 
-Periksa `data\exports\dayh_queue\`: tiap file ≤20 baris `https://…`, tanpa baris kosong, maks 4 entri/host.
+Periksa `data/exports/autosubmit_queue/`: setiap file berisi maksimal 20 baris `https://...`, tanpa baris kosong, dan maksimal 4 entri/host.
 
-**Saat window buka.** Rebut klaim secepat mungkin — dedup resmi: *yang lebih dulu tercatat yang
-
-memegang link*. Kapasitas form: 20 link/post, jeda 3 detik → hingga 576.000 entri/24 jam.
+**Saat window buka:** Rebut klaim secepat mungkin (kapasitas form: 20 link/post, jeda 3 detik -> hingga `576.000` entri/24 jam).
 
 ```powershell
-# URUTAN AMAN: domain-root dulu, maks 1 entri per host, parkir untuk tempel
+# URUTAN AMAN: domain-root dulu, maks 1 entri per host, parkir untuk tempel manual
 .\.venv\Scripts\python.exe -m r303 dayh --root-first --per-host 1
 
-# kalau kontrak form + cookie sesi sudah diisi di .env
+# Jika form tanpa CAPTCHA & kontrak form + cookie sesi sudah diisi
 .\.venv\Scripts\python.exe -m r303 dayh --root-first --per-host 1 --live
 ```
 
-Pengaman di `r303/dayh_runner.py`:
-
-- **Dry-run default.** Tidak ada yang dikirim tanpa kontrak form eksplisit.
-- Jeda 3 detik pada jam monotonik **dan dipersist** lintas restart.
-- Validasi ulang aturan resmi tepat sebelum kirim.
-- Sukses butuh penanda positif (`berhasil/sukses/diterima/…`).
-- Penanda duplikat = link hilang → `CLAIMED_OTHER`, **tidak pernah dikirim ulang**.
-- `2xx` tanpa penanda → diparkir untuk manusia, bukan ditebak.
+Pengaman di [`r303/dayh_runner.py`](r303/dayh_runner.py):
+- **Dry-run default:** tidak ada request POST keluar tanpa kontrak form eksplisit.
+- **Jeda 3 detik** dihitung pada monotonic clock (`spacing_ok` dicek sebelum reservasi batch) dan dipersist lintas restart.
+- **Deteksi teks terlihat (`_visible_text`):** menghapus `<script>`, `<style>`, dan tag HTML sebelum mencocokkan marker sukses/duplikat agar class CSS seperti `btn-success` tidak memicu false positive.
+- **Link invalid dilepas (`_release_bad_links`):** link yang di-drop oleh `validate_batch` tidak pernah ikut ditandai `SUBMITTED`.
+- **Penanda duplikat:** langsung ditandai `CLAIMED_OTHER`, tidak pernah dikirim ulang.
 
 ---
 
-## 6. Kepatuhan
+## 6. Kepatuhan & Hardening Keamanan
 
-- **Pasif saja.** Hanya GET publik terhadap halaman yang dipublikasikan situs itu sendiri.
-- **robots.txt dihormati** pada crawl permukaan.
-- Tidak ada path yang direkayasa: setiap kandidat berasal dari `href` on-site.
-- `solve_cloudflare` dimatikan secara default; halaman yang menantang diparkir, bukan dipaksa.
-- Tujuannya menghasilkan bukti; pemblokiran adalah keputusan otoritas.
-
----
-
-## 7. Status pengujian
-
-`22 passed` — mencakup tidak-raise pada input adversarial, pemulihan payload lintas restart, deteksi 200-"Duplicate", preservasi jeda 3 detik, dan verifier yang tidak lagi membakar baris pada 403/5xx.
-
-Lihat [AUDIT.md](AUDIT.md) untuk audit kritis sistem awal (8 bug submission, XSS, risiko diskualifikasi, analisis 1,89 juta blocklist).
+- **Pasif & Patuh `robots.txt`:** hanya `GET` publik terhadap halaman yang dipublikasikan situs itu sendiri; path tidak direkayasa.
+- **Anti-Cloudflare Bypass Default:** `use_stealth=False` dan `solve_cloudflare=False` secara default pada seluruh CLI & script (`verify`, `verify-3x`, `wave-harvest`, `reverify-all`, `run_day_h.py`).
+- **SSRF & TLS Guard (`r303/ssrf.py`):** seluruh fetcher HTTP/OSINT menggunakan `verify=True`, `follow_redirects=False`, dan validasi IP publik di setiap hop redirect (memblokir loopback, LAN privat, dan cloud metadata).
+- **Dashboard & Export Security (`r303/dashboard.py`):** validasi `Host`, `Sec-Fetch-Site`, `Origin`/`Referer`, token CSRF `X-R303-Token`, guard WebSocket `/ws/live`, allowlist HTTPS untuk `DEEPSEEK_BASE_URL`, escaping `\`/`\r`/`\n` anti-XSS, serta sanitasi CSV formula injection (`=`, `+`, `-`, `@`).
+- **Prompt Injection Guard (`r303/ai_verifier.py`):** data scrape dibungkus delimiter `<untrusted_page_data>`, dan output `SAFE` dari LLM tidak dapat menimpa skor forensik DOM berkeyakinan tinggi (`score >= 65`).
 
 ---
 
-## 8. Skill untuk agent AI
+## 7. Status Pengujian
 
-Tool ini dibungkus sebagai **skill agent** portabel: satu folder Markdown yang bisa langsung
-dipakai agent mana pun (Claude Code, Codex, Cursor, DSH, dan sejenisnya) tanpa membaca kode
-sumber.
-
-### Isi
-
+```powershell
+.\.venv\Scripts\python.exe -m pytest -v tests
 ```
+
+**`43 passed, 0 failed, 0 warnings`**:
+- [`tests/test_core.py`](tests/test_core.py) (`22` tests): kanonikalisasi, leksikon, anti-edu/news guard, 3-pass verifier, clustering 3D, submit rules, `AutosubmitController`, dan kontrak UI/autopilot.
+- [`tests/test_validator.py`](tests/test_validator.py) (`6` tests): pembobotan locale Indonesia vs situs judi asing, word boundaries, dan status retry/parked.
+- [`tests/test_audit_fixes.py`](tests/test_audit_fixes.py) (`15` tests): regresi keamanan & reliability (SSRF redirect block, CSRF/Host/Origin guard, `DEEPSEEK_BASE_URL` allowlist, CSV formula escaping, backslash XSS, prompt-injection guard, `promote_fully_observed` & `create_batch` hard-reject/pagination, Pass-1 retry `UnboundLocalError`, `path_surface` allowlist `.ac.id`/`.go.id`, deteksi `PINJOL_ILEGAL` & allowlist fintech OJK, `dayh_runner` bad-link detach, dan cross-loop `pipeline.stop()`).
+
+Lihat [`AUDIT.md`](AUDIT.md) untuk catatan arsip historis audit pra-perbaikan awal (30 Nov 2026).
+
+---
+
+## 8. Skill untuk Agent AI
+
+Tool ini dibungkus sebagai **skill agent** portabel di `skill/r303/`:
+
+```text
 skill/r303/
-  SKILL.md                 entry point: mental model, non-negotiables, router referensi
+  SKILL.md                     entry point: mental model, non-negotiables, router referensi
   references/
-    cli.md                 semua perintah + flag
-    discovery.md           cara host ditemukan, yield terukur, vektor yang DITOLAK
-    verification.md        siklus status, grade, quality gate, distinctness
-    submission.md          aturan resmi, batching, keamanan Day-H runner
-    dashboard.md           API, WebSocket, latensi, troubleshooting
-    operations.md          jalan 24/7, supervisor, mode kegagalan
-    measurements.md        semua angka terukur + celah yang jujur
-  INSTALL.md               cara pasang di berbagai agent
+    cli.md                     perintah CLI, env vars, database
+    discovery.md               mining blocklist, path_surface, quality gate
+    verification.md            3-pass verifier, Deep DOM, ai_verifier
+    submission.md              batching, root-first, dayh_runner, aturan IMPHNEN
+    dashboard.md               endpoint FastAPI, /ws/live, graf 3D
+    operations.md              runbook Day-H, supervisor, recovery
+    measurements.md            angka terukur & jalur yang dibuang
+    troubleshooting.md         diagnosa masalah umum & pemulihan
+  INSTALL.md                   cara pasang di berbagai agent
 ```
 
-`SKILL.md` adalah satu-satunya file yang dimuat default; referensi diambil sesuai kebutuhan,
-sehingga konteks agent tetap kecil.
-
-### Pasang
+### Pasang & Validasi
 
 ```powershell
 # Windows - ke lokasi skill bersama
 Copy-Item -Recurse skill\r303 "$env:USERPROFILE\.agents\skills\r303"
 
-# atau ke Claude Code
-Copy-Item -Recurse skill\r303 "$env:USERPROFILE\.claude\skills\r303"
-```
-
-```bash
-# macOS / Linux
-cp -r skill/r303 ~/.agents/skills/
-```
-
-Atau pakai paket siap-kirim:
-
-```powershell
+# Paket siap-kirim & validasi
 .\.venv\Scripts\python.exe scripts\package_skill.py   # dist/r303-skill.zip
+.\.venv\Scripts\python.exe scripts\validate_skill.py  # validasi frontmatter & referensi
 ```
 
-### Validasi
+---
 
-```powershell
-.\.venv\Scripts\python.exe scripts\validate_skill.py
-```
+## 9. Visi & Rekomendasi Arsitektur Anti-Judol Nasional (untuk Komdigi)
 
-Memeriksa frontmatter YAML, `name` cocok dengan nama direktori, panjang dan kata kunci
-`description`, semua file referensi yang dirujuk benar-benar ada, dan tidak ada kerusakan
-encoding.
+Pemblokiran konvensional berbasis daftar DNS ISP lokal mudah ditembus melalui **DNS-over-HTTPS (DoH)**, **VPN**, **Cloudflare Anycast**, **Encrypted Client Hello (ECH)**, dan rotasi domain murah harian. Agar pemblokiran bersifat permanen dari hulu ke hilir, R303 dirancang sebagai fondasi **Radar & Pre-Blocker Otonom** yang dapat diintegrasikan Komdigi ke dalam **Arsitektur 5-Lapis Teknologi Frontier**:
 
-### Kenapa ini portabel
+| Lapis | Fokus | Mekanisme Frontier & Integrasi |
+| :--- | :--- | :--- |
+| **1. Global Takedown (`serverHold`)** | Matikan domain di akar global (kebal VPN/DoH) | **Machine-to-Machine Verified Abuse API** langsung ke Registrar/Registry (`serverHold` / `clientHold`), CDN (Cloudflare), dan **Google Safe Browsing** berbasis bukti forensik otomatis (3-pass HTTP + hash konten). |
+| **2. Cekik Jalur Uang (FinTech)** | Lumpuhkan arus deposit Rupiah | **Autonomous Deposit Harvester** mengekstrak payload **QRIS (`NMID`)**, Virtual Account, rekening mule, dan e-wallet dari halaman deposit target, lalu dikirim realtime ke **BI / OJK / PPATK / PTEN** untuk auto-freeze. |
+| **3. Radar CT-Log & Graph AI** | Deteksi mirror sebelum sempat viral | Pemantauan **Certificate Transparency (CT) Logs** & Passive DNS realtime digabung dengan **Graph Clustering** (kesamaan favicon `mmh3`, TLS SAN, signature white-label engine) untuk mendeteksi seluruh pohon sindikat dalam hitungan menit. |
+| **4. Next-Gen ISP Filtering** | Tutup celah akses domestik secara instan | Distribusi **Realtime DNS RPZ (Response Policy Zone)** ke seluruh resolver ISP dalam hitungan detik, dipadukan dengan **Wire-speed DPI (`eBPF` / SmartNIC / DPDK)** pada backbone NAP/ISP serta kepatuhan RPZ untuk resolver DoH publik. |
+| **5. CSIRT & Ad-Tech Takedown** | Lindungi domain sah & cegah distribusi | Auto-ticket khusus per-URL (bukan blokir domain induk) ke **BSSN CSIRT** untuk defacement `.go.id` / `.ac.id`, plus pelaporan otomatis hash APK ilegal ke **Google Play Protect** dan penghapusan iklan di Meta/Google Ads. |
 
-- Tidak ada path pengguna yang di-hardcode - agent diarahkan menemukan checkout sendiri
-- Tidak mengasumsikan perintah global terpasang (`python -m r303` ditampilkan)
-- Tidak terikat skema tool-calling agent tertentu
-
-### Apa yang bisa dilakukan agent dengan skill ini
-
-- menjalankan pipeline penemuan dan menafsirkan hasilnya
-- menilai apakah suatu temuan bukti kuat atau lemah
-- menyusun batch submit yang memaksimalkan entri valid
-- mendiagnosa tahap yang macet atau counter yang salah
-- menjelaskan batas terukur dan vektor yang sudah ditolak, bukan mengusulkannya lagi
+Dengan menggabungkan **deteksi sindikat otonom (R303)**, **pencabutan domain/Safe Browsing global (Lapis 1)**, dan **pembekuan `NMID` QRIS / rekening penampung otomatis (Lapis 2)**, ekosistem judi online dapat dilumpuhkan secara permanen baik dari sisi infrastruktur teknis maupun aliran finansialnya.

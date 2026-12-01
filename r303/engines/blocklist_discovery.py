@@ -21,17 +21,28 @@ Design notes that matter for yield:
 from __future__ import annotations
 
 import asyncio
+import logging
 import random
+import re
 from pathlib import Path
 
 import httpx
+import tldextract
 
 from r303.config import run_bounded_subprocess, settings
 from r303.db import VaultDB
 from r303.lexicon import score_page
 from r303.normalize import canonicalize_url
+from r303.ssrf import SSRFBlockedError, safe_async_get
 from r303.telemetry import emit_log
 from r303.trustpositif import SHARED_CLOUD_ROOT_DOMAINS
+
+logger = logging.getLogger(__name__)
+
+_TLD_EXTRACTOR = tldextract.TLDExtract(suffix_list_urls=())
+_TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
+_HOSTS_PREFIXES = frozenset({"0.0.0.0", "127.0.0.1", "::", "::1"})
+_BLOCKLIST_CACHE: dict[tuple[str, int, int], list[str]] = {}
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
@@ -47,20 +58,42 @@ SKIP_ROOTS: frozenset[str] = SHARED_CLOUD_ROOT_DOMAINS | frozenset({
 
 def _load_blocklist(path: Path | None = None) -> list[str]:
     p = path or settings.trustpositif_path
+    st = p.stat()
+    cache_key = (str(p.resolve()), st.st_mtime_ns, st.st_size)
+    cached = _BLOCKLIST_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
     out: list[str] = []
     with p.open("r", encoding="utf-8", errors="ignore") as fh:
         for line in fh:
-            s = line.strip().lower()
-            if not s or s.startswith(("#", "!", ";")):
+            # Strip inline comments first
+            s = line.split("#", 1)[0].strip().lower()
+            if not s or s.startswith(("!", ";")):
                 continue
+            parts = s.split()
+            if not parts:
+                continue
+            if len(parts) >= 2 and parts[0] in _HOSTS_PREFIXES:
+                s = parts[1]
+            elif len(parts) == 1:
+                s = parts[0]
+            else:
+                continue
+            s = s.rstrip(".").removeprefix("www.")
             if 4 <= len(s) <= 253 and "." in s and " " not in s:
                 out.append(s)
+
+    _BLOCKLIST_CACHE.clear()
+    _BLOCKLIST_CACHE[cache_key] = out
     return out
 
 
 def _registrable(domain: str) -> str:
-    parts = domain.split(".")
-    return ".".join(parts[-2:]) if len(parts) >= 2 else domain
+    ext = _TLD_EXTRACTOR(domain)
+    if ext.domain and ext.suffix:
+        return f"{ext.domain}.{ext.suffix}".lower()
+    return domain.lower()
 
 
 def _mass_resolve(domains: list[str], *, timeout_sec: float = 90.0) -> list[str]:
@@ -109,26 +142,26 @@ async def _probe_batch(hosts: list[str], *, min_score: int, concurrency: int = 3
     sem = asyncio.Semaphore(concurrency)
 
     async with httpx.AsyncClient(
-        verify=False, limits=limits, timeout=8.0, follow_redirects=True,
+        verify=True, limits=limits, timeout=8.0, follow_redirects=False,
         headers={"User-Agent": UA},
     ) as client:
         async def one(host: str) -> None:
             async with sem:
                 for scheme in ("https", "http"):
                     try:
-                        r = await client.get(f"{scheme}://{host}/", timeout=8.0)
+                        r = await safe_async_get(client, f"{scheme}://{host}/", timeout=8.0)
+                    except SSRFBlockedError as exc:
+                        logger.warning("SSRF blocked blocklist probe (%s): %s", host, exc)
+                        return
                     except Exception:
                         continue
                     if r.status_code != 200 or len(r.content) < 300:
                         continue
                     text = r.text or ""
-                    low = text.lower()
                     title = ""
-                    i = low.find("<title")
-                    if i != -1:
-                        j = low.find("</title>", i)
-                        if j != -1:
-                            title = " ".join(text[i:j].replace("<title", "").split())[:120]
+                    m_title = _TITLE_RE.search(text)
+                    if m_title:
+                        title = re.sub(r"\s+", " ", m_title.group(1)).strip()[:120]
                     try:
                         ps = score_page(
                             host=host, path="", title=title, body=text,
@@ -140,14 +173,14 @@ async def _probe_batch(hosts: list[str], *, min_score: int, concurrency: int = 3
                         continue
                     # Blocklist membership is regulator adjudication; require the page not to
                     # look like a parked/allowlisted/non-gambling page.
-                    if cat not in ("JUDOL", "DEFACEMENT_JUDOL"):
+                    if cat not in ("JUDOL", "DEFACEMENT_JUDOL", "PHISHING_ID", "PINJOL_ILEGAL"):
                         continue
                     if sc < min_score:
                         continue
                     rows.append({
                         "raw_url": f"https://{host}/",
                         "source": "blocklist_live",
-                        "category": "JUDOL",
+                        "category": cat,
                         "tier": 1,
                         "heuristic_score": max(85, sc),
                         "http_status": 200,
@@ -174,33 +207,46 @@ async def run_blocklist_discovery(
     run_id = db.start_run("blocklist_discovery", notes=f"batch={batch} rounds={rounds}")
     log = lambda m: emit_log("blocklist", m, "HIT")
 
-    pool = _load_blocklist()
+    try:
+        pool = _load_blocklist()
+    except FileNotFoundError:
+        logger.warning("Blocklist file not found at %s; skipping blocklist_discovery", settings.trustpositif_path)
+        emit_log("blocklist", f"blocklist file missing: {settings.trustpositif_path}", "WARN")
+        db.finish_run(run_id, found_count=0, inserted_count=0, notes="blocklist file missing")
+        return {
+            "found": 0,
+            "inserted": 0,
+            "resolved": 0,
+            "probed": 0,
+            "pool": 0,
+        }
     log(f"blocklist loaded: {len(pool):,} adjudicated gambling domains")
 
-    known = db.known_canonical_keys()
+    known = {k.lower().removeprefix("www.") for k in db.known_canonical_keys()}
     rng = random.Random(rng_seed)
     total_valid = 0
     total_inserted = 0
     total_resolved = 0
     total_probed = 0
 
+    fresh = [d for d in pool if _registrable(d) not in SKIP_ROOTS]
     for r_i in range(max(1, rounds)):
         if stop_event is not None and stop_event.is_set():
             log("stop requested")
             break
 
         # Differential: drop adjudicated roots we already hold, and aggregator roots.
-        fresh = [d for d in pool if _registrable(d) not in SKIP_ROOTS]
         sample: list[str] = []
-        target = max(10, min(batch, len(fresh)))
+        target = max(10, min(batch, len(fresh))) if fresh else 0
         guard = 0
         while len(sample) < target and guard < target * 40:
             guard += 1
             candidate = rng.choice(fresh)
-            if candidate in known or f"{candidate}" in known:
+            norm_cand = candidate.lower().removeprefix("www.")
+            if norm_cand in known or candidate in known:
                 continue
-            known.add(candidate)
-            sample.append(candidate)
+            known.add(norm_cand)
+            sample.append(norm_cand)
         if not sample:
             log("no fresh blocklist domains left to sample")
             break

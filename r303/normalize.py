@@ -111,6 +111,25 @@ def is_id_domain_host(host: str) -> bool:
     return any(h.endswith(suf) and len(h) > len(suf) for suf in ID_DEFACEMENT_SUFFIXES)
 
 
+def registrable_domain(host: str) -> str:
+    """Return the eTLD+1 registrable domain for `host` using the offline PSL snapshot."""
+    h = (host or "").strip().lower().rstrip(".")
+    if not h or _is_ip_literal(h):
+        return ""
+    ext = _TLD_EXTRACTOR(h)
+    root = (
+        ext.top_domain_under_public_suffix.lower()
+        if hasattr(ext, "top_domain_under_public_suffix")
+        else ""
+    )
+    if not root:
+        registered = getattr(ext, "registered_domain", "")
+        root = registered.lower() if registered else ""
+    if not root or not ext.suffix:
+        return ""
+    return root
+
+
 def _try_decode_redirect_value(raw_val: str) -> str | None:
     """Decode URL-encoded or Base64-encoded redirect target if it resolves to http(s) URL."""
     val = (raw_val or "").strip()
@@ -205,9 +224,11 @@ def canonicalize_url(raw: str) -> NormalizedURL | None:
     """
     if not raw or not isinstance(raw, str):
         return None
+    if "\\" in raw:
+        return None
 
     cleaned = _ZERO_WIDTH_RE.sub("", raw).strip().strip("<>\"'`,;")
-    if not cleaned or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+    if not cleaned or "\\" in cleaned or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
         return None
 
     # Check scheme explicitly so host:8080 isn't misparsed as a scheme.
@@ -246,17 +267,14 @@ def canonicalize_url(raw: str) -> NormalizedURL | None:
     if not _is_valid_fqdn(host):
         return None
 
-    ext = _TLD_EXTRACTOR(host)
-    root_domain = ext.top_domain_under_public_suffix.lower() if hasattr(ext, "top_domain_under_public_suffix") else ""
+    root_domain = registrable_domain(host)
     if not root_domain:
-        # Fallback for older tldextract attribute name
-        registered = getattr(ext, "registered_domain", "")
-        root_domain = registered.lower() if registered else ""
-    if not root_domain or not ext.suffix:
         return None
 
     # Preserve path case sensitivity; strip trailing slashes; normalize empty/root to "".
     raw_path = parts.path or ""
+    if "\\" in raw_path:
+        return None
     if raw_path == "/":
         path = ""
     else:

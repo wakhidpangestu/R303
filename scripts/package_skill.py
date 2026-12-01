@@ -5,29 +5,38 @@ folder, so it can be unzipped straight into any agent's skills directory.
 """
 from __future__ import annotations
 
-import shutil
+import argparse
 import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SOURCE = Path.home() / ".agents" / "skills" / "r303"
+DEFAULT_SOURCE = ROOT / "skill" / "r303"
 DIST = ROOT / "dist"
 ARCHIVE = DIST / "r303-skill.zip"
 
 
 def main() -> int:
-    if not SOURCE.is_dir():
-        print(f"skill directory not found: {SOURCE}")
+    ap = argparse.ArgumentParser(description="Package the r303 skill into dist/r303-skill.zip.")
+    ap.add_argument(
+        "source",
+        nargs="?",
+        type=Path,
+        default=DEFAULT_SOURCE,
+        help=f"Skill directory to package (default: {DEFAULT_SOURCE})",
+    )
+    source = ap.parse_args().source.resolve()
+    if not source.is_dir():
+        print(f"skill directory not found: {source}")
         return 1
 
     DIST.mkdir(parents=True, exist_ok=True)
     if ARCHIVE.exists():
         ARCHIVE.unlink()
 
-    files = sorted(p for p in SOURCE.rglob("*") if p.is_file())
+    files = sorted(p for p in source.rglob("*") if p.is_file())
     with zipfile.ZipFile(ARCHIVE, "w", zipfile.ZIP_DEFLATED) as zf:
         for path in files:
-            arcname = Path("r303") / path.relative_to(SOURCE)
+            arcname = Path("r303") / path.relative_to(source)
             zf.write(path, arcname)
             print(f"  + {arcname}")
 

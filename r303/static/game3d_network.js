@@ -1,4 +1,4 @@
-/* R303 OS // v3.2 — Real WebGL Three.js 3D Game-Style Unified Network & Pathway Explorer */
+/* R303 OS // v3.2 | Real WebGL Three.js 3D Game-Style Unified Network & Pathway Explorer */
 (function () {
   'use strict';
 
@@ -31,6 +31,9 @@
   let clock = null;
   let raycaster = null;
   let animStarted = false;
+  let rafId = null;
+  let loopRunning = false;
+  let boundWindowHandlers = null;
 
   // Scene subgroups
   let worldGroup = null;
@@ -100,13 +103,17 @@
   window.__LIVE_GRAPH_STATE__ = { applied: 0, duplicate: 0, failed: 0, lastApplyAt: 0 };
 
   function escHtml(s) {
-    // `'` must become the JS-inert escape `\u0027`, NOT the HTML entity `&#39;`:
-    // browsers entity-decode attribute values BEFORE the JS parser runs, so an
-    // `&#39;` in `onclick="fn('...')"` turns into a real quote and breaks out of
+    // Escape backslashes and line breaks FIRST, and map `'` to the JS-inert escape
+    // `\u0027`, NOT `&#39;`: browsers entity-decode attribute values BEFORE the JS
+    // parser runs, so raw `\` or `&#39;` in `onclick="fn('...')"` can break out of
     // the string literal (stored XSS via hostile scraped titles/URLs).
-    return String(s ?? '').replace(/[&<>"']/g, function (c) {
-      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '\\u0027' }[c];
-    });
+    return String(s ?? '')
+      .replace(/\\/g, '\\\\')
+      .replace(/\r/g, '\\r')
+      .replace(/\n/g, '\\n')
+      .replace(/[&<>"']/g, function (c) {
+        return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '\\u0027' }[c];
+      });
   }
 
   function hexToRgb01(hex) {
@@ -476,12 +483,79 @@
 
     bindViewportEvents(canvas);
     window.addEventListener('resize', resizeThreeViewport);
+    window.addEventListener('beforeunload', disposeThreeEngine);
 
     if (!animStarted) {
       animStarted = true;
-      requestAnimationFrame(animateThreeLoop);
     }
+    resumeGraphLoop();
     return true;
+  }
+
+  function resumeGraphLoop() {
+    if (!renderer || !scene || !camera) return;
+    if (document.hidden) return;
+    if (typeof currentView !== 'undefined' && currentView !== 'clusters') return;
+    if (loopRunning) return;
+    loopRunning = true;
+    if (clock) clock.getDelta();
+    rafId = requestAnimationFrame(animateThreeLoop);
+  }
+
+  function disposeThreeEngine() {
+    if (rafId !== null) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    loopRunning = false;
+    animStarted = false;
+
+    window.removeEventListener('resize', resizeThreeViewport);
+    window.removeEventListener('beforeunload', disposeThreeEngine);
+    if (boundWindowHandlers) {
+      window.removeEventListener('pointerup', boundWindowHandlers.onPointerUp);
+      window.removeEventListener('pointermove', boundWindowHandlers.onPointerMove);
+      window.removeEventListener('keydown', boundWindowHandlers.onKeyDown);
+      window.removeEventListener('keyup', boundWindowHandlers.onKeyUp);
+      window.removeEventListener('blur', boundWindowHandlers.onWindowBlur);
+      document.removeEventListener('visibilitychange', boundWindowHandlers.onVisibilityChange);
+      boundWindowHandlers = null;
+    }
+
+    disposeGroupChildren(nodesGroup);
+    disposeGroupChildren(staticCurvesGroup);
+    disposeGroupChildren(activeTubesGroup);
+    disposeGroupChildren(reticleGroup);
+    if (pulsesPoints) {
+      if (worldGroup) worldGroup.remove(pulsesPoints);
+      if (pulsesPoints.geometry) pulsesPoints.geometry.dispose();
+      if (pulsesPoints.material) pulsesPoints.material.dispose();
+      pulsesPoints = null;
+    }
+    if (dustPoints) {
+      if (scene) scene.remove(dustPoints);
+      if (dustPoints.geometry) dustPoints.geometry.dispose();
+      if (dustPoints.material) dustPoints.material.dispose();
+      dustPoints = null;
+    }
+    _liveGeo1 = null;
+    _liveGeo2 = null;
+    liveGrowth = [];
+    if (radialGlowTex) { radialGlowTex.dispose(); radialGlowTex = null; }
+    if (pulseDotTex) { pulseDotTex.dispose(); pulseDotTex = null; }
+
+    if (renderer) {
+      renderer.dispose();
+      renderer = null;
+    }
+    scene = null;
+    camera = null;
+    pickableMeshes = [];
+    nodeRecords.clear();
+    linkRecords = [];
+    pulseItems = [];
+    window.__THREE_RENDERER_ACTIVE__ = false;
+    window.__GRAPH_3D_STATE__.rendererActive = false;
   }
 
   function resizeThreeViewport() {
@@ -549,6 +623,9 @@
     if (!initThreeEngine()) return;
 
     disposeGroupChildren(nodesGroup);
+    _liveGeo1 = null;
+    _liveGeo2 = null;
+    liveGrowth = [];
     disposeGroupChildren(staticCurvesGroup);
     disposeGroupChildren(activeTubesGroup);
     if (pulsesPoints) {
@@ -727,21 +804,6 @@
    */
 
   var LIVE_NODE_ANIM_MS = 1250;
-
-  function findClosestCluster(node) {
-    // Attach a new site to the nearest cluster centroid so it lands inside the
-    // syndicate island it belongs to instead of floating at the origin.
-    var best = null;
-    var bestDist = Infinity;
-    for (var i = 0; i < (graphData.clusters || []).length; i++) {
-      var c = graphData.clusters[i];
-      var cen = c.centroid;
-      if (!cen) continue;
-      var d = Math.pow((cen.x || 0) - 0, 2) + Math.pow((cen.z || 0) - 0, 2);
-      if (d < bestDist) { bestDist = d; best = c; }
-    }
-    return best;
-  }
 
   function placeNewNodeNear(node, anchorNodes) {
     // Position near an already-rendered neighbour when we can find one on the
@@ -1324,7 +1386,7 @@
     return true;
   }
 
-  /* Right Panel — Connected Sites & Pathway Dossier */
+  /* Right Panel: Connected Sites & Pathway Dossier */
   function renderConnectedPathwayDossier(node) {
     const titleEl = document.getElementById('graph-inspector-title');
     if (titleEl) titleEl.textContent = 'Connected Sites & Pathway Dossier';
@@ -1407,7 +1469,7 @@
     ].join('');
   }
 
-  /* Right Panel — Multi-Hop A -> B Route Dossier */
+  /* Right Panel: Multi-Hop A -> B Route Dossier */
   function renderRouteDossier(route) {
     const titleEl = document.getElementById('graph-inspector-title');
     if (titleEl) titleEl.textContent = 'Multi-Hop Route Dossier (' + route.steps.length + ' Hop)';
@@ -1664,17 +1726,39 @@
         layer.appendChild(el);
         hudLabelsPool.push(el);
       }
-      el.className = pillClass;
-      el.style.display = 'block';
-      el.style.transform = 'translate3d(' + Math.round(bx) + 'px,' + Math.round(by) + 'px,0)';
-      el.innerHTML =
-        '<span class="hud-lbl-txt">' + escHtml(mainTxt) + '</span>' +
-        (subBadge ? ' <span class="hud-lbl-tag">' + escHtml(subBadge) + '</span>' : '');
+      if (el._hudClass !== pillClass) {
+        el.className = pillClass;
+        el._hudClass = pillClass;
+      }
+      if (el._hudVisible !== true) {
+        el.style.display = 'block';
+        el._hudVisible = true;
+      }
+      if (
+        el._hudX === undefined ||
+        Math.abs(bx - el._hudX) >= 0.5 ||
+        Math.abs(by - el._hudY) >= 0.5
+      ) {
+        el.style.transform = 'translate3d(' + Math.round(bx) + 'px,' + Math.round(by) + 'px,0)';
+        el._hudX = bx;
+        el._hudY = by;
+      }
+      const contentKey = mainTxt + '\u0000' + subBadge;
+      if (el._hudKey !== contentKey) {
+        el.innerHTML =
+          '<span class="hud-lbl-txt">' + escHtml(mainTxt) + '</span>' +
+          (subBadge ? ' <span class="hud-lbl-tag">' + escHtml(subBadge) + '</span>' : '');
+        el._hudKey = contentKey;
+      }
       usedCount++;
     }
 
     for (let i = usedCount; i < hudLabelsPool.length; i++) {
-      hudLabelsPool[i].style.display = 'none';
+      const unusedEl = hudLabelsPool[i];
+      if (unusedEl._hudVisible !== false) {
+        unusedEl.style.display = 'none';
+        unusedEl._hudVisible = false;
+      }
     }
   }
 
@@ -1696,11 +1780,12 @@
       activeTween = null;
     });
 
-    window.addEventListener('pointerup', function () {
+    const onPointerUp = function () {
       isPointerDragging = false;
-    });
+    };
 
-    window.addEventListener('pointermove', function (e) {
+    const onPointerMove = function (e) {
+      if (!renderer || !camera) return;
       if (typeof currentView !== 'undefined' && currentView !== 'clusters') return;
       const rect = canvas.getBoundingClientRect();
 
@@ -1758,7 +1843,10 @@
         hoveredNodeId = '';
         canvas.style.cursor = 'grab';
       }
-    });
+    };
+
+    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointermove', onPointerMove);
 
     canvas.addEventListener('wheel', function (e) {
       e.preventDefault();
@@ -1797,7 +1885,7 @@
     });
 
     // WASD + Space/E + C/Q + Shift Turbo + F Fullscreen Keyboard Controls
-    window.addEventListener('keydown', function (e) {
+    const onKeyDown = function (e) {
       const tag = (document.activeElement?.tagName || '').toUpperCase();
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || document.activeElement?.isContentEditable) {
         return;
@@ -1824,22 +1912,43 @@
         activeTween = null;
         keysDown.add(e.code);
       }
-    });
+    };
 
-    window.addEventListener('keyup', function (e) {
+    const onKeyUp = function (e) {
       keysDown.delete(e.code);
-    });
+    };
 
-    window.addEventListener('blur', function () {
+    const onWindowBlur = function () {
       keysDown.clear();
-    });
+    };
+
+    const onVisibilityChange = function () {
+      if (!document.hidden) resumeGraphLoop();
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onWindowBlur);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    boundWindowHandlers = {
+      onPointerUp: onPointerUp,
+      onPointerMove: onPointerMove,
+      onKeyDown: onKeyDown,
+      onKeyUp: onKeyUp,
+      onWindowBlur: onWindowBlur,
+      onVisibilityChange: onVisibilityChange,
+    };
   }
 
-  /* Main 60 FPS Game Render Loop */
+  /* Main 60 FPS Game Render Loop (auto-pauses when Clusters tab or document is hidden) */
   function animateThreeLoop() {
-    requestAnimationFrame(animateThreeLoop);
-    if (!renderer || !scene || !camera) return;
-    if (typeof currentView !== 'undefined' && currentView !== 'clusters') return;
+    if (!renderer || !scene || !camera || document.hidden || (typeof currentView !== 'undefined' && currentView !== 'clusters')) {
+      rafId = null;
+      loopRunning = false;
+      return;
+    }
+    rafId = requestAnimationFrame(animateThreeLoop);
 
     const dt = Math.min(0.05, clock.getDelta());
     const now = performance.now();
@@ -1939,6 +2048,9 @@
 
   /* ================= PUBLIC GLOBAL FUNCTIONS FOR WORKBENCH UI ================= */
 
+  window.resumeGraphLoop = resumeGraphLoop;
+  window.disposeThreeEngine = disposeThreeEngine;
+
   /* Realtime entry point used by /ws/live frames: append new discoveries to the
    * live 3D scene without a full rebuild. Safe to call before the renderer is up
    * (the data lands in graphData and appears when the clusters view opens). */
@@ -1962,8 +2074,15 @@
     };
   };
 
-  window.loadNetworkGraph = async function loadNetworkGraph() {    const showSingletons = document.getElementById('chk-graph-singletons')?.checked ? 'true' : 'false';
+  window.loadNetworkGraph = async function loadNetworkGraph() {
+    const showSingletons = document.getElementById('chk-graph-singletons')?.checked ? 'true' : 'false';
     const res = await fetch('/api/graph?limit=360&include_singletons=' + showSingletons);
+    if (!res.ok) {
+      if (typeof showToast === 'function') {
+        showToast('3D GRAPH LOAD FAILED', 'Gagal memuat data graf 3D (HTTP ' + res.status + ').', 'err');
+      }
+      return;
+    }
     const data = await res.json();
 
     graphData = {
@@ -2000,6 +2119,7 @@
     buildUnified3DScene();
     renderSyndicateIslandsRail();
     resizeThreeViewport();
+    resumeGraphLoop();
 
     if (selectedNodeId && nodeById.has(selectedNodeId)) {
       selectNodeAndTrace(selectedNodeId, false, false);
@@ -2174,6 +2294,7 @@
     if (btn) btn.textContent = isFullscreen3D ? 'Exit Fullscreen [Esc]' : 'Fullscreen 3D [F]';
     setTimeout(resizeThreeViewport, 30);
     requestAnimationFrame(resizeThreeViewport);
+    resumeGraphLoop();
   };
 
   window.applyKeyFlightStepForTest = function applyKeyFlightStepForTest(keyCode, durationSec) {

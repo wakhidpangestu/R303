@@ -39,6 +39,7 @@ from r303.lexicon import (
     score_domain,
 )
 from r303.normalize import canonicalize_url, unwrap_redirect_url
+from r303.ssrf import SSRFBlockedError, safe_sync_get, validate_host, validate_target_url
 from r303.telemetry import emit_log
 from r303.trustpositif import TrustPositifCache
 
@@ -256,8 +257,8 @@ def _wayback_cdx_fast_urls(domain_or_host: str, limit: int = 60, timeout: float 
         f"?url={quote(pat, safe='*/.')}&output=json&filter=statuscode:200&limit={limit}&collapse=urlkey"
     )
     try:
-        with httpx.Client(timeout=timeout, follow_redirects=True, headers={"User-Agent": "R303/3.1"}) as cl:
-            resp = cl.get(wb_url)
+        with httpx.Client(verify=True, timeout=timeout, follow_redirects=False, headers={"User-Agent": "R303/3.1"}) as cl:
+            resp = safe_sync_get(cl, wb_url)
             if resp.status_code == 200:
                 rows = resp.json()
                 if isinstance(rows, list) and len(rows) > 1:
@@ -267,7 +268,7 @@ def _wayback_cdx_fast_urls(domain_or_host: str, limit: int = 60, timeout: float 
                             urls.append(str(r[orig_idx]))
             if len(urls) < 10:
                 q = f'domain:{domain_or_host} AND (page.title:Slot OR page.title:Gacor OR page.title:Toto OR page.url:slot)'
-                r2 = cl.get("https://urlscan.io/api/v1/search/", params={"q": q, "size": 40})
+                r2 = safe_sync_get(cl, "https://urlscan.io/api/v1/search/", params={"q": q, "size": 40})
                 if r2.status_code == 200:
                     for hit in r2.json().get("results", []):
                         u = (hit.get("page") or {}).get("url") or (hit.get("task") or {}).get("url")
@@ -281,8 +282,8 @@ def _wayback_cdx_fast_urls(domain_or_host: str, limit: int = 60, timeout: float 
 def _crtsh_fast_subdomains(domain: str, timeout: float = 5.0) -> list[str]:
     subs: list[str] = []
     try:
-        with httpx.Client(timeout=timeout, follow_redirects=True, headers={"User-Agent": "R303/3.1"}) as cl:
-            resp = cl.get("https://crt.sh/", params={"q": f"%.{domain}", "output": "json"})
+        with httpx.Client(verify=True, timeout=timeout, follow_redirects=False, headers={"User-Agent": "R303/3.1"}) as cl:
+            resp = safe_sync_get(cl, "https://crt.sh/", params={"q": f"%.{domain}", "output": "json"})
             if resp.status_code == 200 and isinstance(resp.json(), list):
                 for row in resp.json()[:100]:
                     for nm in str(row.get("name_value") or "").splitlines():
@@ -304,6 +305,7 @@ def build_deep_osint_dossier(raw_target: str, db: VaultDB | None = None) -> dict
     norm = canonicalize_url(raw_target)
     if not norm:
         raise ValueError("Target bukan URL/domain FQDN yang valid menurut aturan IMPHNEN.")
+    validate_host(norm.host)
 
     emit_log("arsenal", f"[Deep X-Ray] Running parallel OSINT dossier on {norm.canonical_key}", "INFO")
     tp_cache = TrustPositifCache()
@@ -325,6 +327,7 @@ def build_deep_osint_dossier(raw_target: str, db: VaultDB | None = None) -> dict
 
     def _task_tls() -> dict[str, Any]:
         try:
+            validate_host(norm.host)
             ctx = ssl.create_default_context()
             with socket.create_connection((norm.host, 443), timeout=3.5) as sock:
                 with ctx.wrap_socket(sock, server_hostname=norm.host) as ssock:
@@ -375,13 +378,15 @@ def build_deep_osint_dossier(raw_target: str, db: VaultDB | None = None) -> dict
         server_header = ""
         html_doc = ""
 
+        ssrf_blocked = False
         try:
             with httpx.Client(
+                verify=True,
                 timeout=5.5,
-                follow_redirects=True,
+                follow_redirects=False,
                 headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36"},
             ) as client:
-                resp = client.get(norm.fetch_url)
+                resp = safe_sync_get(client, norm.fetch_url)
                 http_status = resp.status_code
                 final_url = str(resp.url)
                 server_header = resp.headers.get("server", "")
@@ -389,23 +394,31 @@ def build_deep_osint_dossier(raw_target: str, db: VaultDB | None = None) -> dict
                 if 200 <= resp.status_code < 400 and resp.text:
                     html_doc = resp.text
                 try:
-                    fav_resp = client.get(f"https://{norm.host}/favicon.ico", timeout=3.0)
+                    fav_resp = safe_sync_get(client, f"https://{norm.host}/favicon.ico", timeout=3.0)
                     if fav_resp.status_code == 200 and fav_resp.content:
                         favicon_mmh3 = str(mmh3.hash(base64.encodebytes(fav_resp.content)))
                 except Exception:
                     pass
+        except SSRFBlockedError as exc:
+            ssrf_blocked = True
+            logger.warning("SSRF blocked HTTP dossier probe (%s): %s", norm.fetch_url, exc)
         except Exception:
             pass
 
-        if not html_doc and http_status in (403, 503, None):
+        if not ssrf_blocked and not html_doc and http_status in (403, 503, None):
             try:
+                safe_url = validate_target_url(norm.fetch_url)
                 from scrapling.fetchers import Fetcher
 
-                s_resp = Fetcher.get(norm.fetch_url, stealthy_headers=True, timeout=6, follow_redirects=True, retries=0)
+                s_resp = Fetcher.get(safe_url, stealthy_headers=True, timeout=6, follow_redirects=False, retries=0)
                 http_status = getattr(s_resp, "status", http_status)
-                final_url = str(getattr(s_resp, "url", final_url) or final_url)
+                cand_final = str(getattr(s_resp, "url", final_url) or final_url)
+                validate_target_url(cand_final)
+                final_url = cand_final
                 raw_b = getattr(s_resp, "html_content", None) or getattr(s_resp, "body", b"")
                 html_doc = raw_b.decode("utf-8", errors="replace") if isinstance(raw_b, bytes) else str(raw_b or "")
+            except SSRFBlockedError as exc:
+                logger.warning("SSRF blocked Scrapling dossier probe (%s): %s", norm.fetch_url, exc)
             except Exception:
                 pass
 
@@ -710,7 +723,9 @@ def run_arsenal_tool(
     if tid == "pd_httpx":
         if not settings.pd_httpx_bin:
             raise RuntimeError("pd-httpx.exe not found")
-        probe_urls = [f"https://{t}" for t in clean_targets]
+        probe_urls: list[str] = []
+        for t in clean_targets:
+            probe_urls.append(validate_target_url(f"https://{t}"))
         emit_log("pd-httpx", f"Probing {len(probe_urls)} URLs via pd-httpx...", "INFO")
         with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as tmp:
             tmp.write("\n".join(probe_urls) + "\n")
@@ -729,7 +744,6 @@ def run_arsenal_tool(
                     "-title",
                     "-server",
                     "-tls-grab",
-                    "-follow-redirects",
                     "-location",
                     "-favicon",
                     "-resolvers",
@@ -788,12 +802,13 @@ def run_arsenal_tool(
     if tid == "katana":
         if not settings.katana_bin:
             raise RuntimeError("katana.exe not found")
-        emit_log("katana", f"Crawling JS & outbound mirrors on {norm_primary.fetch_url}...", "INFO")
+        safe_katana_url = validate_target_url(norm_primary.fetch_url)
+        emit_log("katana", f"Crawling JS & outbound mirrors on {safe_katana_url}...", "INFO")
         kat_res = run_bounded_subprocess(
             [
                 settings.katana_bin,
                 "-u",
-                norm_primary.fetch_url,
+                safe_katana_url,
                 "-silent",
                 "-d",
                 "1",
@@ -811,8 +826,8 @@ def run_arsenal_tool(
         raw_discovered = list(kat_res.lines)
         # Augment with direct outbound Link Alternatif extraction so single-page landing hubs always yield mirrors
         try:
-            with httpx.Client(timeout=4.5, follow_redirects=True) as cl:
-                r = cl.get(norm_primary.fetch_url)
+            with httpx.Client(verify=True, timeout=4.5, follow_redirects=False) as cl:
+                r = safe_sync_get(cl, safe_katana_url)
                 if 200 <= r.status_code < 400 and r.text:
                     raw_discovered.extend(extract_link_alternatif_urls(r.text[:100000], str(r.url), aggressive=True, max_links=25))
         except Exception:
@@ -985,37 +1000,46 @@ def run_arsenal_tool(
         from bs4 import BeautifulSoup
         from scrapling.fetchers import Fetcher, StealthyFetcher
 
-        emit_log("scrapling", f"Inspecting {norm_primary.fetch_url} via Scrapling anti-CF engine...", "INFO")
+        safe_scrapling_url = validate_target_url(norm_primary.fetch_url)
+        emit_log("scrapling", f"Inspecting {safe_scrapling_url} via Scrapling engine...", "INFO")
         st: int | None = None
         html = ""
-        final_u = norm_primary.fetch_url
+        final_u = safe_scrapling_url
         mode_used = "Fetcher (Fast TLS Impersonation)"
         cf_bypassed = False
 
         try:
-            resp = Fetcher.get(norm_primary.fetch_url, stealthy_headers=True, timeout=8, follow_redirects=True, retries=0)
+            resp = Fetcher.get(safe_scrapling_url, stealthy_headers=True, timeout=8, follow_redirects=False, retries=0)
             st = getattr(resp, "status", None)
-            final_u = str(getattr(resp, "url", norm_primary.fetch_url) or norm_primary.fetch_url)
+            cand_final = str(getattr(resp, "url", safe_scrapling_url) or safe_scrapling_url)
+            validate_target_url(cand_final)
+            final_u = cand_final
             body_raw = getattr(resp, "html_content", None) or getattr(resp, "body", b"")
             html = body_raw.decode("utf-8", errors="replace") if isinstance(body_raw, bytes) else str(body_raw or "")
+        except SSRFBlockedError:
+            raise
         except Exception as exc:
             logger.debug("Scrapling Fetcher warning: %s", exc)
 
         if st in (403, 503, None) or is_cloudflare_challenge(st, "", html[:2500]):
             try:
                 resp = StealthyFetcher.fetch(
-                    norm_primary.fetch_url,
+                    safe_scrapling_url,
                     headless=True,
-                    solve_cloudflare=True,
+                    solve_cloudflare=False,
                     timeout=11000,
                     network_idle=False,
                 )
                 st = getattr(resp, "status", st)
-                final_u = str(getattr(resp, "url", final_u) or final_u)
+                cand_final = str(getattr(resp, "url", final_u) or final_u)
+                validate_target_url(cand_final)
+                final_u = cand_final
                 body_raw = getattr(resp, "html_content", None) or getattr(resp, "body", b"")
                 html = body_raw.decode("utf-8", errors="replace") if isinstance(body_raw, bytes) else str(body_raw or "")
-                mode_used = "StealthyFetcher (Camoufox Anti-CF)"
-                cf_bypassed = True
+                mode_used = "StealthyFetcher (Camoufox)"
+                cf_bypassed = False
+            except SSRFBlockedError:
+                raise
             except Exception as exc:
                 logger.debug("StealthyFetcher fallback warning: %s", exc)
 
@@ -1185,7 +1209,8 @@ def run_arsenal_tool(
 
     # 10. Crawl4AI Markdown Extractor (Windows Proactor + Rich UTF-8 Safe + < 14s Cap)
     if tid == "crawl4ai_extract":
-        emit_log("crawl4ai", f"Extracting clean Markdown, links & judol signals from {norm_primary.fetch_url}...", "INFO")
+        safe_c4a_url = validate_target_url(norm_primary.fetch_url)
+        emit_log("crawl4ai", f"Extracting clean Markdown, links & judol signals from {safe_c4a_url}...", "INFO")
 
         def _run_c4a_in_proactor_thread() -> dict[str, Any]:
             ensure_windows_utf8_and_proactor()
@@ -1198,7 +1223,7 @@ def run_arsenal_tool(
                     b_cfg = BrowserConfig(headless=True, verbose=False)
                     r_cfg = CrawlerRunConfig(page_timeout=9500, wait_until="domcontentloaded", verbose=False)
                     async with AsyncWebCrawler(config=b_cfg) as crawler:
-                        res = await crawler.arun(url=norm_primary.fetch_url, config=r_cfg)
+                        res = await crawler.arun(url=safe_c4a_url, config=r_cfg)
                         md_obj = getattr(res, "markdown", "")
                         md = str(getattr(md_obj, "raw_markdown", md_obj) or "")[:4500]
                         title_str = str((getattr(res, "metadata", None) or {}).get("title") or "")[:200]
@@ -1225,8 +1250,8 @@ def run_arsenal_tool(
             emit_log("crawl4ai", f"Using fast HTML-to-Markdown fallback ({type(exc).__name__})", "WARN")
             from bs4 import BeautifulSoup
 
-            with httpx.Client(timeout=6.5, follow_redirects=True) as cl:
-                r = cl.get(norm_primary.fetch_url)
+            with httpx.Client(verify=True, timeout=6.5, follow_redirects=False) as cl:
+                r = safe_sync_get(cl, safe_c4a_url)
                 outs = extract_link_alternatif_urls(r.text, str(r.url), aggressive=True, max_links=25)
                 soup = BeautifulSoup(r.text[:100000], "lxml")
                 t_str = soup.title.get_text(" ", strip=True)[:200] if soup.title else ""

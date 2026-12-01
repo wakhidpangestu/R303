@@ -179,8 +179,25 @@ SAFE_ROOT_DOMAINS: frozenset[str] = frozenset({
     "gojek.com",
     "bi.go.id",
     "ojk.go.id",
+    "ppatk.go.id",
+    "pajak.go.id",
     "komdigi.go.id",
     "kominfo.go.id",
+    # OJK-licensed Indonesian P2P / fintech lenders (prevent false positives on PINJOL_ILEGAL)
+    "kredivo.com",
+    "akulaku.com",
+    "adakami.id",
+    "indodana.id",
+    "kreditpintar.com",
+    "modalku.co.id",
+    "amartha.com",
+    "tunaiku.com",
+    "julo.co.id",
+    "easycash.id",
+    "rupiahcepat.co.id",
+    "danamas.co.id",
+    "asetku.co.id",
+    "singa.id",
     # Big tech, social, marketplaces & CDNs
     "google.com",
     "google.co.id",
@@ -264,14 +281,16 @@ DOMAIN_JUDOL_SIGNALS: tuple[tuple[str, int, str], ...] = (
 )
 
 DOMAIN_PHISHING_ID_SIGNALS: tuple[tuple[str, int, str], ...] = (
-    (r"brimo|bri-?online|ib-?bri|bni-?mobile|livin-?mandiri|klik-?bca|mybca", 36, "bank_phish_id"),
-    (r"dana-?kaget|danakaget|klaim-?dana|ovo-?hadiah|gopay-?gratis", 40, "ewallet_phish_id"),
-    (r"etilang|e-?tilang|tilang-?kejaksaan|bansos-?kemensos|cekbansos|bpjs-?kesehatan|beacukai|bea-?cukai|cukai-?resmi", 35, "gov_phish_id"),
-    (r"kur-?bri|pinjaman-?bri|daftar-?bansos|subsidi-?bbm|kartu-?prakerja", 30, "scam_phish_id"),
+    (r"brimo|bri-?online|ib-?bri|bni-?mobile|livin-?mandiri|klik-?bca|mybca|bca-?mobile|bsi-?mobile", 36, "bank_phish_id"),
+    (r"dana-?kaget|danakaget|klaim-?dana|ovo-?hadiah|gopay-?gratis|shopeepay-?gratis|saldo-?dana", 40, "ewallet_phish_id"),
+    (r"etilang|e-?tilang|tilang-?kejaksaan|bansos-?kemensos|cekbansos|bpjs-?kesehatan|beacukai|bea-?cukai|cukai-?resmi|djp-?pajak|coretax-?pajak", 35, "gov_phish_id"),
+    (r"kur-?bri|pinjaman-?bri|daftar-?bansos|subsidi-?bbm|kartu-?prakerja|undian-?bri|gebyar-?bri|poin-?telkomsel", 30, "scam_phish_id"),
 )
 
 DOMAIN_PINJOL_SIGNALS: tuple[tuple[str, int, str], ...] = (
-    (r"pinjol|pinjaman-?online|dana-?kilat|kredit-?cepat|uang-?instan|cair-?cepat", 32, "pinjol"),
+    (r"pinjol|pinjaman-?online|pinjaman-?kilat|pinjaman-?cepat|pinjam-?cepat|pinjam-?duit|pinjam-?uang", 36, "pinjol_brand"),
+    (r"dana-?kilat|kredit-?cepat|uang-?instan|cair-?cepat|modal-?kilat|tunai-?cepat|dompet-?kilat|kas-?cepat|uang-?kilat|modal-?instan|dana-?darurat|dana-?mudah|kredit-?instan", 34, "pinjol_lender"),
+    (r"pinjam-?tanpa-?ktp|tanpa-?bi-?checking|cair-?5-?menit|apk-?pinjol|pinjol-?ilegal|pinjol-?mudah", 38, "pinjol_pitch"),
 )
 
 # Page title + body content signals (strong Indonesian illegal web evidence)
@@ -300,8 +319,12 @@ PAGE_PHISHING_ID_STRONG: tuple[tuple[str, int, str], ...] = (
 )
 
 PAGE_PINJOL_STRONG: tuple[tuple[str, int, str], ...] = (
-    (r"pinjaman\s+online\s+(?:cepat\s+cair|tanpa\s+agunan|langsung\s+cair|bunga\s+rendah)", 34, "pinjol_promo"),
-    (r"(?:limit|plafon)\s+pinjaman.*?(?:juta|cair\s+5\s+menit)", 28, "pinjol_limit"),
+    (r"pinjaman\s+online\s+(?:cepat\s+cair|tanpa\s+agunan|langsung\s+cair|bunga\s+rendah|mudah\s+cair|tanpa\s+jaminan)", 34, "pinjol_promo"),
+    (r"(?:limit|plafon)\s+pinjaman.*?(?:juta|cair\s+5\s+menit|tanpa\s+agunan)", 30, "pinjol_limit"),
+    (r"tanpa\s+(?:bi\s+checking|slik\s+ojk|verifikasi\s+wajah|slip\s+gaji|survei)|cukup\s+ktp\s+(?:langsung\s+)?cair", 36, "pinjol_no_slik"),
+    (r"(?:unduh|download|install)\s+apk\s+(?:pinjol|pinjaman|dana\s+kilat|kredit\s+cepat)", 38, "pinjol_apk"),
+    (r"(?:ajukan|daftar)\s+pinjaman\s+(?:sekarang|online|kilat)|pencairan\s+(?:instan|5\s+menit|langsung\s+ke\s+(?:rekening|dana|ovo))", 30, "pinjol_cta"),
+    (r"pinjol\s+(?:langsung\s+cair|mudah\s+cair|terbaru|cepat\s+cair|tanpa\s+dc\s+lapangan)", 38, "pinjol_illegal_phrase"),
 )
 
 # Anti-Educational / News / Academic / Law-Enforcement False-Positive Guard
