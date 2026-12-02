@@ -1,122 +1,100 @@
-# Operations: running R303 for days
+# Operations: Running R303 24/7 in Production
 
-## Start
+## Starting & Supervising Locally
 
 ```powershell
-# Supervised: dashboard + discovery, auto-restart on crash
+# Windows (PowerShell): supervised dashboard + continuous discovery + auto-restart
 .\.venv\Scripts\python.exe scripts\supervise.py --with-dashboard
 
-# Or directly
+# Direct single-process mode (without supervisor)
 .\.venv\Scripts\python.exe -m r303 serve
 ```
 
-`START.bat` wraps the supervised form. **Closing that window stops the system.** The
-supervisor restarts a crashed child but cannot wake a sleeping or shut-down machine.
-
-## Status without disturbing it
-
-```powershell
-.\.venv\Scripts\python.exe scripts\status.py
+```bash
+# macOS / Linux
+.venv/bin/python scripts/supervise.py --with-dashboard
 ```
 
-Read-only. Reports pipeline state, uptime, cycle, vault totals from **both** the process and
-the database directly, plus the supervisor log tail.
+On Windows, `START.bat` wraps `scripts/supervise.py --with-dashboard`. Closing that terminal
+window stops the stack. Disable OS sleep/hibernate for unattended multi-day operation.
 
-## Supervisor
-
-`scripts/supervise.py`
-
-- restarts the child on exit, with exponential backoff from 5 s up to 120 s
-- resets backoff after a child that survived >600 s
-- appends every incident to `data/supervisor.log` with a timestamp, so a silent failure
-  leaves evidence
-- `--max-restarts N` for a bounded run
+### Supervisor behavior (`scripts/supervise.py`)
+- Cross-platform virtualenv detection (`.venv/Scripts/python.exe` on Windows, `.venv/bin/python`
+  on POSIX).
+- Restarts crashed child processes with exponential backoff (5s up to 120s), resetting backoff
+  once a child stays healthy for >600s.
+- Appends timestamped restart records to `data/supervisor.log`.
+- Supports `--max-restarts N` for bounded runs:
 
 ```powershell
-python scripts\supervise.py --with-dashboard --max-restarts 5
+.\.venv\Scripts\python.exe scripts\supervise.py --with-dashboard --max-restarts 5
 ```
 
-## Health checks
+## Read-Only Health Checks
 
 ```powershell
-# Is it alive and growing?
+# Process alive, uptime, cycle, vault counts, supervisor log tail
 .\.venv\Scripts\python.exe scripts\status.py
 
-# Queue composition (root vs path, tiers, host concentration)
+# Root vs path split, Tier A/B/C distribution, host concentration, title coverage
 .\.venv\Scripts\python.exe scripts\queue_mix.py
 
-# Batch mode comparison (default / root-first / strict)
-.\.venv\Scripts\python.exe scripts\batch_modes.py
-
-# Overall integrity
+# Repository, vault, and test integrity check
 .\.venv\Scripts\python.exe scripts\final_check.py
 
-# Tests
+# Full unit & security regression suite (expect 43 passed, 0 warnings)
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-## Failure modes seen in practice
+## Storage & Concurrency (`data/`)
 
-### A stage produces nothing and looks idle
-Usually the input pool is exhausted, not a crash. Check for:
-- `path_surface`: how many live hosts remain unexpanded (`surface_attempts` vs live hosts)
-- `blocklist`: whether mining finds new domains or only duplicates already in the vault
-
-A stage that reports finds but `inserted=0` is re-finding known rows — a selector bug, not
-an empty corpus. This happened twice: once from ordering on `rows_on_host ASC`, once from
-never recording zero-yield hosts.
-
-### Cycle never finishes
-If a stage loops unbounded, the promotion and batch-restock steps never run. `_cycle` must
-always terminate; bound every inner loop (`SURFACE_ROUNDS_PER_CYCLE`,
-`MINE_CHUNKS_PER_CYCLE`).
-
-### Counters show 0 while work happens
-Stats were refreshed only at cycle end. Fixed by a 5-second ticker using `quick_counts`
-instead of the 1.9 s `get_stats`.
-
-### Database size / WAL growth
-The vault is SQLite in WAL mode with `busy_timeout=30000`. Everything (pipeline, dashboard,
-scripts) can write concurrently. Do not open the DB in exclusive mode while the pipeline runs.
-
-## Data layout
-
-```
+```text
 data/
-  r303.db                  vault (SQLite, WAL)
-  trustpositif_domains.txt blocklist cache (~32 MB, 1.89M domains)
-  supervisor.log           restart/incident log
-  dayh_runner_state.json   submission counters + persisted 3s gap
-  exports/dayh_queue/      paste-ready submission batches
-logs/
+  r303.db                    SQLite vault (WAL mode, busy_timeout=30000)
+  trustpositif_domains.txt   Komdigi blocklist seed cache (~33 MB, 1.89M domains)
+  supervisor.log             Supervisor restart and incident log
+  exports/                   Generated CSV/JSON/Markdown/feed exports
+logs/                        Runtime logs
 ```
 
-`data/` is git-ignored on purpose: the vault is a deliverable, not source.
+- `data/` is git-ignored so harvested intelligence never leaks into source control.
+- `VaultDB` configures `PRAGMA journal_mode=WAL` once in `init_schema()`, gates migrations
+  via `PRAGMA user_version`, and indexes `(host, source)` and `(http_status)` for fast queries
+  at 100k+ rows.
+- Never open `data/r303.db` with an exclusive lock while the pipeline is running.
+- For backups while running, use SQLite's online backup API (`sqlite3 data/r303.db ".backup data/r303_backup.db"`) rather than copying the `.db` file mid-write.
 
-## Machine requirements
+## Machine & Dependency Requirements
 
-- Python 3.12+ (venv at `.venv`)
-- Go OSINT binaries in `GO_BIN_DIR` (default `C:\Users\<you>\go\bin`): `dnsx`, `subfinder`,
-  `pd-httpx`, `katana`, `gau`, `xurlfind3r`, `certstream-server-go`
-- Network access to the blocklist mirrors, DNS resolvers, and scraped hosts
+- **Python 3.12+** with isolated `.venv` (`pip install -e .`).
+- **Go OSINT binaries** (optional, strongly recommended for full speed) in `GO_BIN_DIR`
+  (defaults to `~/go/bin` with `PATH` fallback): `dnsx`, `subfinder`, `pd-httpx`, `katana`,
+  `gau`, `xurlfind3r`, `certstream-server-go`.
+- Without Go binaries, `blocklist_discovery` falls back to HTTP probing and subdomain/mirror
+  expansion tools are unavailable.
 
-Without the Go binaries, `mine-blocklist` degrades to HTTP-only probing (much slower) and
-subdomain enumeration is unavailable.
+## Deploying R303 Online (VPS Production Pattern)
 
-## Reinstall from scratch
+R303 is a stateful 24/7 Python service with SQLite WAL and Go CLI binaries, so it does **not**
+run on stateless serverless platforms (Vercel, Netlify, Cloudflare Pages). Deploy it on a
+Linux VPS (Ubuntu 24.04, 2+ vCPU, 2-4 GB RAM, 40 GB SSD) or container host with persistent
+storage for `data/`:
 
-```powershell
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -U pip
-.\.venv\Scripts\python.exe -m pip install -e .
-.\.venv\Scripts\python.exe -m pytest -q      # expect green
-```
+1. Keep `r303 serve` bound to **`127.0.0.1:8787`** so the local security guard remains intact
+   and the workbench is never exposed unauthenticated to the public internet.
+2. Access the workbench securely from any device using either:
+   - **Tailscale:** private mesh access directly to the server's loopback/Tailscale interface.
+   - **Cloudflare Tunnel (`cloudflared`) + Cloudflare Access:** authenticated SSO/OTP gate in
+     front of `http://127.0.0.1:8787`.
+3. Run under `systemd` (or `scripts/supervise.py --with-dashboard` inside a `systemd` unit)
+   with log rotation and daily online SQLite backups.
 
-## Long-run checklist
+## Long-Run Maintenance Checklist
 
-1. Disable sleep/hibernate on the machine.
-2. Start `START.bat` and leave the window open.
-3. Periodically confirm `status.py` shows a rising `SIAP SUBMIT`.
-4. Watch `supervisor.log` for repeated restarts — that means a real crash, not a blip.
-5. Before any submission window, re-run `backfill_titles.py` so the distinctness gate has
-   data to work with.
+1. Periodically refresh the Komdigi seed corpus (`python -m r303 sync-trustpositif`).
+2. Check `scripts/status.py` and `data/supervisor.log` to confirm cycles complete cleanly with
+   empty `last_error` across stages.
+3. Run `scripts/backfill_titles.py --limit 1200 --concurrency 50` periodically if title
+   coverage dips below 70%.
+4. Watch disk free space on the partition holding `data/` (keep >= 10 GB free for WAL
+   checkpoints and exports).

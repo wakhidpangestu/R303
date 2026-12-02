@@ -1,107 +1,108 @@
-# Dashboard, API and realtime socket
+# Dashboard, REST API, WebSocket, and Security Model
 
-## Start it
+## Starting the Workbench
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\supervise.py --with-dashboard   # supervised dashboard + discovery (what START.bat runs)
-.\.venv\Scripts\python.exe -m r303 serve                           # dashboard + discovery pipeline (direct)
-.\.venv\Scripts\python.exe -m r303 dashboard                       # dashboard only
+# Production supervised stack: dashboard (:8787) + continuous discovery + auto-restart
+.\.venv\Scripts\python.exe scripts\supervise.py --with-dashboard
+
+# Direct single-process dashboard + discovery (FastAPI lifespan runs pipeline on one loop)
+.\.venv\Scripts\python.exe -m r303 serve --host 127.0.0.1 --port 8787
+
+# Dashboard only (no background pipeline)
+.\.venv\Scripts\python.exe -m r303 dashboard --host 127.0.0.1 --port 8787
 ```
 
 Serves `http://127.0.0.1:8787`.
+- `START.bat` (Windows): launches `scripts/supervise.py --with-dashboard`.
+- `STATUS.bat` (Windows): read-only health probe (`scripts/status.py`).
 
-- `START.bat`: launches `scripts/supervise.py --with-dashboard` (dashboard + discovery under auto-restart supervision)
-- `STATUS.bat`: read-only status probe, does not disturb a running instance
+## Realtime Push Architecture (`/ws/live`)
 
-## Realtime architecture
+The UI uses **server-push**, not per-tab polling. A thread-safe `_LiveBroadcastHub` reads
+cheap SQLite counters once per tick (~1.75s) and broadcasts frames to every connected browser
+client over `/ws/live`:
 
-The UI is **server-push**, not polling. A single background task polls the database once per
-tick and fans the frame out to every connected client, so N browser tabs cost the same as
-one and a stalled tab cannot block the others.
-
-```
-one DB poll (every ~1.75s)
-   → WebSocket /ws/live  → all clients
-```
-
-Frame keys:
-
-| Key | Contents |
+| Frame Key | Contents |
 |---|---|
-| `stats` | total, verified_total, bounty_locked_ready, by_status, by_grade |
-| `pipeline` | running, cycle, uptime, per-stage inserted counts |
-| `new_nodes` | rows discovered since the previous frame (for live 3D animation) |
-| `events` | recent telemetry lines |
-| `job` | current job/stepper state |
-| `seq`, `server_time`, `type` | envelope fields |
+| `stats` | `total`, `verified_total` (`VERIFIED` only), `bounty_locked_ready`, `by_status`, `by_grade` |
+| `pipeline` | `running`, `cycle`, `uptime_seconds`, per-stage `runs`/`found`/`inserted`/`last_error` |
+| `new_nodes` | Rows discovered since previous tick (live pop-in animation in 3D view) |
+| `events` | Recent telemetry log entries |
+| `job` | Current background job / Autopilot stage state |
+| `seq`, `server_time`, `type` | Envelope metadata |
 
-## Latency facts
+## Production REST & WebSocket Endpoints
 
-| Endpoint | Cost |
-|---|---|
-| `/api/stats` (cold) | ~1.9 s (rebuilds the whole 3D graph) |
-| `/api/stats` (warm, 10 s TTL) | **2–3 ms** |
-| `/api/stats/live` (cheap counters) | ~40 ms |
-| `/api/graph` | ~2.5 s, ~477 KB |
-| `/api/clusters` | ~2.7 s |
+| Endpoint | Method | Purpose |
+|---|---|---|
+| `/` | `GET` | Workbench HTML (injects per-session CSRF token) |
+| `/api/stats` | `GET` | Full vault statistics (10s TTL cache; ~2-3ms warm) |
+| `/api/stats/live` | `GET` | Lightweight live counters (~40ms) |
+| `/api/pipeline/status` | `GET` | Continuous pipeline cycle and per-stage health |
+| `/api/pipeline/start` | `POST` | Start the continuous discovery pipeline |
+| `/api/pipeline/stop` | `POST` | Stop the continuous discovery pipeline (cross-loop safe) |
+| `/api/urls` | `GET` | Filterable vault table (`status`, `tier`, `category`, `search`, `limit`, `offset`) |
+| `/api/urls/detail` | `GET` | Full forensic dossier for one `canonical_key` |
+| `/api/urls/status` | `POST` | Update status for a single target |
+| `/api/urls/bulk` | `POST` | Bulk triage actions on selected URLs |
+| `/api/urls/pivot` | `POST` | Trigger OSINT pivot or deep forensic second-opinion on one target |
+| `/api/clusters` | `GET` | Syndicate clusters (shared favicon, root domain, white-label engine) |
+| `/api/graph` | `GET` | 3-tier WebGL 3D network graph payload (capped at 360 nodes for 60fps) |
+| `/api/validate-urls` | `POST` | Preview canonicalization and deduplication against the vault |
+| `/api/ingest-validated` | `POST` | Ingest validated URLs into the vault and optionally trigger 3x verification |
+| `/api/arsenal/status` | `GET` | Availability of the 12 integrated OSINT / scraping tools |
+| `/api/arsenal/run` | `POST` | Run a bounded OSINT tool on one target (SSRF-guarded) |
+| `/api/engines/{engine}` | `POST` | Trigger one specific discovery or verification engine on demand |
+| `/api/autopilot/start` / `stop` | `POST` | Start or immediately cancel the 5-stage OSINT + 3-pass Autopilot job |
+| `/api/jobs` | `GET` | Current background job state |
+| `/api/logs` / `/api/logs/clear` | `GET` / `POST` | Read or clear in-memory telemetry logs |
+| `/api/settings` | `GET` / `POST` | Read masked config or hot-reload `.env` keys |
+| `/api/settings/test-ai` | `POST` | Health check for configured DeepSeek/Gemini second-opinion |
+| `/api/export/csv` | `GET` | Streaming full CSV export (`?status=`, `?category=`, `?limit=0`) |
+| `/api/export/json` | `GET` | JSON export |
+| `/api/export/writeup` | `GET` | Download forensic Markdown threat report |
+| `/ws/live` | `WS` | Realtime telemetry and live 3D node stream |
 
-**Never call `get_stats()` on a live tick.** Use `_cheap_stats` / `quick_counts`, or the
-10-second cache. The original polling design hammered a 1.9 s endpoint every 1.5 s and made
-the demo stutter.
+**Performance rule:** Never call `VaultDB.get_stats()` on a short polling timer; use
+`/api/stats/live` or `/ws/live` (`quick_counts` / `_cheap_stats`).
 
-## Key endpoints
+## Local Security Model (`r303/dashboard.py`)
 
-| Endpoint | Purpose |
-|---|---|
-| `GET /` | dashboard HTML |
-| `GET /api/stats` | full stats (cached 10 s) |
-| `GET /api/stats/live` | cheap counters |
-| `GET /api/graph` | 3D network graph payload |
-| `GET /api/clusters` | syndicate clusters |
-| `GET /api/urls` | vault table, filterable |
-| `GET /api/urls/detail` | one target's forensic detail |
-| `GET /api/batches` | submit batches with members |
-| `GET /api/autosubmit/rules` | official limits as the UI shows them |
-| `GET /api/pipeline/status` | pipeline state |
-| `POST /api/pipeline/start` / `stop` | pipeline control |
-| `GET /api/export/json` / `csv` | full export |
-| `WS /ws/live` | realtime frames |
+The workbench enforces strict localhost-only hardening by default:
 
-## Driving the pipeline from the UI or API
+1. **Host allowlist:** Rejects non-local `Host` headers (`403`) outside `127.0.0.1`,
+   `localhost`, `::1` (plus `testserver` in unit tests).
+2. **CSRF & Fetch Metadata protection:** On all mutating requests (`POST`/`PUT`/`PATCH`/`DELETE`),
+   rejects cross-site `Sec-Fetch-Site` headers (`403`), rejects foreign `Origin`/`Referer`
+   hostnames (`403`), and requires a matching per-session `X-R303-Token` header whenever a
+   browser `Origin` header is present (the UI auto-attaches it via its `fetch` wrapper).
+3. **WebSocket Origin check:** `/ws/live` closes connections from non-local origins with code
+   `1008`.
+4. **LLM endpoint allowlist:** `POST /api/settings` rejects any `DEEPSEEK_BASE_URL` that is
+   not HTTPS on an allowlisted host (`api.deepseek.com`, `api.openai.com`,
+   `generativelanguage.googleapis.com`, `openrouter.ai`), preventing API key exfiltration.
+5. **XSS & CSV injection defense:** `esc()` (`workbench_ui.py`) and `escHtml()`
+   (`game3d_network.js`) escape `\`, `\r`, `\n`, HTML entities, and `'` (`\u0027`), and
+   `/api/export/csv` neutralizes spreadsheet formula prefixes.
+6. **Thread-safe stop/start:** Cancelling Autopilot stops promptly (`< 0.8s`), while
+   `_has_active_bg_threads()` returns `409 Conflict` if a new job attempts to start before a
+   draining background thread finishes writing to SQLite.
+
+## Driving the Pipeline via Local CLI / PowerShell
+
+Local scripts without a browser `Origin` header can call the local API directly:
 
 ```powershell
 Invoke-WebRequest -Uri "http://127.0.0.1:8787/api/pipeline/start" -Method POST
-Invoke-WebRequest -Uri "http://127.0.0.1:8787/api/pipeline/status"
+Invoke-WebRequest -Uri "http://127.0.0.1:8787/api/pipeline/status" | Select-Object -ExpandProperty Content
 Invoke-WebRequest -Uri "http://127.0.0.1:8787/api/pipeline/stop" -Method POST
 ```
 
-`pipeline.start()` needs a running event loop, so it must be called from an async route
-handler, never from the CLI thread directly.
+## 3D Syndicate Graph Notes (`r303/static/game3d_network.js`)
 
-## Reading a live frame from a script
-
-```python
-from websockets.sync.client import connect
-import json
-
-with connect("ws://127.0.0.1:8787/ws/live", open_timeout=10) as ws:
-    frame = json.loads(ws.recv(timeout=10))
-    print(frame["stats"]["bounty_locked_ready"])
-```
-
-## UI notes
-
-- The 3D view is Three.js; nodes animate in as `new_nodes` arrive.
-- CSP note: `three.min.js` is the deprecated UMD build and prints a console warning.
-- Inline `onclick` handlers receive scraped titles and URLs. `esc()` must escape `\` first
-  and map `'` to `\u0027` (a JS-inert form): plain HTML entity escaping is **not** safe inside
-  a JS string literal, because the browser decodes entities before the JS parser sees them.
-
-## Troubleshooting
-
-| Symptom | Cause |
-|---|---|
-| counters show 0 while pipeline runs | stats refreshed only at cycle end; use `quick_counts` |
-| port 8787 already in use | an earlier instance is still running; stop it or restart |
-| `/api/stats` slow every call | cache TTL bypassed, or `get_stats()` called on a tick |
-| dashboard loads but no live updates | WebSocket blocked by a proxy; a slow fallback poll still runs |
+- Renders up to 360 top connected nodes in Three.js for smooth 60fps interaction (while the
+  vault itself may hold 100,000+ rows and thousands of root clusters).
+- Automatically pauses its `requestAnimationFrame` loop when the user leaves the **Syndicate
+  Clusters** view or hides the browser tab, and cleans up shared geometries (`_liveGeo1`,
+  `_liveGeo2`), `liveGrowth` animations, and global event listeners on rebuild/unload.

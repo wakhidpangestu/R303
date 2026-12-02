@@ -1,115 +1,101 @@
-# Verification and the evidence-quality gate
+# Verification, Allowlists, and Quality Gates
 
 ## Status lifecycle
 
-```
-CANDIDATE ──verify──> VERIFIED ──submit──> SUBMITTED
-    │                    │
-    │                    └──duplicate on form──> CLAIMED_OTHER  (never retried)
-    ├──404/410──> DEAD
-    └──transient (403/429/5xx/None)──> stays CANDIDATE with a retry counter
+```text
+CANDIDATE --verify--> VERIFIED
+    |
+    +-- 404 / 410 ---------------------> DEAD
+    +-- confirmed benign / allowlisted -> REJECTED
+    +-- transient (403/429/5xx/None) --> stays CANDIDATE (retry counter increments)
 ```
 
-`REJECTED` is reserved for a definitive verdict on a body that was actually fetched.
+- **`DEAD`** is reserved for definitive HTTP `404`/`410` responses.
+- **`REJECTED`** is reserved for allowlisted domains or a confirmed `SAFE` verdict on a body
+  that was actually fetched.
+- **Transient failures (`403`, `429`, `5xx`, timeout/`None`, Cloudflare challenge)** never burn
+  a candidate; they increment the retry counter up to `MAX_VERIFY_RETRIES = 4`, then mark the
+  grade `FLAKY_TRANSIENT` while keeping `status = 'CANDIDATE'`.
 
-## Grades
+## Verification grades (`verify_grade` column)
 
 | Grade | Meaning |
 |---|---|
-| `UNVERIFIED` | not yet probed |
-| `PASS_1_HTTP` | one successful fetch, title-only evidence |
-| `PASS_2_CONSISTENT` | two passes agreed |
-| `BOUNTY_LOCKED_3X` | submit-grade: stable across passes with content evidence |
-| `FLAKY_TRANSIENT` | intermittently reachable; retried, never terminal |
+| `UNVERIFIED` | Discovered, not yet probed |
+| `PASS_1_HTTP` | One successful live probe (header/title-level evidence) |
+| `PASS_2_CONSISTENT` | Two independent resolver/temporal passes agreed |
+| `BOUNTY_LOCKED_3X` | Highest confidence: 3-pass deterministic verification with live body evidence and SHA-256 content hash (historical column enum name retained for DB schema compatibility) |
+| `FLAKY_TRANSIENT` | Intermittently reachable or behind challenge; retained for retry/review |
 
-## The four failure modes that used to destroy rows
+**Immutability rule:** `verify_passes` records the actual number of completed passes, and
+re-verification (`reverify-all`) never downgrades an existing `BOUNTY_LOCKED_3X` row.
 
-These were real bugs, fixed; do not reintroduce them.
+## Multi-category classification & allowlists (`r303/lexicon.py`)
 
-### 1. Transient errors graded terminal
-403, 429, 5xx and `http_status=None` were written as `DEAD`/`REJECTED`. Measured: 122 of
-204 DEAD rows had `http_status IS NULL`, i.e. no evidence at all. Re-probing 194
-"unreachable" rows found **25.8% live again**, 10 with strong judol content.
+R303 scores both domain/path signals and fetched HTML (`<title>` + body text) with zero-width,
+NFKC homoglyph, and leetspeak normalization (`sl0t g4c0r`) across four threat categories:
 
-**Rule:** only a definitive 404/410, or a `SAFE` verdict on a body you actually fetched,
-may be terminal. Everything else stays `CANDIDATE` with an incremented retry counter
-(`MAX_VERIFY_RETRIES = 4`, then `FLAKY_TRANSIENT`).
+- **`JUDOL`**: Indonesian slot, togel, casino, sportsbook, QRIS/DANA/OVO deposit CTAs
+- **`DEFACEMENT_JUDOL`**: Gambling content injected on `.go.id`, `.ac.id`, `.sch.id`, `.desa.id`, `.or.id`
+- **`PHISHING_ID`**: Impersonation of Indonesian banks (BRImo, KlikBCA, Livin, BNI, BSI), e-wallets (DANA Kaget), or government portals (e-tilang, bansos, BPJS, Bea Cukai, DJP)
+- **`PINJOL_ILEGAL`**: Unlicensed online lenders ("tanpa BI checking / SLIK OJK", "cukup KTP langsung cair", "unduh APK pinjol", "tanpa DC lapangan")
 
-### 2. `verify_passes` was a label, not a count
-The locked path hardcoded `3`. A re-verify could keep `BOUNTY_LOCKED_3X` on single-pass
-evidence, and `include_verified=True` could *downgrade* a locked row.
+### Built-in false-positive protections
+1. **`SAFE_ROOT_DOMAINS` allowlist:** Protects Indonesian national media (`kompas.com`,
+   `detik.com`, `tempo.co`, etc.), official banks and e-wallets (`bri.co.id`, `bca.co.id`,
+   `bankmandiri.co.id`, `dana.id`, `ovo.id`, `gopay.co.id`), regulators (`ojk.go.id`,
+   `bi.go.id`, `ppatk.go.id`, `pajak.go.id`, `komdigi.go.id`), and **OJK-licensed P2P fintech
+   lenders** (`kredivo.com`, `akulaku.com`, `adakami.id`, `indodana.id`, `kreditpintar.com`,
+   `modalku.co.id`, `amartha.com`, `tunaiku.com`, `julo.co.id`, `easycash.id`,
+   `rupiahcepat.co.id`, `danamas.co.id`, `asetku.co.id`, `singa.id`).
+2. **Anti-educational / news / OJS guard:** Prevents university repositories, OJS journals,
+   KKN articles, police news, and anti-judol/anti-pinjol awareness pages from being misclassified.
+3. **Bio-link & shared platform rules:** Root homepages of `heylink.me`, `linktr.ee`,
+   `pages.dev`, `vercel.app`, etc. are always protected; only malicious tenant paths/subdomains
+   can be scored.
 
-**Rule:** write the real pass count; never downgrade an existing `BOUNTY_LOCKED_3X`.
+## Evidence quality gate (`r303/quality.py`)
 
-### 3. Cloudflare-blocked pages judged as false positives
-A 403 fell through to `score_page` with an empty body → score 0 → `REJECTED/SAFE`. That
-discarded live gambling sites that sit behind a challenge.
+Automatic keyword scoring alone cannot distinguish an active gambling/pinjol content page
+from a site's `/privacy-policy` or `/login` page (whose footer repeats the same keywords).
+`classify_path()` assigns both a `tier` and a `hard_reject` flag:
 
-**Rule:** a challenge page is a retry, not a rejection.
-
-### 4. Rows stuck forever behind a score gate
-`list_for_multipass_lock` required `heuristic_score >= 35`, but several engines clamped
-scores to 30–34. Result: 888 candidates permanently invisible to the only path that
-produced locked entries.
-
-**Rule:** if a gate filters rows, audit how many rows it permanently excludes and report it.
-
-## The quality gate (`r303/quality.py`)
-
-Automatic lexicon scoring cannot distinguish a gambling content page from the same site's
-privacy policy, because a judol footer carries "slot / togel / deposit" on **every** page.
-
-`classify_path` grades each recorded path:
-
-| Tier | Meaning | Examples |
-|---|---|---|
-| **A** | deep content page with a product signal | `/game/slot/joker`, `/category/188bet-slot` |
-| **B** | named level-1 page, or app-shell route | `/promotion`, `/sportsbook` |
-| **C** | weak — **never submitted** | `/privacy-policy`, `/terms`, `/login`, `/register`, `/forgot/password`, `/lang/id`, `/index.php`, `/contact-us` |
-
-Measured: **19.9%** of automatically collected entries are tier C.
-
-### Distinctness gate
-
-Beyond tier, rows whose `<title>` duplicates another row **on the same host** rank below
-title-distinct rows, because a reviewer opening them sees the same page.
-
-Measured examples:
-
-- `slotamia.org` — 188 entries, **188 distinct titles** (genuinely many pages → fine)
-- `vpnslotfafa88.fun` — 84 entries, **1 distinct title** (one page under many route names)
-- `goodchefrestaurant.com`, `pomegranatecenter.org` — 6 entries, all identical titles
-
-A host whose every entry shares one title is limited to **1 entry per post**.
-
-### Simulation result
-
-Testing the strictest reviewer heuristic (page title) against the 14 highest-volume hosts:
-
-| Host | Entries tested | Distinct titles | Survival |
+| Classification | Flag | Examples | Handling |
 |---|---|---|---|
-| slotamia.org | 6 | 6 | 100% |
-| a-zhomeinspections.com | 6 | 6 | 100% |
-| 3prizetotoa.site | 6 | 2 | 33% |
-| goodchefrestaurant.com | 6 | 1 | 17% |
-| **overall** | **84** | **66** | **78.6%** |
+| **Tier A** | `is_weak=False`, `hard_reject=False` | `/game/slot/joker`, `/category/188bet`, root domain | Highest priority |
+| **Tier B** | `is_weak=False`, `hard_reject=False` | `/promotion`, `/sportsbook`, named landing page | Normal priority |
+| **Tier C (soft weak)** | `is_weak=True`, `hard_reject=False` | `/privacy-policy`, `/terms`, `/login`, `/register`, `/lang/id`, `/contact-us`, app-shell | Never auto-promoted by `promote_fully_observed` |
+| **`hard_reject`** | `is_weak=True`, `hard_reject=True` | Shortener hosts (`bit.ly`, `heylink.me`, `linktr.ee`), parked/for-sale domains (`Sedo`, `Dan.com`), Apache/Nginx directory listings | Permanently excluded from verified promotions and curated exports |
 
-So ~79 of every 100 path entries look like different pages to a careful reviewer, and a
-concentrated minority look like one page wearing many URLs. This is why `--root-first`
-exists: domain-root entries are unambiguous.
+### Title distinctness gate
+Rows whose `<title>` duplicates another URL on the same host are ranked below title-distinct
+rows. Hosts where every observed route renders a single identical title are treated as one
+single-page portal rather than dozens of distinct pages.
 
-## Backfilling titles
-
-`<title>` is what makes the distinctness gate work, and older rows predate it being stored.
+To improve title coverage on older rows without overwriting existing titles:
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\backfill_titles.py --limit 1200 --concurrency 50
 ```
 
-Report at the end lists hosts where every entry shares one title. Treat those as one site.
+## Weighted Indonesian locale validator (`r303/validator.py`)
 
-## AI verifier
+For standalone content validation (e.g., distinguishing genuine Indonesian-targeted illegal
+sites from foreign casinos in Thai, German, or English):
 
-Optional and offline-safe. With no `.env` key, `settings.has_ai` is false and
-`classify_borderline` returns `None` — it degrades gracefully rather than crashing. Used
-only for borderline scores; it never alone satisfies a hard proof requirement.
+- Uses a linear-time `O(N)` `HTMLParser` (immune to `<script>` regex backtracking), extracts
+  `<meta>`, `<img alt>`, and `__NEXT_DATA__` / JSON-LD strings, and applies `normalize_obfuscated_text`.
+- Enforces `is_allowlisted()`, anti-edu/news guards, multi-level Indonesian TLD matching
+  (`.co.id`, `.ac.id`, `.go.id`, etc.), body-level Cloudflare/Turnstile challenge detection,
+  and returns `Verdict.RETRY` (never `INVALID`) when `status is None`.
+
+## Deep DOM & optional AI second-opinion (`r303/ai_verifier.py`)
+
+- Works fully offline with zero API keys via local Deep DOM forensic scoring.
+- When `DEEPSEEK_API_KEY` or `GEMINI_API_KEY` is configured, borderline cases (`score 30..64`)
+  can be sent for structured JSON second-opinion review.
+- **Prompt-injection hardening:** Untrusted scraped URLs, titles, and body excerpts are wrapped
+  in `<untrusted_page_data>` delimiters, and an LLM `SAFE` response is prevented from overriding
+  high-confidence local DOM detections (`score >= 65` without educational/academic markers).
+- `DEEPSEEK_BASE_URL` is restricted to HTTPS allowlisted provider hosts (`api.deepseek.com`,
+  `api.openai.com`, `generativelanguage.googleapis.com`, `openrouter.ai`).

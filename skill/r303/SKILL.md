@@ -1,120 +1,143 @@
 ---
 name: r303
 description: >-
-  Operate R303, an anti-online-gambling infrastructure radar: a Python CLI + FastAPI
-  dashboard that discovers, verifies and exports Indonesian illegal gambling ("judol")
-  domains and URLs. Use when the user says "r303", "judol", "anti-judol", "site judi",
-  "situs judol", "blocklist Komdigi", "TrustPositif", or asks to find/scrape/verify/
-  report illegal gambling sites, build a judol blocklist, hunt togel/slot/casino domains,
-  run an OSINT discovery pipeline, or submit entries to the IMPHNEN anti-judol hackathon.
-  Also use when a repo contains an `r303/` package, a `data/r303.db` vault, or a
-  START.bat/STATUS.bat pair next to a `scripts/supervise.py`. Covers the discovery
-  engines, the verification funnel, the evidence-quality gate, batch/submission rules,
-  and the realtime 3D dashboard. NOT for general web scraping unrelated to judol.
-metadata: { "tags": "osint, anti-judol, gambling-blocklist, ioc-discovery, hackathon, r303, indonesia, fastapi, cli" }
+  Operate R303, a production-grade Indonesian illegal-web threat intelligence radar:
+  a Python CLI and FastAPI workbench that discovers, verifies, clusters, and exports
+  illegal online gambling ("judol"), compromised .go.id/.ac.id defacements, Indonesian
+  financial phishing, and illegal online lenders ("pinjol ilegal"). Use when the user
+  mentions "r303", "judol", "anti-judol", "situs judol", "pinjol ilegal", "blocklist Komdigi",
+  "TrustPositif", "defacement go.id/ac.id", or asks to discover, verify, cluster, monitor,
+  or export Indonesian illegal-web IOCs and blocklist feeds. Also use when a workspace
+  contains an `r303/` package, a `data/r303.db` vault, or `START.bat`/`scripts/supervise.py`.
+  Covers discovery engines, 3-pass verification, evidence quality gates, threat-intel
+  exports (CSV/JSON/Markdown), the realtime 3D syndicate dashboard, and 24/7 operations.
+  NOT for general web scraping unrelated to Indonesian illegal-web threat intelligence.
+metadata: { "tags": "osint, threat-intelligence, anti-judol, pinjol-ilegal, phishing-id, blocklist, ioc-discovery, r303, indonesia, fastapi, cli" }
 ---
 
 # R303
 
-Radar for Indonesian illegal online-gambling infrastructure. Discovers sites at scale,
-verifies that a page really is a live gambling portal, and turns them into
-submission-ready entries. Ships as a Typer CLI, a FastAPI dashboard with a realtime 3D
-network view, and an always-on discovery pipeline.
+Production threat-intelligence radar for Indonesian illegal web infrastructure across four
+categories: **`JUDOL`** (online gambling), **`DEFACEMENT_JUDOL`** (compromised `.go.id`/`.ac.id`
+pages), **`PHISHING_ID`** (Indonesian banking/e-wallet/government phishing), and
+**`PINJOL_ILEGAL`** (unlicensed online lenders).
 
-**The invariant that matters:** the scoring unit is *one verified, valid link*. Every
-design decision below exists to maximise verified links per hour and to avoid spending a
-submit slot on an entry that will be rejected.
+R303 ships as a Typer CLI, a security-hardened FastAPI workbench with a realtime Three.js 3D
+syndicate graph, and an always-on 24/7 discovery pipeline backed by SQLite WAL.
 
-## How to run it: read this before any command
+**Core invariant:** every verified record must be backed by real, live, non-allowlisted
+content evidence. Quality gates and allowlists exist to keep precision high and prevent
+false positives on legitimate news, academic, government, bank, or OJK-licensed fintech sites.
 
-**`r303` is usually NOT on PATH.** If you type `r303 ...` it will probably fail with
-"not recognized". Always invoke through the project's virtualenv:
+## How to run it (read before any command)
+
+**`r303` is usually NOT on PATH.** Always invoke through the project's virtualenv:
 
 ```powershell
+# Windows (PowerShell)
 cd <checkout>
 .\.venv\Scripts\python.exe -m r303 <command>
 ```
 
-macOS/Linux: `.venv/bin/python -m r303 <command>`.
-
-Every command in the references is written with that explicit form for this reason.
-
-## Where the code lives
-
-If you are inside an R303 checkout: `r303/` (package), `data/r303.db` (SQLite vault),
-`scripts/` (operators), `tests/`. If you are outside one, find it before acting:
-
-```powershell
-Get-ChildItem -Recurse -Filter pyproject.toml | Select-String -Pattern 'name = "r303"'
+```bash
+# macOS / Linux
+cd <checkout>
+.venv/bin/python -m r303 <command>
 ```
 
-## Which file to read next
+Every command in the reference files uses this explicit form so it works reliably across
+any shell or agent environment.
 
-| You need to… | Read |
+## Locating or bootstrapping a checkout
+
+Inside an R303 checkout you will find: `r303/` (package), `data/r303.db` (SQLite WAL vault),
+`scripts/` (supervision and diagnostics), and `tests/`. If you are outside a checkout, locate
+it before acting:
+
+```powershell
+# Windows
+Get-ChildItem -Recurse -Filter pyproject.toml -ErrorAction SilentlyContinue | Select-String -Pattern 'name = "r303"'
+```
+
+```bash
+# macOS / Linux
+grep -rl 'name = "r303"' --include=pyproject.toml . 2>/dev/null
+```
+
+If no checkout exists yet, see `INSTALL.md` for clean installation steps.
+
+## Reference router (load on demand)
+
+| Task | Read |
 |---|---|
-| Run any CLI command, know its flags | `references/cli.md` |
-| Understand discovery (how hosts are found) | `references/discovery.md` |
-| Understand verification and the quality gate | `references/verification.md` |
-| Build/validate a submission batch | `references/submission.md` |
-| Drive the dashboard, API or realtime socket | `references/dashboard.md` |
-| Run it 24/7, supervise | `references/operations.md` |
-| Diagnose a stalled stage or wrong counter | `references/troubleshooting.md` |
-| Know the measured numbers and hard limits | `references/measurements.md` |
+| Run any CLI command or check exact flags | `references/cli.md` |
+| Understand discovery engines and rejected pivots | `references/discovery.md` |
+| Understand verification, allowlists, and quality gates | `references/verification.md` |
+| Export IOCs (CSV/JSON/Markdown) or build blocklist feeds | `references/export_and_reporting.md` |
+| Drive the dashboard, REST API, WebSocket, and security model | `references/dashboard.md` |
+| Run R303 24/7 with supervision or deploy on a VPS | `references/operations.md` |
+| Diagnose stalled stages, lock errors, or skewed counters | `references/troubleshooting.md` |
+| Check measured throughput, latency, and known limits | `references/measurements.md` |
 
-Load only the file the task needs. `references/measurements.md` is short and worth reading
-before making claims about yield or coverage.
+Load only the reference file the current task requires. Read `references/measurements.md`
+before quoting throughput, coverage, or performance numbers.
 
-## The 60-second mental model
+## 60-second mental model
 
+```text
+Komdigi TrustPositif corpus (1.89M domains) + public feeds (URLScan/OpenPhish/URLhaus)
+   -> blocklist_discovery (dnsx 300 threads + HTTP probe)  [differential live hosts]
+   -> path_surface (on-site href crawl, robots.txt obeyed) [~25 distinct URLs/host]
+   -> feeds_multi (PHISHING_ID, PINJOL_ILEGAL, JUDOL)      [multi-category sweep]
+   -> quality gate + allowlists (media, banks, OJK, .go.id/.ac.id root protection)
+   -> 3-pass verification + Deep DOM + optional AI second-opinion
+   -> SQLite WAL vault (data/r303.db)
+   -> 3D syndicate dashboard (:8787 /ws/live) & streaming CSV/JSON/Markdown IOC export
 ```
-blocklist Komdigi (1.89M adjudicated domains)
-   → dnsx mass-resolve (300 threads)        ~26% resolve
-   → HTTP probe (conc 300, 8s)              ~47% of resolved are live
-   → lexicon scoring                        is the page gambling content?
-   → path surface expansion                 ~25 entries per live host
-   → quality gate                           drop legal/login/locale pages
-   → vault (data/r303.db)                   status VERIFIED, grade BOUNTY_LOCKED_3X
-   → batch of 20 → submission runner        3s gap, rule-validated
-```
 
-## Non-negotiables
+## Non-negotiables (safety and compliance)
 
-1. **Never fabricate a path.** Every candidate must come from an `href` the site itself
-   publishes. Brute-forcing invented paths is fabrication and gets entries rejected.
-2. **Respect `robots.txt`.** The surface expander already does; do not bypass it.
-3. **Do not defeat anti-bot protections.** `use_stealth=False` and `solve_cloudflare=False`
-   are off by default. If a page challenges, park it for a human; do not force it.
-4. **Never spend a slot on a weak page.** `privacy-policy`, `login`, `register`, `/lang/id`
-   score high automatically (the footer carries gambling keywords) but a human reviewer
-   rejects them. The quality gate exists for this; do not bypass it.
-5. **Validate immediately before sending.** The submission rules are hard limits, not
-   tuning knobs. Re-run `validate_batch` on the final payload.
+1. **Never fabricate a path.** Every candidate path must come from an `href` published by the
+   target site itself. Do not brute-force guessed paths.
+2. **Respect `robots.txt`.** `path_surface` obeys `Disallow` directives; never bypass it.
+3. **Passive verification by default.** `use_stealth=False` and `solve_cloudflare=False` are
+   the defaults across CLI and pipeline. Challenge pages stay `CANDIDATE` for retry or human
+   review; never force anti-bot bypasses.
+4. **Never disable SSRF or TLS guards.** All outbound probes use `r303/ssrf.py` (`verify=True`,
+   `follow_redirects=False` with per-hop public-IP validation) to block loopback, private LAN,
+   and cloud metadata targets.
+5. **Protect allowlisted roots and legitimate services.** Never promote `.go.id`/`.ac.id` root
+   homepages (only confirmed defacement subpaths), media/academic articles, official banks, or
+   OJK-licensed fintechs.
+6. **Never drop quality gates.** Tier C boilerplate (`/login`, `/privacy-policy`, `/lang/id`)
+   and `hard_reject` rows (URL shorteners, bio-link roots, parked/for-sale pages) must stay
+   excluded from verified exports and feeds.
 
-## Two commands that cover most requests
+## Most common production workflows
 
 ```powershell
-# Find and verify more sites (grows the vault, runs indefinitely)
-# Measured: ~264 submit-ready entries per minute, ~15,800 per hour
+# 1. Start the full supervised production stack (dashboard :8787 + 24/7 discovery pipeline)
+.\.venv\Scripts\python.exe scripts\supervise.py --with-dashboard
+
+# 2. Run headless 24/7 discovery and promotion (no web UI)
 .\.venv\Scripts\python.exe -m r303 continuous
 
-# Produce a submission-ready batch: domain-root entries first, max 1 per host
-.\.venv\Scripts\python.exe -m r303 dayh --root-first --per-host 1
+# 3. Inspect vault counts and recent stage health without disturbing a running instance
+.\.venv\Scripts\python.exe scripts\status.py
+
+# 4. Generate a forensic Markdown threat-intelligence report
+.\.venv\Scripts\python.exe -m r303 writeup-report --out data/threat_report.md
 ```
 
-`dayh` is the **canonical submission path** (it drains the queue into posts of 20 and
-enforces the 3 s gap). `export-batch` is for inspection only (it reserves a single batch).
-`dayh` is **dry-run by default** and writes paste-ready files under
-`data/exports/autosubmit_queue/`. It only POSTs when a form contract and session cookie are
-present in `.env` *and* `--live` is passed.
+For streaming CSV/JSON IOC exports (full vault or filtered by `status` and `category`), use
+`/api/export/csv` and `/api/export/json` documented in `references/export_and_reporting.md`.
 
-## Reporting results
+## Reporting results to users
 
-When summarising for the user, report the funnel, not just the headline:
+When reporting vault state or scan outcomes, present the full funnel rather than a single
+headline number:
 
-- `total` rows, `status='VERIFIED'` count, and how many are unbatched
-- how many are **domain-root** vs **path** entries (path entries are weaker evidence)
-- tier A/B/C split if the question is about submission quality
-- anything that failed or timed out, rather than implying it worked
-
-Never claim a submission succeeded without a positive marker from the form. `dayh`
-already requires one; do not relax that.
+- Total rows, `VERIFIED` count, `CANDIDATE` count, `REJECTED`/`DEAD` counts
+- Category split (`JUDOL`, `DEFACEMENT_JUDOL`, `PHISHING_ID`, `PINJOL_ILEGAL`)
+- Domain-root vs path-level split (root domains are stronger standalone IOCs)
+- Any stage `last_error`, timeouts, or missing optional Go binaries reported honestly

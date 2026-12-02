@@ -1,120 +1,104 @@
-# Discovery engines
+# Discovery Engines
 
-Two engines actually move the needle. The rest are legacy.
+R303 runs three concurrent discovery stages in its continuous pipeline (`r303/pipeline.py`),
+backed by additional targeted OSINT harvesters for deep investigations. All discovery paths
+support four Indonesian illegal-web categories: `JUDOL`, `DEFACEMENT_JUDOL`, `PHISHING_ID`,
+and `PINJOL_ILEGAL`.
 
-## 1. `blocklist_discovery` — mine the national blocklist
+## 1. `blocklist_discovery` (differential corpus mining)
 
-`data/trustpositif_domains.txt` holds **1,888,914 domains** the Indonesian regulator
-(Komdigi/TrustPositif) has already adjudicated as illegal gambling infrastructure.
+`data/trustpositif_domains.txt` holds **1,888,914 domains** previously adjudicated by the
+Indonesian regulator (Komdigi / TrustPositif). Instead of treating this list purely as a
+static deny filter, R303 uses it as a pre-adjudicated seed corpus and mines it differentially:
+skipping domains already in the vault and keeping only domains still answering live today.
 
-Almost every public tool in this space uses such a list as a **deny/allow filter**. R303
-uses it as a **pre-adjudicated seed corpus** and mines it differentially: only domains not
-already in the vault, and only those still answering today.
-
+```text
+cached blocklist in memory (keyed by path, mtime, size)
+  -> seeded random differential sample (strips www. and inline # comments)
+  -> dnsx -a -t 300 -retry 1             # batch DNS resolution
+  -> safe_async_get (verify=True, conc 300, 8s, SSRF-guarded)
+  -> lexicon.score_page (JUDOL / DEFACEMENT_JUDOL / PHISHING_ID / PINJOL_ILEGAL)
+  -> vault as VERIFIED
 ```
-random sample (differential)
-  → dnsx -a -t 300 -retry 1     # mass resolve, whole batch in one process
-  → HTTP probe conc 300, 8s     # only resolvers get a request
-  → lexicon score               # is this page gambling content?
-  → vault as VERIFIED
-```
 
-### Why random sampling, not head()
-
-The file is 33 MB and alphabetically front-loaded with `0-*`, `00*` numeric cohorts. A naive
-`head` only ever surfaces one operator cluster. `run_blocklist_discovery` picks with a seeded
-`random.Random` and skips anything already known.
+### Design notes
+- **Random sampling over head():** The 33 MB file is alphabetically front-loaded with numeric
+  operator cohorts (`0-*`, `00*`). Seeded random sampling surfaces diverse syndicates.
+- **In-memory cache:** `_BLOCKLIST_CACHE` caches parsed domains keyed by `(path, mtime, size)`
+  so continuous cycles do not re-read 1.89M lines from disk repeatedly.
+- **Shared-host exclusions:** `SKIP_ROOTS` excludes generic shared hosting and shortener roots
+  (`pages.dev`, `blogspot.com`, `wordpress.com`, `heylink.me`, etc.). Tenant subdomains or
+  specific paths are discovered separately without marking the parent platform itself malicious.
+- **Public suffix accuracy:** Registrable domain extraction uses offline `tldextract` so
+  multi-level Indonesian TLDs (`.co.id`, `.ac.id`, `.go.id`) are never mis-grouped.
 
 ### Measured capacity
+- `dnsx` batch 2,400 at 300 threads (`retry 1`): ~14,365 domains tested/min, **~26%** resolve.
+- HTTP probe concurrency 300 (8s timeout): **~53 hosts/sec**, **~47%** of resolved hosts live.
 
-| Stage | Throughput |
-|---|---|
-| dnsx batch 2400, 300 threads | 14,365 domains tested/min, 26% resolve |
-| HTTP probe, conc 300, 8s timeout | ~53 hosts/second |
-| Live rate among resolved | 47% |
+## 2. `path_surface` (on-site URL expansion)
 
-Wider concurrency than 300 does not help on a single machine. `retry 2` costs 65% more time
-for 5% more resolutions — not worth it.
+Many illegal portals publish dozens of distinct functional pages under a single live domain
+(e.g., `/game/slot/...`, `/rtp`, `/daftar`, `/ajukan`), and compromised `.go.id`/`.ac.id`
+hosts hide defacement subpaths beneath clean root homepages.
 
-### Aggregators are excluded
-
-`SKIP_ROOTS` drops shared-hosting roots (`pages.dev`, `blogspot.com`, `wordpress.com`,
-shorteners). A `*.pages.dev` URL is still a valid submission target — it just is not the
-*root* of a gambling operation. Note the subtlety: `trustpositif.is_blocked()` deliberately
-skips root matching for `SHARED_CLOUD_ROOT_DOMAINS`, which is correct for scoring a
-subdomain but means the root itself is never a blocklist hit.
-
-## 2. `path_surface` — multiply one site into its real pages
-
-The scoring rule keeps the **path**, case-sensitively. So `site.com` and
-`site.com/amp.html` are two distinct entries. Public tools stop at the root domain; a single
-portal can publish hundreds of genuine pages.
-
-```
-live host
-  → GET / and robots.txt
-  → collect same-site hrefs (published navigation only)
-  → probe each path, keep HTTP 200
-  → drop identical content (SHA-256 of normalised body)
-  → score; classify tier
-  → emit one row per distinct real page
+```text
+live host (not yet in surface_attempts)
+  -> safe_async_get / and /robots.txt (verify=True, follow_redirects=False, SSRF-guarded)
+  -> score root page ONLY if host is NOT allowlisted (protects .go.id/.ac.id/banks/OJK)
+  -> extract published same-site hrefs honoring robots.txt Disallow rules
+  -> probe each path, keep HTTP 200, require same-site final URL for own-document
+  -> deduplicate identical bodies via SHA-256 content hash
+  -> score_page across all 4 categories; cap at 250 paths per host
+  -> record host in surface_attempts even on zero yield (prevents re-crawl starvation)
 ```
 
-### Hard rules baked into the engine
+### Hard safeguards
+- **Never invents paths:** Only probes `href` links actually published by the site.
+- **Allowlist root guard:** Even when a compromised `.go.id` or `.ac.id` host has live
+  defacement subpaths, its root homepage is never promoted to `VERIFIED`.
+- **Cross-domain redirect check:** A path that redirects to another domain is never marked
+  `own-document` (`served=True`).
+- **App-shell transparency:** SPA routes returning HTTP 200 with a shared shell are scored
+  lower (`88` vs `100`) and tagged `[surface-path ... app-shell]` in `evidence_snippet`.
 
-- **Never invent a path.** Every candidate comes from an `href` on the site.
-- **Honour `robots.txt`** (`Disallow` rules for `*`).
-- **Dedup by content hash**, so identical pages are not padding.
-- **Cap at 250 paths per host** so one portal cannot monopolise the queue.
-- **Record every attempt**, including zero-yield hosts, in `surface_attempts`. Without that
-  record, single-page and parked hosts get re-crawled every cycle forever — measured 10 of
-  18 sampled hosts yielded zero, which was burning most of the stage's throughput.
+## 3. `feeds_multi` (`feed_harvester` in continuous pipeline)
 
-### Measured yield
+Runs a lightweight concurrent multi-category sweep (`fast_mode=True`) during every continuous
+pipeline cycle to keep `PHISHING_ID`, `PINJOL_ILEGAL`, and fresh non-blocklist `JUDOL`
+flowing into the vault:
 
-**~25 distinct entries per live host**, max observed 2,269 paths on one portal.
-Throughput ~0.86 hosts/second with concurrency 14.
+- **URLScan queries:** Indonesian gambling keywords, banking/e-wallet/gov phishing (`brimo`,
+  `dana kaget`, `klikbca`, `livin mandiri`, `e-tilang`), and illegal lenders (`pinjaman online`,
+  `pinjol`, `dana kilat`, `cair cepat`, `tanpa bi checking`).
+- **Public threat feeds:** OpenPhish, URLhaus, and Phishing.Database filtered with Indonesian
+  keyword signals and cross-feed deduplication (`seen` set).
+- **Certificate Transparency (`crt.sh`):** Patterns including `%pinjol%`, `%danakilat%`,
+  `%pinjamanonline%`, `%caircepat%`, `%brimo%`, `%danakaget%`, `%slotgacor%`.
 
-### App-shell honesty
+## 4. Targeted OSINT Harvesters (on-demand CLI / Autopilot)
 
-Single-page apps return HTTP 200 for any client route but render the same shell. A path that
-only *appears* distinct is weaker evidence. The engine records whether the final URL still
-matched the requested path:
+| Engine | Focus | Operational Notes |
+|---|---|---|
+| `certstream_hunter` | Real-time SSL/TLS cert stream + `crt.sh` fallback | Bounded FIFO memory (`50,000` cap) + exponential-backoff WebSocket reconnect in continuous mode (`--minutes 0`) |
+| `gov_edu_hunter` | Defaced `.go.id`, `.ac.id`, `.sch.id`, `.desa.id`, `.or.id` | High-value institutional defacement alerts; root domains strictly protected |
+| `goldmine_pivots` | Bio-link hubs, cloud/AMP clones, outbound link extraction | Refuses outbound extraction from `SAFE`, parked, or allowlisted pages |
+| `mirror_expander` | `subfinder`, `katana`, and `dnsx` permutations | Expands known verified seeds into sibling mirror domains |
 
-- `own-document` → score 100
-- `app-shell` → score 88, and flagged in `evidence_snippet`
+## Pivots tested and rejected as primary sources
 
-## 3. Legacy engines (gap fillers, not primary)
+Do not re-propose these as primary discovery engines without new empirical evidence:
 
-| Engine | Reality |
-|---|---|
-| `feed_harvester` (URLScan) | **No pagination** (`search_after` never sent). Reads page 1 only. Best precision source (31%) but recall is 8× under-used. |
-| `certstream_hunter` | 577 rows, 6.6% verified. Real-time but low precision. |
-| `goldmine_pivots` | Bio-link hubs, cloud/AMP clones, syndicate clusters. Useful, moderate precision. |
-| `gov_edu_hunter` | Defaced `.ac.id`/`.go.id`. High value per entry, low volume. |
-| `mirror_expander` | subfinder/katana/dnsx pivots off confirmed judol seeds. |
-| crt.sh paths | **Effectively dead**: 15–30s API called with 4.5–9s timeouts, then `except: pass`. |
+| Pivot | Measured Result | Why Rejected |
+|---|---|---|
+| Nameserver reverse-clustering | 400 domains -> 126 NS groups, only 4 held >=3 domains | Shared registrar/Cloudflare NS dominates |
+| Certificate SAN siblings | 3 of 83 certs listed another domain | Mostly self-wildcards (`*.domain`) |
+| Reverse-WHOIS registrant | 10/25 returned emails, all registrar `abuse@` | Privacy proxies hide operators |
+| Favicon `mmh3` / kit fingerprint | 65 unique hashes from 66 favicons | Useful as secondary 3D cluster signal, not high-yield discovery |
 
-## Vectors that were tested and rejected
+## Adding a new discovery engine
 
-Do not re-propose these without new evidence — each was measured and failed:
-
-| Vector | Measured result |
-|---|---|
-| Nameserver reverse-clustering | 400 domains → 126 NS groups, only 4 held ≥3 domains |
-| Certificate SAN siblings | 3 of 83 certs named another domain; rest were the site's own `*.domain` |
-| Reverse-WHOIS registrant | 10/25 returned an email, all `abuse@` registrar contacts |
-| Favicon mmh3 / kit fingerprint | 65 distinct hashes from 66 favicons; 50 distinct kits from 51 sites |
-
-The reason is structural: Indonesian judol operators rotate infrastructure on cheap
-throwaway registrations, so infrastructure pivots that work against a stable enterprise
-estate find almost nothing here. The blocklist works precisely because it is *state
-adjudication*, not an inference.
-
-## Adding a new engine
-
-1. Sample real data first and measure yield before writing the engine.
-2. Emit rows through `db.upsert_candidates` with `http_status` set when the fetch proved it.
-3. Record attempts even when the yield is zero, or the stage will starve.
-4. Register it in `pipeline.py` only after you know its entries-per-second, and give the
-   faster stage the larger share of the cycle.
+1. Measure yield on a real sample before wiring it into `r303/pipeline.py`.
+2. Route all outbound HTTP requests through `r303/ssrf.py` (`verify=True`, `follow_redirects=False`).
+3. Upsert through `db.upsert_candidates` with accurate `category` and `http_status`.
+4. Always record zero-yield attempts so continuous cycles cannot starve on dead inputs.

@@ -577,3 +577,21 @@ def test_pinjol_ilegal_and_phishing_id_detection_and_ojk_allowlist(monkeypatch: 
 
     asyncio.run(_run())
 
+
+def test_skill_package_is_production_ready_and_passes_strict_validation() -> None:
+    import sys
+
+    repo_root = Path(__file__).resolve().parent.parent
+    scripts_dir = str(repo_root / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+
+    from validate_skill import validate_skill_dir
+
+    skill_dir = repo_root / "skill" / "r303"
+    errors = validate_skill_dir(skill_dir)
+    assert errors == [], f"skill/r303 validation errors: {errors}"
+    assert not (skill_dir / "references" / "submission.md").exists()
+    assert (skill_dir / "references" / "export_and_reporting.md").is_file()
+
+

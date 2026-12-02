@@ -245,43 +245,42 @@ Pengaman di [`r303/dayh_runner.py`](r303/dayh_runner.py):
 .\.venv\Scripts\python.exe -m pytest -v tests
 ```
 
-**`43 passed, 0 failed, 0 warnings`**:
+**`44 passed, 0 failed, 0 warnings`**:
 - [`tests/test_core.py`](tests/test_core.py) (`22` tests): kanonikalisasi, leksikon, anti-edu/news guard, 3-pass verifier, clustering 3D, submit rules, `AutosubmitController`, dan kontrak UI/autopilot.
 - [`tests/test_validator.py`](tests/test_validator.py) (`6` tests): pembobotan locale Indonesia vs situs judi asing, word boundaries, dan status retry/parked.
-- [`tests/test_audit_fixes.py`](tests/test_audit_fixes.py) (`15` tests): regresi keamanan & reliability (SSRF redirect block, CSRF/Host/Origin guard, `DEEPSEEK_BASE_URL` allowlist, CSV formula escaping, backslash XSS, prompt-injection guard, `promote_fully_observed` & `create_batch` hard-reject/pagination, Pass-1 retry `UnboundLocalError`, `path_surface` allowlist `.ac.id`/`.go.id`, deteksi `PINJOL_ILEGAL` & allowlist fintech OJK, `dayh_runner` bad-link detach, dan cross-loop `pipeline.stop()`).
+- [`tests/test_audit_fixes.py`](tests/test_audit_fixes.py) (`16` tests): regresi keamanan, reliability, dan skill production (`skill/r303` strict validator, SSRF redirect block, CSRF/Host/Origin guard, `DEEPSEEK_BASE_URL` allowlist, CSV formula escaping, backslash XSS, prompt-injection guard, `promote_fully_observed` & `create_batch` hard-reject/pagination, Pass-1 retry `UnboundLocalError`, `path_surface` allowlist `.ac.id`/`.go.id`, deteksi `PINJOL_ILEGAL` & allowlist fintech OJK, `dayh_runner` bad-link detach, dan cross-loop `pipeline.stop()`).
 
 Lihat [`AUDIT.md`](AUDIT.md) untuk catatan arsip historis audit pra-perbaikan awal (30 Nov 2026).
 
 ---
 
-## 8. Skill untuk Agent AI
+## 8. Skill untuk Agent AI (Production Plug-and-Play)
 
-Tool ini dibungkus sebagai **skill agent** portabel di `skill/r303/`:
+Tool ini dibungkus sebagai **skill agent production** yang portabel di `skill/r303/` (umum untuk semua kebutuhan threat-intelligence, tanpa aturan hackathon/submit):
 
 ```text
 skill/r303/
-  SKILL.md                     entry point: mental model, non-negotiables, router referensi
+  SKILL.md                          entry point: mental model, non-negotiables, router referensi
   references/
-    cli.md                     perintah CLI, env vars, database
-    discovery.md               mining blocklist, path_surface, quality gate
-    verification.md            3-pass verifier, Deep DOM, ai_verifier
-    submission.md              batching, root-first, dayh_runner, aturan IMPHNEN
-    dashboard.md               endpoint FastAPI, /ws/live, graf 3D
-    operations.md              runbook Day-H, supervisor, recovery
-    measurements.md            angka terukur & jalur yang dibuang
-    troubleshooting.md         diagnosa masalah umum & pemulihan
-  INSTALL.md                   cara pasang di berbagai agent
+    cli.md                          perintah CLI production, flags, dan defaults
+    discovery.md                    mining blocklist, path_surface, feeds_multi (4 kategori)
+    verification.md                 3-pass verifier, allowlist OJK/gov, quality gate, AI guard
+    export_and_reporting.md         streaming CSV/JSON export, Markdown report, SIEM/RPZ feed
+    dashboard.md                    FastAPI workbench, /ws/live, graf 3D, local security model
+    operations.md                   supervisi 24/7, SQLite WAL, VPS/Tailscale deployment
+    measurements.md                 angka terukur, latency, dan batas yang diketahui
+    troubleshooting.md              diagnosa stage macet, error umum, dan pemulihan
+  INSTALL.md                        cara pasang plug-and-play lintas agent & bootstrap
 ```
 
 ### Pasang & Validasi
 
 ```powershell
-# Windows - ke lokasi skill bersama
-Copy-Item -Recurse skill\r303 "$env:USERPROFILE\.agents\skills\r303"
+# Validasi ketat (frontmatter, CLI parity, encoding, zero hackathon/path leak)
+.\.venv\Scripts\python.exe scripts\validate_skill.py
 
-# Paket siap-kirim & validasi
-.\.venv\Scripts\python.exe scripts\package_skill.py   # dist/r303-skill.zip
-.\.venv\Scripts\python.exe scripts\validate_skill.py  # validasi frontmatter & referensi
+# Bangun dist/r303-skill.zip sekaligus install ke ~/.agents/skills/r303
+.\.venv\Scripts\python.exe scripts\package_skill.py --install
 ```
 
 ---

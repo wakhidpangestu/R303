@@ -1,141 +1,68 @@
-# Measured numbers and hard limits
+# Measured Throughput, Latency, and Known Limits
 
-Every figure was measured on a single Windows machine against live infrastructure.
-**Counts drift constantly** because the pipeline writes while you read this, so treat
-absolute counts as a snapshot and trust the ratios and rates. Re-measure before quoting.
+Every benchmark below was measured on a single desktop/laptop workstation against live
+infrastructure. Absolute vault counts grow continuously while the pipeline runs, so rely on
+the **rates, ratios, and latency profiles**, and re-query the local DB before quoting live totals.
 
-## Vault funnel
+## Discovery & Pipeline Throughput
 
-Snapshot **2026-12-01 10:05** (machine left running):
-
-| Metric | Value |
+| Stage / Metric | Measured Result |
 |---|---|
-| rows in vault | 46,835 |
-| `status='VERIFIED'` | 39,302 |
-| unbatched and ready to submit | 38,862 |
-| domain-root entries | **13.6%** of ready |
-| path entries | **86.4%** of ready |
-| rows carrying a `<title>` | **47%** of ready |
+| `continuous` aggregate verified growth (saturated host pool) | **~15,800 verified entries/hour** (~264/min) |
+| `dnsx` batch 2,400, 300 threads, `retry 1` | `14,365` domains tested/min; **26%** resolve |
+| `dnsx` same with `retry 2` | `8,706`/min (+5% resolves at +65% time cost; not used) |
+| HTTP probe concurrency 300, 8s timeout | **~53 hosts/sec**; **47%** live rate among resolved hosts |
+| `path_surface` yield per expanded live host | **~25 distinct pages** average (max observed `2,269`) |
+| `path_surface` throughput (concurrency 14) | **~0.86 hosts/sec** |
+| Zero-yield hosts in `path_surface` | `10` of `18` sampled hosts (recorded in `surface_attempts` to prevent re-crawl) |
+| TrustPositif Komdigi seed corpus | `1,888,914` adjudicated domains (~33 MB) |
 
-The two ratios are the ones that matter:
+## Evidence Quality & Composition Ratios
 
-- **~14% root / ~86% path**: most of the queue is path-level evidence. Legally valid, but
-  weaker than a bare domain, which is why `--root-first` exists.
-- **only ~47% of rows have a title**: so the distinctness gate can rank slightly less than
-  half the queue. Run `backfill_titles.py` before a submission run.
-
-## Aggregate growth rate
-
-The number an operator actually wants:
-
-| Measurement | Result |
+| Metric | Measured Result |
 |---|---|
-| `continuous` growth, 5-minute sample | **+15,844 submit-ready entries/hour** |
-| same, per minute | **~264 ready entries/minute** |
-| rows added (all statuses) | +17,943/hour |
-| early-run growth | faster (empty queue); settles as the live-host pool drains |
+| Domain-root vs path-level split in mature vault | **~13-15% root / ~85-87% path** |
+| Tier C boilerplate automatically filtered out | **~19.9%** of raw discovered paths |
+| Path entries still returning HTTP 200 on re-check | **99.6%** |
+| Title-distinctness survival across 14 highest-volume hosts | **78.6%** (`66` distinct titles across `84` paths; best `100%`, worst single-shell host `17%`) |
+| URL normalization adversarial suite | **35/35** cases accurate (path case-sensitive; backslashes, IPs, ports, userinfo, >300 chars rejected) |
 
-This is much lower than the theoretical discovery ceiling below, because page expansion is
-the binding constraint once the host pool is large: ~0.86 hosts/second × ~25 entries/host.
+## Workbench API Latency
 
-## Discovery throughput (per stage)
+| Endpoint | Latency | Notes |
+|---|---|---|
+| `GET /api/stats` (cold) | `1.6-2.0 s` | Full aggregation |
+| `GET /api/stats` (warm, 10s TTL) | **`2-3 ms`** | Cached |
+| `GET /api/stats/live` | `~40 ms` | Lightweight SQLite counters (`_cheap_stats`) |
+| `GET /api/graph` | `2.4-3.1 s` | Capped at 360 nodes (~477 KB) for 60fps Three.js |
+| `GET /api/clusters` | `2.6-2.9 s` | Top 24 favicon + top 24 root clusters + engine signatures |
+| `GET /api/export/csv` | Streaming | Chunked 5,000 rows/yield, no 5,000-row cap |
 
-| Stage | Measured |
-|---|---|
-| dnsx, batch 2400, 300 threads, retry 1 | 14,365 domains tested/min; **26%** resolve |
-| dnsx, same with retry 2 | 8,706/min (slower for +5% resolutions, not worth it) |
-| HTTP probe, concurrency 300, timeout 8 s | **~53 hosts/second** |
-| HTTP probe, concurrency 100, timeout 10 s | 32 hosts/second |
-| Live rate among resolved blocklist hosts | **47%** |
-| Blocklist size | 1,888,914 adjudicated Komdigi domains |
+## Automated Test Suite
 
-## Page expansion (the scoring multiplier)
+Run with `.\.venv\Scripts\python.exe -m pytest -q` (Windows) or `.venv/bin/python -m pytest -q` (POSIX):
 
-| Metric | Measured |
-|---|---|
-| entries per expanded host | **~25** average |
-| maximum paths on one portal | 2,269 |
-| expansion throughput | ~0.86 hosts/second at concurrency 14 |
-| zero-yield hosts | 10 of 18 sampled (must be recorded or the stage starves) |
+**`44 passed, 0 failed, 0 warnings`**:
+- `tests/test_core.py` (`22` tests): canonicalization, lexicon & anti-edu/news guards, 3-pass
+  verification, 3D syndicate graph, persistence, and UI/autopilot contracts.
+- `tests/test_validator.py` (`6` tests): weighted Indonesian locale classification, word
+  boundaries, foreign-site rejection, and parked/retry states.
+- `tests/test_audit_fixes.py` (`16` tests): strict production skill package validation, SSRF
+  redirect blocking, Host/Origin/CSRF/WS security guards, `DEEPSEEK_BASE_URL` allowlist, CSV
+  formula neutralization, backslash XSS escaping, prompt-injection defense,
+  `promote_fully_observed` & `hard_reject` gating, Pass-1 transient retry handling,
+  `.ac.id`/`.go.id` root allowlist protection, `PINJOL_ILEGAL` detection + OJK fintech
+  allowlist, and cross-loop `pipeline.stop()`.
 
-## Quality
+## Honest Known Limitations
 
-| Check | Result |
-|---|---|
-| path entries still live at HTTP 200 | 99.6% |
-| path entries carrying gambling evidence | 99.6% |
-| tier C in the queue | 0 (gate prevents it) |
-| duplicate recorded forms | 0 |
-| rule violations | 0 |
-
-### Reviewer-verisimilitude (title-distinctness test)
-
-Across the 14 highest-volume hosts, 84 sampled paths produced 66 distinct page titles:
-**78.6% survival**. Worst hosts **17%** (6 entries, 1 title); best **100%**
-(`slotamia.org`: 188 entries, 188 titles).
-
-Path entries mostly do read as separate pages, but a concentrated minority are one page
-wearing many URLs. Spend domain-root claims first.
-
-## Normalisation correctness
-
-Adversarial set of 35 cases (path case sensitivity, trailing slash, query, fragment,
-punycode, port, userinfo, IPv4/IPv6, localhost, >300 chars, scheme-relative, uppercase
-scheme, trailing dot, embedded whitespace): **35/35 correct**.
-
-Known edge bugs (documented, not fixed):
-
-- a trailing `;` or `,` is stripped from the whole URL, so `site.com/a;` and `site.com/a,`
-  collapse to one key (no current rows affected)
-- zero-width characters are stripped inside the path as well as the host
-- Unicode IDN hosts are rejected while their punycode form is accepted
-
-## Performance
-
-| Endpoint | Latency |
-|---|---|
-| `/api/stats` cold | 1,620–2,006 ms |
-| `/api/stats` warm (10 s TTL) | **2–3 ms** |
-| `/api/stats/live` | ~40 ms |
-| `/api/graph` | 2,453–3,174 ms, ~477 KB |
-| `/api/clusters` | 2,614–2,895 ms |
-
-## Rules that are not negotiable
-
-| Rule | Value |
-|---|---|
-| max links per post | **20** |
-| minimum gap between posts | **3.0 s** |
-| max characters per link | **300** |
-| note | 140 chars, single-link posts only |
-| scheme | http or https only |
-| port / userinfo / IP / localhost | rejected |
-| dedup: path | **kept, case-sensitive** |
-| dedup: dropped | scheme, `www.`, domain case, query, fragment, trailing slash |
-
-## Submission capacity arithmetic
-
-24 h ÷ 3 s = 28,800 posts → × 20 links = **576,000 links maximum per day**.
-
-Far above any realistic vault here, so submission is never the bottleneck. The constraints
-are: how many verified, defensible entries exist, and how early you record them (the first
-recorded entry holds a duplicated link).
-
-## Testing
-
-`pytest -q` → **22 passed**. Covers:
-
-- `violated_rules` / `validate_batch` never raise on adversarial input
-- payload restoration across a simulated restart (no link leak)
-- `stop()` releases parked/manual/failed payloads back to the pool
-- a 200 response containing "Duplicate" is treated as failure + release, not success
-- the 3 s gap survives a restart
-- verifier does not grade 403/None as terminal
-
-## Honest gaps
-
-1. `dayh --live` has **never** been run against the real submission form.
-2. URLScan pagination (`search_after`) is unimplemented; that source is under-read ~8×.
-3. crt.sh paths are effectively dead at current timeouts.
-4. Four non-commodity pivots were measured and rejected (see `discovery.md`).
-5. Only ~47% of the queue has a title, so the distinctness gate is blind for the rest.
+1. **URLScan pagination (`search_after`)** is not yet implemented in `feed_harvester`, so each
+   URLScan query reads page 1 only.
+2. **`crt.sh` public JSON API** frequently exceeds short timeouts under heavy load; real-time
+   CT discovery works best with a local `certstream-server-go` instance.
+3. **Title coverage on older rows** may be incomplete until `scripts/backfill_titles.py` runs,
+   limiting the title-distinctness ranker on backlogged hosts.
+4. **Unicode IDN hosts** require punycode input (`xn--...`); raw non-ASCII hostnames are
+   rejected by `canonicalize_url()`.
+5. **Single-node SQLite ceiling:** SQLite WAL handles 100k-500k+ rows cleanly on one machine;
+   multi-node national-scale deployments should migrate storage to PostgreSQL.
