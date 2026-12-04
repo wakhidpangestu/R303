@@ -1,0 +1,509 @@
+"""Comprehensive tests for Hackathon 303 Passive Evidence Collector, 2-Pass Dossier Builder, Abuse Kit & CLI."""
+
+from __future__ import annotations
+
+import json
+from datetime import timedelta
+from pathlib import Path
+
+import httpx
+from PIL import Image
+from pypdf import PdfReader
+import pytest
+from typer.testing import CliRunner
+
+from r303.hackathon303.abuse_kit import (
+    MAX_FREE_UPDATES,
+    AbuseTracker,
+    check_takedown_effect,
+    generate_abuse_kit,
+)
+from r303.hackathon303.cli import app as h303_cli_app
+from r303.hackathon303.dossier_builder import (
+    add_provenance_banner,
+    build_dossier,
+    calculate_submission_score,
+    scan_text_for_pii_and_secrets,
+    validate_submission,
+    verify_dossier_pdf,
+)
+from r303.hackathon303.evidence_collector import (
+    BaselineSnapshot,
+    EvidenceBundle,
+    collect_passive_evidence,
+    extract_ads_and_trackers,
+    extract_legal_claims,
+    extract_payment_evidence,
+    normalize_seed_domain,
+    now_wib,
+    now_wib_iso,
+)
+
+
+def _sample_evidence_bundle(seed: str = "contoh-slot123.xyz", image_path: Path | None = None) -> EvidenceBundle:
+    ts = now_wib_iso()
+    screenshots = []
+    if image_path is not None:
+        screenshots.append({
+            "url": f"https://{seed}/",
+            "label": "Screenshot 01 | Halaman Utama",
+            "raw_path": str(image_path),
+            "bannered_path": str(image_path),
+            "raw_sha256": "a" * 64,
+            "http_status": 200,
+            "captured_at_wib": ts,
+            "width": 1440,
+            "height": 956,
+        })
+
+    return EvidenceBundle(
+        seed_domain=seed,
+        root_domain=seed,
+        category_claim="judol",
+        found_at=ts,
+        captured_at_wib=ts,
+        robots_txt_fetched=True,
+        robots_txt_allows_root=True,
+        sitemap_urls=[f"https://{seed}/sitemap.xml"],
+        http_status=200,
+        final_url=f"https://{seed}/",
+        page_title="SLOT123 | Slot Gacor Hari Ini & Togel 4D",
+        http_headers={"server": "cloudflare", "content-type": "text/html; charset=utf-8", "cf-ray": "8f3c21a4-SIN"},
+        raw_html_sha256="b" * 64,
+        favicon_mmh3="-1288473911",
+        dns_records={"A": ["104.21.44.18"], "NS": ["dana.ns.cloudflare.com", "west.ns.cloudflare.com"], "MX": ["10 mail.contoh-slot123.xyz"]},
+        whois_info={"registrar": "Namecheap, Inc.", "abuse_email": "abuse@namecheap.com", "source": "rdap.org"},
+        asn_info={"ip": "104.21.44.18", "asn": "AS13335", "org": "Cloudflare, Inc.", "is_cdn": True},
+        origin_attribution={
+            "behind_cdn": True,
+            "primary_origin_ip": "103.28.14.77",
+            "primary_origin_asn": "AS135472",
+            "primary_origin_org": "IDCloudHost",
+            "origin_candidates": [{"ip": "103.28.14.77", "via": "DNS MX", "asn": "AS135472", "org": "IDCloudHost", "abuse_emails": ["abuse@idcloudhost.com"]}],
+        },
+        archive_permalink="https://urlscan.io/result/8f3c21a4-be0d-2f11/",
+        fingerprint={"frameworks": ["Next.js", "Nexus Engine (White-Label Judol)"], "cdn": "Cloudflare"},
+        keyword_evidence={
+            "page_score": 88,
+            "category": "JUDOL",
+            "matched_terms": ["slot gacor", "maxwin", "rtp live", "togel"],
+            "promo_quotes": ["Slot Gacor Hari Ini", "Bonus New Member 100%"],
+            "rtp_links": [f"https://{seed}/rtp"],
+            "deposit_links": [f"https://{seed}/deposit"],
+            "pasaran_togel": ["Singapore", "Hongkong", "Sydney"],
+            "min_amounts": ["Minimal deposit Rp10.000"],
+        },
+        link_alt_page=f"https://{seed}/link-alternatif",
+        link_alt_mirrors=[
+            {"domain": "slot123-login.com", "url": "https://slot123-login.com/", "http_status": 200, "is_live": True},
+            {"domain": "slot123-rtp.net", "url": "https://slot123-rtp.net/", "http_status": 200, "is_live": True},
+        ],
+        cluster_id="CL-00441",
+        cluster_signal_classes=["konten/pelacak", "sertifikat", "infrastruktur"],
+        cluster_domains=[
+            {"domain": "slot123-login.com", "favicon_mmh3": "-1288473911", "tracker_id": "G-7XK9QW2LMP", "signal_classes": ["konten", "sertifikat"]},
+            {"domain": "slot123-rtp.net", "favicon_mmh3": "-1288473911", "tracker_id": "G-7XK9QW2LMP", "signal_classes": ["konten", "infra"]},
+            {"domain": "hoki123-slot.com", "favicon_mmh3": "-1288473911", "tracker_id": "G-7XK9QW2LMP", "signal_classes": ["konten", "sertifikat"]},
+        ],
+        cluster_san_domains=[f"*.{seed}", "slot123-login.com", "hoki123-slot.com"],
+        sourcemap_findings=[
+            {"js_url": f"https://{seed}/app.js", "sourcemap_url": f"https://{seed}/app.js.map", "version": 3, "sources_count": 4, "sample_sources": ["src/index.ts"]}
+        ],
+        deposit_page_url=f"https://{seed}/deposit",
+        payment_evidence={
+            "source_url": f"https://{seed}/deposit",
+            "banks": [{"bank": "BCA", "account_number": "7390118842", "account_name": "PT Sinar Kemenangan Digital", "raw_snippet": "BCA 7390118842 a/n PT Sinar Kemenangan Digital"}],
+            "ewallets": [{"provider": "DANA", "account_id": "0812-8899-1122", "account_name": "SLOT123", "raw_snippet": "DANA 0812-8899-1122 a/n SLOT123"}],
+            "qris": [{"nmid": "ID2024339812001", "merchant_name": "PT Sinar Kemenangan Digital", "raw_snippet": "QRIS NMID ID2024339812001"}],
+            "virtual_accounts": [{"prefix": "3901", "va_number": "3901081288991122", "bank_hint": "BCA Virtual Account", "pg_hint": "DANA / Aggregator VA", "account_name": "SLOT123"}],
+            "min_amounts": ["Rp10.000"],
+            "currency": "IDR",
+        },
+        ads_trackers={
+            "adsense_ids": ["ca-pub-4192837561029384"],
+            "ga_ids": ["G-7XK9QW2LMP"],
+            "gtm_ids": ["GTM-5TQ8ZRD"],
+            "meta_pixel_ids": ["112233445566778"],
+            "tiktok_pixel_ids": [],
+            "other_ad_networks": ["Google AdSense"],
+            "affiliate_params": ["?clickid=7f31c8"],
+            "sponsored_links": ["https://go.link/abc"],
+            "apk_links": [],
+            "play_store_ids": ["com.slot123.app"],
+        },
+        redirect_chain=[
+            {"hop": 1, "url": "https://go.link/abc?clickid=7f31c8", "status": 302, "location": f"https://{seed}/?clickid=7f31c8"},
+            {"hop": 2, "url": f"https://{seed}/?clickid=7f31c8", "status": 200, "location": ""},
+        ],
+        legal_claims={
+            "claimed_licenses": ["PAGCOR", "Certified RNG"],
+            "license_numbers": [],
+            "has_18_plus_badge": True,
+            "terms_links": [f"https://{seed}/terms"],
+            "inconsistencies": ["Klaim lisensi (PAGCOR, Certified RNG) tercantum tanpa nomor lisensi"],
+        },
+        screenshots=screenshots,
+        baseline=BaselineSnapshot(
+            domain=seed,
+            dns_a=["104.21.44.18"],
+            dns_ns=["dana.ns.cloudflare.com"],
+            http_status=200,
+            final_url=f"https://{seed}/",
+            is_active=True,
+            is_blocked_id=False,
+            captured_at_wib=ts,
+        ),
+        suggested_claims=[
+            "EVID_BASIC",
+            "EVID_ACTIVE",
+            "EVID_KEYWORD",
+            "EVID_FINGERPRINT",
+            "LINK_ALT",
+            "KLASTER_SIG2",
+            "KLASTER_3",
+            "DEEP_SOURCEMAP",
+            "PAY_BANK",
+            "PAY_EWALLET",
+            "PAY_QRIS",
+            "PAY_VA",
+            "ADS_NETWORK",
+            "ADS_AUDIT",
+            "ADS_REDIRECT",
+            "ADS_STORE",
+            "LEGAL_CLAIM",
+            "LEGAL_INCONSISTENT",
+        ],
+    )
+
+
+def test_normalize_seed_domain_and_safe_allowlist() -> None:
+    assert normalize_seed_domain("HTTPS://WWW.Contoh-Slot123.xyz/deposit?ref=1") == "contoh-slot123.xyz"
+    with pytest.raises(ValueError):
+        normalize_seed_domain("https://www.kompas.com/")
+    with pytest.raises(ValueError):
+        normalize_seed_domain("http://127.0.0.1:8080/")
+
+
+def test_payment_ads_legal_extractors() -> None:
+    html = """
+    <html><body>
+      <div>Bank BCA 7390118842 a/n PT Sinar Kemenangan Digital</div>
+      <div>E-Wallet DANA 0812-8899-1122 a/n SLOT123</div>
+      <div>QRIS NMID ID2024339812001 a/n PT Sinar Kemenangan Digital</div>
+      <div>Virtual Account: 3901081288991122 a/n SLOT123</div>
+      <div>Minimal deposit Rp10.000</div>
+      <script>gtag('config', 'G-7XK9QW2LMP'); fbq('init', '112233445566778');</script>
+      <script data-ad-client="ca-pub-4192837561029384"></script>
+      <a href="https://play.google.com/store/apps/details?id=com.slot123.app" rel="sponsored">App</a>
+      <a href="/terms">Terms</a>
+      <footer>18+ Berlisensi resmi PAGCOR & Certified RNG</footer>
+    </body></html>
+    """
+    pay = extract_payment_evidence(html, "https://contoh-slot123.xyz/deposit")
+    assert pay["banks"][0]["bank"] == "BCA"
+    assert pay["banks"][0]["account_number"] == "7390118842"
+    assert pay["ewallets"][0]["provider"] == "DANA"
+    assert pay["qris"][0]["nmid"] == "ID2024339812001"
+    assert pay["virtual_accounts"][0]["prefix"] == "3901"
+    assert "DANA" in pay["virtual_accounts"][0]["pg_hint"]
+
+    ads = extract_ads_and_trackers(html, "https://contoh-slot123.xyz/")
+    assert "ca-pub-4192837561029384" in ads["adsense_ids"]
+    assert "G-7XK9QW2LMP" in ads["ga_ids"]
+    assert "112233445566778" in ads["meta_pixel_ids"]
+    assert "com.slot123.app" in ads["play_store_ids"]
+    assert len(ads["sponsored_links"]) == 1
+
+    legal = extract_legal_claims(html, terms_links=["https://contoh-slot123.xyz/terms"])
+    assert "PAGCOR" in legal["claimed_licenses"]
+    assert legal["has_18_plus_badge"] is True
+    assert len(legal["inconsistencies"]) >= 1
+
+
+def test_passive_collector_respects_robots_and_collects_sourcemap(monkeypatch: pytest.MonkeyPatch) -> None:
+    requested_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_paths.append(request.url.path)
+        host = request.url.host
+        if host in ("mirror1-slot123.xyz", "mirror2-slot123.net"):
+            return httpx.Response(200, text="<html><title>Mirror Slot123</title></html>")
+        if request.url.path == "/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nDisallow: /secret-admin/\nSitemap: https://contoh-slot123.xyz/sitemap.xml\n")
+        if request.url.path == "/":
+            return httpx.Response(
+                200,
+                headers={"server": "cloudflare"},
+                text=(
+                    "<html><head><title>SLOT123 Gacor Maxwin</title></head><body>"
+                    "<h1>Slot Gacor Hari Ini & Togel HK SGP</h1>"
+                    "<a href='/link-alternatif'>Link Alternatif</a>"
+                    "<a href='/secret-admin/panel'>Secret Admin</a>"
+                    "<a href='/deposit'>Deposit QRIS</a>"
+                    "<script src='/static/app.js'></script>"
+                    "</body></html>"
+                ),
+            )
+        if request.url.path == "/link-alternatif":
+            return httpx.Response(
+                200,
+                text=(
+                    "<a href='https://mirror1-slot123.xyz/'>Mirror 1</a>"
+                    "<a href='https://mirror2-slot123.net/'>Mirror 2</a>"
+                    "<a href='https://www.google.com/'>Safe Allowlisted</a>"
+                ),
+            )
+        if request.url.path == "/deposit":
+            return httpx.Response(200, text="<div>Bank BCA 7390118842 a/n PT Sinar Kemenangan</div>")
+        if request.url.path == "/static/app.js":
+            return httpx.Response(200, text="console.log('ok');\n//# sourceMappingURL=app.js.map")
+        if request.url.path == "/static/app.js.map":
+            return httpx.Response(200, json={"version": 3, "sources": ["src/main.ts", "src/api.ts"]})
+        if request.url.path == "/secret-admin/panel":
+            raise AssertionError("Collector fetched a path disallowed by robots.txt!")
+        return httpx.Response(404, text="not found")
+
+    monkeypatch.setattr("r303.ssrf.validate_host", lambda host, resolve_dns=True: ["104.21.44.18"])
+    client = httpx.Client(transport=httpx.MockTransport(handler), verify=True, follow_redirects=False)
+
+    bundle = collect_passive_evidence(
+        "contoh-slot123.xyz",
+        client=client,
+        dns_resolver_fn=lambda d: {"A": ["104.21.44.18"], "NS": ["dana.ns.cloudflare.com"], "MX": [], "TXT": [], "AAAA": []},
+        rdap_domain_fn=lambda c, d: {"registrar": "Namecheap, Inc.", "abuse_email": "abuse@namecheap.com"},
+        ip_asn_fn=lambda c, ip: {"ip": ip, "asn": "AS13335", "org": "Cloudflare, Inc.", "is_cdn": True},
+        origin_fn=lambda c, d, dns_r, asn_i: {"behind_cdn": True, "primary_origin_ip": "103.28.14.77"},
+        archive_fn=lambda c, d: "https://urlscan.io/result/test-uuid/",
+    )
+    assert "/secret-admin/panel" not in requested_paths
+    assert "DEEP_SOURCEMAP" in bundle.suggested_claims
+    assert "LINK_ALT" in bundle.suggested_claims
+    assert "PAY_BANK" in bundle.suggested_claims
+    assert all(m["domain"] != "google.com" for m in bundle.link_alt_mirrors)
+    assert bundle.baseline is not None and bundle.baseline.is_active is True
+
+
+def test_lampiran_a_scoring_math_and_gates() -> None:
+    # 1. Cap 20 & highest ACT_* milestone only
+    claims = [
+        {"item_code": "EVID_BASIC"},   # 1 AUTO
+        {"item_code": "LINK_ALT"},     # 2 AUTO
+        {"item_code": "KLASTER_3"},    # 3 AUTO
+        {"item_code": "PAY_BANK"},     # 4 SEMI
+        {"item_code": "PAY_QRIS"},     # 4 SEMI
+        {"item_code": "PAY_VA"},       # 4 AUTO
+        {"item_code": "ADS_NETWORK"},  # 3 AUTO
+        {"item_code": "ACT_TICKET"},   # 3 SEMI (superseded)
+        {"item_code": "ACT_ACK"},      # 4 SEMI (superseded)
+        {"item_code": "ACT_NXDOMAIN"}, # 5 AUTO (highest ACT_*)
+    ]
+    sc = calculate_submission_score(claims)
+    # 1 + 2 + 3 + 4 + 4 + 4 + 3 + 5 = 26 -> capped 20
+    assert sc.raw_total == 26
+    assert sc.capped_total == 20
+    assert sc.highest_act_item == "ACT_NXDOMAIN"
+
+    # 2. AUTO gate for JURI
+    no_auto = calculate_submission_score([{"item_code": "PAY_BANK"}, {"item_code": "PAY_DOSSIER"}])
+    assert no_auto.has_valid_auto is False
+    assert no_auto.raw_total == 4  # PAY_DOSSIER (JURI) zeroed
+
+    # 3. 1-4pt gate for 5pt
+    only_five = calculate_submission_score([{"item_code": "ACT_NXDOMAIN"}])
+    assert only_five.has_valid_1_to_4 is False
+    assert only_five.raw_total == 0
+
+
+def test_2pass_dossier_pdf_and_pypdf_exact_page_sync(tmp_path: Path) -> None:
+    # Create dummy screenshot PNG & composite provenance banner above it
+    raw_png = tmp_path / "shot_raw.png"
+    Image.new("RGB", (800, 450), color=(30, 64, 175)).save(raw_png)
+    bannered_jpg = tmp_path / "shot_01.jpg"
+    w, h = add_provenance_banner(
+        raw_png,
+        bannered_jpg,
+        url="https://contoh-slot123.xyz/",
+        http_status=200,
+        captured_at_wib=now_wib_iso(),
+        raw_sha256="a" * 64,
+        label="Screenshot 01 | Halaman Utama",
+    )
+    assert w == 800 and h == 450 + 56
+
+    bundle = _sample_evidence_bundle(image_path=bannered_jpg)
+    out_dir = tmp_path / "dossier_out"
+    res = build_dossier(
+        bundle,
+        out_dir,
+        submission_id="SUB-000123",
+        team="Garuda Null",
+        contact="ketua@example.com",
+    )
+    assert res.pypdf_verified is True, f"pypdf errors: {res.pypdf_errors}"
+    assert res.pdf_size_bytes <= 25 * 1024 * 1024
+    assert res.pdf_size_bytes < 5 * 1024 * 1024
+    assert res.passes_run >= 2
+
+    # Verify every claim's evidence_page via pypdf text layer & zero em-dash
+    reader = PdfReader(res.pdf_path)
+    full_text = "\n".join((p.extract_text() or "") for p in reader.pages)
+    assert "\u2014" not in full_text
+
+    claims_obj = json.loads(Path(res.claims_path).read_text(encoding="utf-8"))
+    for c in claims_obj["claims"]:
+        pg = c["evidence_page"]
+        pg_text = reader.pages[pg - 1].extract_text() or ""
+        assert c["item_code"] in pg_text
+
+    # Lampiran C + CISO validator must pass cleanly on valid public /deposit data
+    val = validate_submission(Path(res.claims_path), Path(res.pdf_path))
+    assert val.valid is True, f"Validation failed: {val.errors}"
+
+
+def test_validator_catches_lampiran_c_and_ciso_pii_secret_leaks(tmp_path: Path) -> None:
+    bundle = _sample_evidence_bundle()
+    out_dir = tmp_path / "valid_base"
+    res = build_dossier(bundle, out_dir, submission_id="SUB-000200", team="Garuda Null", contact="ketua@example.com")
+    claims_obj = json.loads(Path(res.claims_path).read_text(encoding="utf-8"))
+
+    # Bad seed_domain, stale found_at, missing ai_used, fake ref_id
+    bad_claims = dict(claims_obj)
+    bad_claims["seed_domain"] = "https://WWW.Slot123.xyz/login:8080"
+    bad_claims["found_at"] = (now_wib() - timedelta(hours=30)).replace(microsecond=0).isoformat()
+    bad_claims["ai_used"] = ["gpt-4"]
+    bad_claims["claims"] = [{"item_code": "EVID_BASIC", "evidence_page": 3}, {"item_code": "ACT_TICKET", "evidence_page": 9, "ref_id": "TBD"}]
+    rep = validate_submission(bad_claims)
+    assert rep.valid is False
+    joined = "\n".join(rep.errors)
+    assert "seed_domain" in joined
+    assert "24 hours" in joined
+    assert "ai_used" in joined
+    assert "placeholder ref_id" in joined
+
+    # CISO/CLO PII & secret scanner: permits /deposit VA & NMID, blocks NIK, API keys, victim PII
+    permitted = "VA 3901081288991122 | QRIS NMID ID2024339812001 | Bank BCA 7390118842 | AdSense ca-pub-4192837561029384"
+    assert scan_text_for_pii_and_secrets(permitted) == []
+
+    leaked = (
+        "Data korban NIK 3201011505900001 hp korban 081234567890 "
+        "DEEPSEEK_API_KEY=sk-1234567890abcdefghijklmno password=secretpass"
+    )
+    hits = scan_text_for_pii_and_secrets(leaked)
+    assert len(hits) >= 4
+
+    # Also test PDF text layer scan catches NIK injected into dossier
+    bundle_pii = _sample_evidence_bundle()
+    bundle_pii.ai_summary_notes = "Bocor NIK: 3174011205910002 dan sk-abcdefghijklmnopqrstuvwx"
+    pii_dir = tmp_path / "pii_pdf"
+    res_pii = build_dossier(bundle_pii, pii_dir, submission_id="SUB-000201", team="Garuda Null", contact="ketua@example.com")
+    rep_pii = validate_submission(Path(res_pii.claims_path), Path(res_pii.pdf_path))
+    assert rep_pii.valid is False
+    assert any("PII/secret" in e for e in rep_pii.errors)
+
+
+def test_abuse_kit_submit_v1_first_5x_updates_and_effect_diff(tmp_path: Path) -> None:
+    bundle = _sample_evidence_bundle()
+    out_dir = tmp_path / "sub_abuse"
+
+    # 1. Submit-v1-First flag when v1_submitted=False
+    kit_hold = generate_abuse_kit(bundle, out_dir, v1_submitted=False, reporter_team="Garuda Null", reporter_contact="ketua@example.com")
+    assert kit_hold.ready_to_send_immediately is False
+    assert len(kit_hold.draft_files) == 5
+    origin_draft = Path(kit_hold.draft_files["origin_hosting"]).read_text(encoding="utf-8")
+    assert "HOLD DISPATCH - SUBMIT-V1-FIRST RULE" in origin_draft
+    assert "\u2014" not in origin_draft
+
+    # 2. Ready to dispatch when v1_submitted=True
+    kit_ready = generate_abuse_kit(bundle, out_dir, v1_submitted=True, reporter_team="Garuda Null", reporter_contact="ketua@example.com")
+    assert kit_ready.ready_to_send_immediately is True
+    assert "V1 BASELINE LOCKED" in Path(kit_ready.draft_files["registrar"]).read_text(encoding="utf-8")
+
+    # 3. Build v1 dossier first
+    v1_res = build_dossier(bundle, out_dir, submission_id="SUB-000123", team="Garuda Null", contact="ketua@example.com")
+    v1_codes = {c["item_code"] for c in v1_res.claims_payload["claims"]}
+
+    # 4. Tracker refuses placeholder ref_id, accepts real tickets & applies Free Updates up to 5
+    tracker = AbuseTracker(out_dir / "abuse_ledger.json")
+    tracker.mark_v1_submitted(seed_domain=bundle.seed_domain, submission_id="SUB-000123")
+    with pytest.raises(ValueError):
+        tracker.record_ticket(rail="origin_hosting", target="IDCloudHost", ref_id="FAKE")
+
+    tracker.record_ticket(rail="origin_hosting", target="IDCloudHost", ref_id="HS-2291-XYZ")
+    tracker.record_ticket(rail="komdigi_trustpositif", target="Aduan Konten Komdigi", ref_id="ADU-2026-9918")
+    tracker.record_ack("HS-2291-XYZ", "Ticket received and suspended")
+
+    # Free update #1
+    upd_res = tracker.apply_free_update(
+        bundle,
+        out_dir,
+        submission_id="SUB-000123",
+        team="Garuda Null",
+        contact="ketua@example.com",
+        existing_claims=list(v1_codes),
+    )
+    upd_codes = {c["item_code"] for c in upd_res.claims_payload["claims"]}
+    assert v1_codes.issubset(upd_codes)  # Handbook 9.2 #13: prior evidence never deleted
+    assert {"ACT_TICKET", "ACT_ADUAN", "ACT_ACK", "ACT_MULTIRAIL"}.issubset(upd_codes)
+    assert upd_res.pypdf_verified is True
+
+    # Apply updates #2..#5 and ensure #6 is blocked
+    for _ in range(MAX_FREE_UPDATES - 1):
+        tracker.apply_free_update(bundle, out_dir, submission_id="SUB-000123", team="Garuda Null", contact="ketua@example.com")
+    with pytest.raises(ValueError, match="limit reached"):
+        tracker.apply_free_update(bundle, out_dir, submission_id="SUB-000123", team="Garuda Null", contact="ketua@example.com")
+
+    # 5. Passive Effect Checker (NXDOMAIN & Indonesian blockpage)
+    baseline = BaselineSnapshot(domain="contoh-slot123.xyz", dns_a=["104.21.44.18"], http_status=200, is_active=True, is_blocked_id=False)
+    nx_res = check_takedown_effect(baseline, dns_query_fn=lambda d: ([], True))
+    assert nx_res.dns_nxdomain is True
+    assert "ACT_NXDOMAIN" in nx_res.recommended_act_claims
+
+    def block_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text="<html><title>Internet Positif</title><body>Situs ini telah diblokir oleh Komdigi TrustPositif</body></html>")
+
+    block_client = httpx.Client(transport=httpx.MockTransport(block_handler), verify=True, follow_redirects=False)
+    blk_res = check_takedown_effect(
+        baseline,
+        client=block_client,
+        dns_query_fn=lambda d: (["103.10.10.10"], False),
+    )
+    assert blk_res.block_id_detected is True
+    assert "ACT_BLOCK" in blk_res.recommended_act_claims
+
+
+def test_zero_em_dash_across_hackathon303_modules() -> None:
+    pkg_dir = Path(__file__).resolve().parent.parent / "r303" / "hackathon303"
+    for fname in ("evidence_collector.py", "dossier_builder.py", "abuse_kit.py", "cli.py"):
+        content = (pkg_dir / fname).read_text(encoding="utf-8")
+        assert "\u2014" not in content, f"Em-dash found in {fname}"
+
+
+def test_cli_smoke_workflow(tmp_path: Path) -> None:
+    runner = CliRunner()
+    sub_dir = tmp_path / "cli_sub"
+    ev_path = sub_dir / "evidence.json"
+    sub_dir.mkdir(parents=True, exist_ok=True)
+    bundle = _sample_evidence_bundle()
+    ev_path.write_text(json.dumps(bundle.to_dict(), indent=2), encoding="utf-8")
+
+    r1 = runner.invoke(
+        h303_cli_app,
+        ["prepare-dossier", "--seed-domain", "contoh-slot123.xyz", "--out-dir", str(sub_dir), "--evidence-json", str(ev_path), "--team", "Garuda Null"],
+    )
+    assert r1.exit_code == 0, r1.output
+    assert (sub_dir / "dossier.pdf").is_file()
+    assert (sub_dir / "claims.json").is_file()
+
+    r2 = runner.invoke(h303_cli_app, ["validate-submission", str(sub_dir / "claims.json"), "--pdf", str(sub_dir / "dossier.pdf")])
+    assert r2.exit_code == 0, r2.output
+
+    r3 = runner.invoke(h303_cli_app, ["generate-abuse-kit", "--out-dir", str(sub_dir), "--no-v1-submitted"])
+    assert r3.exit_code == 0, r3.output
+    assert "SUBMIT-V1-FIRST" in r3.output
+
+    r4 = runner.invoke(
+        h303_cli_app,
+        ["attach-ticket", "--out-dir", str(sub_dir), "--rail", "origin_hosting", "--ref-id", "HS-2291-XYZ", "--target", "IDCloudHost"],
+    )
+    assert r4.exit_code == 0, r4.output
+    assert "Free Update #1/5" in r4.output
