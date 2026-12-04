@@ -193,3 +193,15 @@ To eliminate manual upload errors while staying 100% compliant with portal coold
      - **Complete tools & AI inventory table** (`deepseek/deepseek-v4.1-flash:uncensored via api.netra.sh` + R303 + Go/Python tools).
      - **Organizer feedback** (technical hurdles, Netra AI quality, suggestions).
    - Required for **Top 3 prize disbursement** and **Top 4-20 certificate issuance**.
+
+---
+
+## 10. OpSec & Data Security Checklist
+
+Before every Git commit, portal submission, and post-competition backup, enforce these defensive OpSec controls:
+
+- **Secrets & `.env` Hygiene:** Keep `.env` gitignored and untracked, never commit `data/` or `*.db`, and keep Windows ACLs on `.env` restricted to the local owner/SYSTEM/Administrators. The local `.git/hooks/pre-commit` hook automatically runs `scripts/h303_security_check.py --staged` to block accidental secret or vault commits.
+- **Automated Secret, PII & Em-Dash Audit:** Run `python -m r303 h303 security-check --repo` (or `scripts/h303_security_check.py --scan-bundles data/h303_submissions data/h303_outbox`) to run `gitleaks` plus deterministic regex, PDF text-layer (`pypdf`), 16-digit Indonesian NIK/victim-PII, and zero em-dash checks before upload.
+- **Static Offline APK Inspection (`ADS_STORE` / `KLASTER_*`):** Use `inspect_apk_static(apk_path)` (`androguard` with `zipfile` fallback) to extract `package_name`, `version_name`, `signing_cert_sha256`, and certificate `issuer`/`subject` offline. Never execute or install untrusted APKs on the host workstation.
+- **Tamper-Evident Audit Backup (`Handbook Section 8 #8`):** Run `python -m r303 h303 backup-evidence` (or `scripts/h303_backup_evidence.py`) to archive `data/h303_submissions/`, `data/h303_outbox/`, and H303 state manifests into `data/backups/h303_evidence_<YYYYMMDD_HHMMSS>.zip` with a companion `.sha256` manifest (strictly excluding `.env`, `*secret*`/`*key*` files, and `data/r303.db`).
+- **Optional Tool Readiness:** Confirm `urlscan`, `gitleaks`, and `androguard` alongside the 12 passive Go binaries via `python -m r303 h303 preflight` and `GET /api/h303/overview`.

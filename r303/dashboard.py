@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import importlib.util
 import io
 import json
 import os
@@ -148,11 +149,29 @@ def _read_json_safe(path: Path) -> Any:
         return None
 
 
+_H303_OPTIONAL_TOOLS: tuple[tuple[str, str], ...] = (
+    ("urlscan", "binary"),
+    ("gitleaks", "binary"),
+    ("androguard", "python"),
+)
+
+
 def _h303_go_binaries_status() -> list[dict[str, Any]]:
     statuses: list[dict[str, Any]] = []
     for name in _H303_GO_BINARIES:
         resolved = settings.pd_httpx_bin if name == "pd-httpx" else resolve_binary(name, settings.go_bin_dir)
         statuses.append({"name": name, "installed": bool(resolved)})
+    return statuses
+
+
+def _h303_optional_tools_status() -> list[dict[str, Any]]:
+    statuses: list[dict[str, Any]] = []
+    for name, kind in _H303_OPTIONAL_TOOLS:
+        if kind == "binary":
+            installed = bool(resolve_binary(name, settings.go_bin_dir, allow_path_fallback=True))
+        else:
+            installed = importlib.util.find_spec(name) is not None
+        statuses.append({"name": name, "kind": kind, "installed": installed})
     return statuses
 
 
@@ -1487,6 +1506,8 @@ def create_app(db: VaultDB | None = None) -> FastAPI:
 
         go_bins = _h303_go_binaries_status()
         go_ready = sum(1 for item in go_bins if item["installed"])
+        opt_tools = _h303_optional_tools_status()
+        opt_ready = sum(1 for item in opt_tools if item["installed"])
         netra_configured = bool(os.environ.get("NETRA_API_KEY", "").strip() or settings.netra_api_key)
 
         has_any_data = bool(
@@ -1510,6 +1531,9 @@ def create_app(db: VaultDB | None = None) -> FastAPI:
             "go_binaries": go_bins,
             "go_binaries_ready": go_ready,
             "go_binaries_total": len(go_bins),
+            "optional_tools": opt_tools,
+            "optional_tools_ready": opt_ready,
+            "optional_tools_total": len(opt_tools),
             "vault_audit": vault_audit,
             "cluster_summary": cluster_summary,
             "verified_vault": {

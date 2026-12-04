@@ -47,6 +47,7 @@ from r303.hackathon303.evidence_collector import (
     BaselineSnapshot,
     EvidenceBundle,
     collect_passive_evidence,
+    inspect_apk_static,
     normalize_seed_domain,
 )
 from r303.hackathon303.netra_client import (
@@ -141,6 +142,7 @@ __all__ = [
     "export_cluster_manifest",
     "extract_stage1_vault_roots",
     "generate_abuse_kit",
+    "inspect_apk_static",
     "inspect_submit_form",
     "is_allowed_netra_url",
     "list_queue",

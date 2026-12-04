@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -477,7 +478,8 @@ def _render_preflight_report(rep: PreflightReport) -> None:
     console.print(Panel.fit(
         f"Status: [bold {color}]{rep.go_no_go}[/bold {color}] | Checked: {rep.checked_at_wib}\n"
         f"Go Binaries: {rep.go_binaries_found}/{rep.go_binaries_total} | "
-        f"Python Packages: {rep.python_packages_found}/{rep.python_packages_total}\n"
+        f"Python Packages: {rep.python_packages_found}/{rep.python_packages_total} | "
+        f"Optional Passive/OpSec Tools: {rep.optional_tools_found}/{rep.optional_tools_total}\n"
         f"NETRA_API_KEY: {netra_disp} | Team: {rep.team_name} ({rep.contact_email})\n"
         f"Vault DB ({rep.db_path}): {db_disp}\n"
         f"TrustPositif Cache: {'OK' if rep.trustpositif_exists else 'MISSING'}",
@@ -491,6 +493,24 @@ def _render_preflight_report(rep: PreflightReport) -> None:
     for bname, bpath in rep.go_binaries.items():
         go_tbl.add_row(bname, "[green]OK[/green]" if bpath else "[red]MISSING[/red]", str(bpath or "-"))
     console.print(go_tbl)
+
+    if rep.optional_tools:
+        opt_tbl = Table(title="Optional Passive & OpSec Tools (urlscan / gitleaks / androguard)")
+        opt_tbl.add_column("Tool")
+        opt_tbl.add_column("Type")
+        opt_tbl.add_column("Status")
+        opt_tbl.add_column("Role")
+        opt_tbl.add_column("Resolved Path")
+        for tname, tinfo in rep.optional_tools.items():
+            ok = bool(tinfo.get("installed"))
+            opt_tbl.add_row(
+                tname,
+                str(tinfo.get("kind") or "-"),
+                "[green]OK[/green]" if ok else "[yellow]OPTIONAL[/yellow]",
+                str(tinfo.get("role") or "-"),
+                str(tinfo.get("path") or "-"),
+            )
+        console.print(opt_tbl)
 
     for w in rep.warnings:
         console.print(f"[yellow]WARN:[/yellow] {w}")
@@ -941,6 +961,109 @@ def cmd_orca_daemon(
     ))
     if not summary.get("ok"):
         raise typer.Exit(code=2)
+
+
+# --------------------------------------------------------------------------- OpSec Guard & Evidence Backup Shortcuts
+
+
+def _load_h303_script(script_stem: str) -> Any:
+    """Dynamically load a script module from repo scripts/ regardless of current working directory."""
+    repo_root = Path(__file__).resolve().parents[2]
+    script_path = repo_root / "scripts" / f"{script_stem}.py"
+    if not script_path.is_file():
+        raise FileNotFoundError(f"Required script not found: {script_path}")
+    mod_name = f"_r303_script_{script_stem}"
+    spec = importlib.util.spec_from_file_location(mod_name, str(script_path))
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Failed to create import spec for {script_path}")
+    module = importlib.util.module_from_spec(spec)
+    import sys as _sys
+
+    _sys.modules[mod_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@app.command("security-check")
+def cmd_security_check(
+    staged: bool = typer.Option(False, "--staged", help="Scan staged Git files and enforce pre-commit OpSec guards"),
+    repo: bool = typer.Option(False, "--repo", help="Audit .env hygiene, tracked source files, and default h303 bundles"),
+    scan_bundles: Optional[list[Path]] = typer.Option(
+        None,
+        "--scan-bundles",
+        help="Bundle directories to scan (PDF text layers, claims.json, PII, secrets, em-dash)",
+    ),
+    repo_root: Optional[Path] = typer.Option(None, "--repo-root", help="Optional repository root path override"),
+    no_gitleaks: bool = typer.Option(False, "--no-gitleaks", help="Skip gitleaks binary and run built-in regex scanner only"),
+    json_out: Optional[Path] = typer.Option(None, "--json-out", help="Optional path to save JSON report"),
+) -> None:
+    """Run defensive OpSec, secret, PII/NIK, and em-dash security check across repo and bundles."""
+    mod = _load_h303_script("h303_security_check")
+    kwargs: dict[str, Any] = {
+        "staged": staged,
+        "repo": repo,
+        "scan_bundles": list(scan_bundles or []),
+        "use_gitleaks": not no_gitleaks,
+    }
+    if repo_root is not None:
+        kwargs["repo_root"] = repo_root
+    report = mod.run_security_check(**kwargs)
+
+    if json_out is not None:
+        json_out.parent.mkdir(parents=True, exist_ok=True)
+        json_out.write_text(json.dumps(report.to_dict(), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    status_disp = "[bold green]PASS[/bold green]" if report.passed else "[bold red]FAIL[/bold red]"
+    gl_disp = f"ACTIVE ({report.gitleaks_path})" if report.gitleaks_available else "UNAVAILABLE (regex fallback)"
+    ec = report.env_checks or {}
+    env_line = ""
+    if ec:
+        env_line = (
+            f"\n.env Hygiene: exists={ec.get('env_exists')} | gitignored={ec.get('env_gitignored')} | "
+            f"tracked={ec.get('env_tracked')} | acl_ok={ec.get('acl_ok')}"
+        )
+    console.print(Panel.fit(
+        f"Result: {status_disp} | Mode: {report.mode} | Files Scanned: {report.files_scanned}\n"
+        f"gitleaks: {gl_disp} | Violations: {len(report.violations)}"
+        f"{env_line}",
+        title="Hackathon 303 OpSec & Secret/PII Security Check",
+    ))
+
+    for w in report.warnings:
+        console.print(f"[yellow]WARN:[/yellow] {w}")
+    for v in report.violations:
+        loc = f"{v.file}:{v.line}" if v.line is not None else v.file
+        console.print(f"[red]VIOLATION [{v.rule}]:[/red] {loc} -> {v.detail}")
+
+    if not report.passed:
+        raise typer.Exit(code=1)
+
+
+@app.command("backup-evidence")
+def cmd_backup_evidence(
+    data_dir: Path = typer.Option(settings.data_dir, "--data-dir", help="R303 data directory containing h303 artifacts"),
+    out_dir: Optional[Path] = typer.Option(None, "--out-dir", help="Backup output directory (default: <data-dir>/backups)"),
+    timestamp: Optional[str] = typer.Option(None, "--timestamp", help="Optional YYYYMMDD_HHMMSS timestamp override"),
+    json_out: Optional[Path] = typer.Option(None, "--json-out", help="Optional path to save backup summary JSON"),
+) -> None:
+    """Create a tamper-evident evidence ZIP backup + SHA-256 manifest (excludes .env, keys, r303.db)."""
+    mod = _load_h303_script("h303_backup_evidence")
+    res = mod.create_evidence_backup(
+        data_dir=data_dir,
+        backup_dir=out_dir,
+        timestamp=timestamp,
+    )
+    if json_out is not None:
+        json_out.parent.mkdir(parents=True, exist_ok=True)
+        json_out.write_text(json.dumps(res.to_dict(), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    console.print(Panel.fit(
+        f"Archive: [bold green]{res.archive_path}[/bold green] ({res.archive_size_bytes / 1024:.1f} KB)\n"
+        f"Manifest: {res.manifest_path}\n"
+        f"SHA-256: {res.archive_sha256}\n"
+        f"Archived Files: {res.files_archived} | Excluded Sensitive/DB Files: {res.files_excluded}",
+        title="Hackathon 303 Tamper-Evident Evidence Backup",
+    ))
 
 
 if __name__ == "__main__":

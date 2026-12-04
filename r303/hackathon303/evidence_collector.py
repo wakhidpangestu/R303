@@ -18,12 +18,15 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+from pathlib import Path
 import re
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 from urllib.parse import urljoin, urlsplit
 from urllib.robotparser import RobotFileParser
+import xml.etree.ElementTree as ET
+import zipfile
 
 import dns.exception
 import dns.resolver
@@ -1417,3 +1420,286 @@ def suggest_eligible_items(bundle: EvidenceBundle) -> list[str]:
         items.append("LEGAL_INCONSISTENT")
 
     return list(dict.fromkeys(items))
+
+
+# --------------------------------------------------------------------------- Static Offline APK Inspector
+
+
+def _parse_x509_cert_bytes(raw_bytes: bytes) -> list[dict[str, str]]:
+    """Parse DER, PEM, or PKCS#7 (META-INF/*.RSA) certificate bytes offline without executing anything."""
+    certs: list[dict[str, str]] = []
+    if not raw_bytes:
+        return certs
+
+    # 1. Try asn1crypto CMS/PKCS#7 SignedData (standard APK v1 META-INF/*.RSA/.DSA/.EC)
+    try:
+        from asn1crypto import cms, x509 as asn1_x509  # type: ignore
+
+        try:
+            ci = cms.ContentInfo.load(raw_bytes)
+            if ci["content_type"].native == "signed_data":
+                sd = ci["content"]
+                for cert_choice in sd["certificates"] or []:
+                    if cert_choice.name == "certificate":
+                        cert = cert_choice.chosen
+                        der = cert.dump()
+                        certs.append({
+                            "sha256": hashlib.sha256(der).hexdigest(),
+                            "issuer": str(cert.issuer.human_friendly),
+                            "subject": str(cert.subject.human_friendly),
+                            "serial_number": format(int(cert.serial_number), "x"),
+                        })
+                if certs:
+                    return certs
+        except Exception:
+            pass
+
+        try:
+            cert = asn1_x509.Certificate.load(raw_bytes)
+            der = cert.dump()
+            certs.append({
+                "sha256": hashlib.sha256(der).hexdigest(),
+                "issuer": str(cert.issuer.human_friendly),
+                "subject": str(cert.subject.human_friendly),
+                "serial_number": format(int(cert.serial_number), "x"),
+            })
+            return certs
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+    # 2. Fallback to cryptography X.509 (DER or PEM)
+    try:
+        from cryptography import x509  # type: ignore
+        from cryptography.hazmat.primitives import serialization  # type: ignore
+
+        cert_obj = None
+        if b"-----BEGIN CERTIFICATE-----" in raw_bytes:
+            cert_obj = x509.load_pem_x509_certificate(raw_bytes)
+        else:
+            cert_obj = x509.load_der_x509_certificate(raw_bytes)
+        if cert_obj is not None:
+            der = cert_obj.public_bytes(serialization.Encoding.DER)
+            certs.append({
+                "sha256": hashlib.sha256(der).hexdigest(),
+                "issuer": cert_obj.issuer.rfc4514_string(),
+                "subject": cert_obj.subject.rfc4514_string(),
+                "serial_number": format(int(cert_obj.serial_number), "x"),
+            })
+            return certs
+    except Exception:
+        pass
+
+    return certs
+
+
+def _extract_manifest_from_zip_bytes(raw_manifest: bytes) -> dict[str, Any]:
+    """Extract package_name, version_name, version_code, and permissions from plain-text XML manifest."""
+    info: dict[str, Any] = {
+        "package_name": "",
+        "version_name": "",
+        "version_code": "",
+        "app_name": "",
+        "permissions": [],
+    }
+    if not raw_manifest:
+        return info
+
+    # Plain XML manifest (e.g. mock/decoded APK manifests)
+    try:
+        text = raw_manifest.decode("utf-8")
+        if "<manifest" in text:
+            root = ET.fromstring(text)
+            info["package_name"] = str(root.attrib.get("package") or "").strip()
+            for k, v in root.attrib.items():
+                lk = k.lower()
+                if lk.endswith("versionname") and not info["version_name"]:
+                    info["version_name"] = str(v).strip()
+                elif lk.endswith("versioncode") and not info["version_code"]:
+                    info["version_code"] = str(v).strip()
+            perms: list[str] = []
+            for elem in root.iter():
+                tag = elem.tag.lower()
+                if tag.endswith("uses-permission"):
+                    for k, v in elem.attrib.items():
+                        if k.lower().endswith("name") and v:
+                            perms.append(str(v).strip())
+                elif tag.endswith("application") and not info["app_name"]:
+                    for k, v in elem.attrib.items():
+                        if k.lower().endswith("label") and v:
+                            info["app_name"] = str(v).strip()
+            info["permissions"] = list(dict.fromkeys(perms))
+            return info
+    except Exception:
+        pass
+
+    return info
+
+
+def inspect_apk_static(
+    apk_path: Path | str,
+    *,
+    force_zipfile_fallback: bool = False,
+) -> dict[str, Any]:
+    """Purely static, offline APK metadata & signing-certificate inspector for ADS_STORE / KLASTER_*.
+
+    Safety invariant: NEVER executes the APK, NEVER invokes adb/dex/runtime tools.
+    Uses `androguard` when available, with a safe `zipfile` fallback if `androguard` is
+    unavailable or encounters a non-binary/minimal mock APK archive.
+    """
+    path = Path(apk_path)
+    result: dict[str, Any] = {
+        "ok": False,
+        "apk_path": str(path),
+        "file_sha256": "",
+        "file_size_bytes": 0,
+        "method": "error",
+        "package_name": "",
+        "version_name": "",
+        "version_code": "",
+        "app_name": "",
+        "signing_cert_sha256": "",
+        "cert_issuer": "",
+        "cert_subject": "",
+        "signing_certs": [],
+        "permissions": [],
+        "entries_count": 0,
+        "error": "",
+    }
+
+    if not path.is_file():
+        result["error"] = f"APK file not found: {path}"
+        return result
+
+    try:
+        raw_file = path.read_bytes()
+        result["file_size_bytes"] = len(raw_file)
+        result["file_sha256"] = hashlib.sha256(raw_file).hexdigest()
+    except Exception as exc:
+        result["error"] = f"Failed to read APK bytes: {exc}"
+        return result
+
+    if not zipfile.is_zipfile(path):
+        result["error"] = "Invalid APK file (not a valid ZIP archive)"
+        return result
+
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            result["entries_count"] = len(zf.namelist())
+    except Exception as exc:
+        result["error"] = f"Corrupt ZIP archive: {exc}"
+        return result
+
+    # 1. Preferred static parser: androguard (offline AXML + v1/v2/v3 signing certs)
+    if not force_zipfile_fallback:
+        try:
+            from androguard.core.apk import APK  # type: ignore
+
+            try:
+                from loguru import logger as _ag_logger  # type: ignore
+
+                _ag_logger.disable("androguard")
+            except Exception:
+                pass
+
+            apk = APK(str(path))
+            pkg = str(apk.get_package() or "").strip()
+            ver_name = str(apk.get_androidversion_name() or "").strip()
+            ver_code = str(apk.get_androidversion_code() or "").strip()
+            app_name = str(apk.get_app_name() or "").strip()
+            perms = [str(p) for p in (apk.get_permissions() or []) if p]
+
+            certs: list[dict[str, str]] = []
+            seen_sha: set[str] = set()
+            raw_certs = []
+            try:
+                raw_certs = list(apk.get_certificates() or [])
+            except Exception:
+                raw_certs = []
+
+            for c in raw_certs:
+                try:
+                    der = c.dump()
+                    sha = hashlib.sha256(der).hexdigest()
+                    if sha in seen_sha:
+                        continue
+                    seen_sha.add(sha)
+                    certs.append({
+                        "sha256": sha,
+                        "issuer": str(c.issuer.human_friendly),
+                        "subject": str(c.subject.human_friendly),
+                        "serial_number": format(int(c.serial_number), "x"),
+                    })
+                except Exception:
+                    continue
+
+            if pkg or ver_name or certs:
+                result["ok"] = True
+                result["method"] = "androguard"
+                result["package_name"] = pkg
+                result["version_name"] = ver_name
+                result["version_code"] = ver_code
+                result["app_name"] = app_name
+                result["permissions"] = perms[:100]
+                result["signing_certs"] = certs
+                if certs:
+                    result["signing_cert_sha256"] = certs[0]["sha256"]
+                    result["cert_issuer"] = certs[0]["issuer"]
+                    result["cert_subject"] = certs[0]["subject"]
+                return result
+        except Exception as exc:
+            logger.debug("androguard static parse fell back to zipfile for %s: %s", path, exc)
+
+    # 2. Safe offline zipfile fallback
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            names = zf.namelist()
+            result["entries_count"] = len(names)
+
+            if "AndroidManifest.xml" in names:
+                man = _extract_manifest_from_zip_bytes(zf.read("AndroidManifest.xml"))
+                result["package_name"] = man["package_name"]
+                result["version_name"] = man["version_name"]
+                result["version_code"] = man["version_code"]
+                result["app_name"] = man["app_name"]
+                result["permissions"] = man["permissions"]
+
+            certs: list[dict[str, str]] = []
+            seen_sha: set[str] = set()
+            cert_entries = [
+                n
+                for n in names
+                if n.upper().startswith("META-INF/")
+                and n.upper().endswith((".RSA", ".DSA", ".EC", ".CER", ".CRT", ".PEM"))
+            ]
+            for entry in sorted(cert_entries):
+                cert_bytes = zf.read(entry)
+                parsed_certs = _parse_x509_cert_bytes(cert_bytes)
+                if parsed_certs:
+                    for item in parsed_certs:
+                        if item["sha256"] not in seen_sha:
+                            seen_sha.add(item["sha256"])
+                            certs.append(item)
+                elif cert_bytes:
+                    raw_sha = hashlib.sha256(cert_bytes).hexdigest()
+                    if raw_sha not in seen_sha:
+                        seen_sha.add(raw_sha)
+                        certs.append({
+                            "sha256": raw_sha,
+                            "issuer": "",
+                            "subject": "",
+                            "serial_number": "",
+                        })
+
+            result["signing_certs"] = certs
+            if certs:
+                result["signing_cert_sha256"] = certs[0]["sha256"]
+                result["cert_issuer"] = certs[0]["issuer"]
+                result["cert_subject"] = certs[0]["subject"]
+            result["ok"] = True
+            result["method"] = "zipfile_fallback"
+            return result
+    except Exception as exc:
+        result["error"] = f"Static zipfile inspection failed: {exc}"
+        return result

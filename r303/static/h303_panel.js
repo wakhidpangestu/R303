@@ -19,14 +19,17 @@
     return (n / (1024 * 1024)).toFixed(2) + ' MB';
   }
 
-  function renderBinaries(goBins) {
+  function renderBinaries(goBins, optTools) {
     var container = document.getElementById('h303-bin-badges');
     if (!container) return;
-    if (!Array.isArray(goBins) || goBins.length === 0) {
+    var allItems = (Array.isArray(goBins) ? goBins : []).concat(
+      Array.isArray(optTools) ? optTools : []
+    );
+    if (allItems.length === 0) {
       container.innerHTML = '<span class="badge b-slate">No binary status reported</span>';
       return;
     }
-    container.innerHTML = goBins.map(function (b) {
+    container.innerHTML = allItems.map(function (b) {
       var cls = b.installed ? 'b-emerald' : 'b-slate';
       var tag = b.installed ? 'OK' : 'MISSING';
       return '<span class="badge ' + cls + '">' + escHtml(b.name) + ' : ' + tag + '</span>';
@@ -103,7 +106,7 @@
       }
     }
 
-    renderBinaries(ov.go_binaries || []);
+    renderBinaries(ov.go_binaries || [], ov.optional_tools || []);
   }
 
   function renderClusters(data) {

@@ -157,3 +157,13 @@ orca tab list --json
 node --check r303/static/h303_panel.js
 node --check r303/static/game3d_network.js
 ```
+
+---
+
+## 7. OpSec & Data Security Checklist
+
+- **Local Pre-Commit Secret Guard:** `.git/hooks/pre-commit` executes `scripts/h303_security_check.py --staged` (`gitleaks` + built-in regex scanner) so `.env`, `data/*.db`, private keys, and real `NETRA_API_KEY` values cannot be committed to Git.
+- **Pre-Submit Bundle & Repo Audit:** Run `.\.venv\Scripts\python.exe -m r303 h303 security-check --repo` (or `scripts/h303_security_check.py --scan-bundles data/h303_submissions data/h303_outbox`) to scan PDF text layers (`pypdf`) and `claims.json` for leaked API keys, 16-digit Indonesian NIK/victim PII, and em-dash characters.
+- **Tamper-Evident Evidence Backup (Handbook Section 8 #8):** Run `.\.venv\Scripts\python.exe -m r303 h303 backup-evidence` to write `data/backups/h303_evidence_<YYYYMMDD_HHMMSS>.zip` and its companion `.sha256` integrity manifest while strictly excluding `.env`, `*secret*`/`*key*` files, and `data/r303.db`.
+- **Static Offline APK Forensics:** `r303.hackathon303.evidence_collector.inspect_apk_static()` inspects downloaded APKs strictly offline via `androguard` (with `zipfile` fallback) and never executes untrusted APK binaries.
+- **Toolkit Readiness Verification:** Run `.\.venv\Scripts\python.exe -m r303 h303 preflight` to verify all 12 Go binaries, Python packages, and optional passive/OpSec tools (`urlscan`, `gitleaks`, `androguard`).

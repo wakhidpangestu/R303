@@ -90,6 +90,12 @@ REQUIRED_PYTHON_PACKAGES: tuple[tuple[str, str], ...] = (
     ("scrapling", "scrapling"),
 )
 
+OPTIONAL_PASSIVE_TOOLS: tuple[tuple[str, str, str], ...] = (
+    ("urlscan", "binary", "urlscan-cli passive search/archive"),
+    ("gitleaks", "binary", "gitleaks secret/OpSec scanner"),
+    ("androguard", "python", "static offline APK inspector"),
+)
+
 
 def _atomic_write_json(target: Path | str, payload: dict[str, Any]) -> Path:
     path = Path(target)
@@ -152,6 +158,9 @@ class PreflightReport:
     trustpositif_exists: bool
     warnings: list[str] = field(default_factory=list)
     blockers: list[str] = field(default_factory=list)
+    optional_tools: dict[str, dict[str, Any]] = field(default_factory=dict)
+    optional_tools_found: int = 0
+    optional_tools_total: int = len(OPTIONAL_PASSIVE_TOOLS)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -171,6 +180,26 @@ def run_preflight_checks(
         for mod_name, pkg_label in REQUIRED_PYTHON_PACKAGES
     }
     py_found = sum(1 for ok in py_map.values() if ok)
+
+    opt_map: dict[str, dict[str, Any]] = {}
+    for tool_name, kind, role in OPTIONAL_PASSIVE_TOOLS:
+        if kind == "binary":
+            resolved = resolve_binary(tool_name, settings.go_bin_dir, allow_path_fallback=True)
+            opt_map[tool_name] = {
+                "kind": kind,
+                "role": role,
+                "installed": bool(resolved),
+                "path": resolved,
+            }
+        else:
+            installed = importlib.util.find_spec(tool_name) is not None
+            opt_map[tool_name] = {
+                "kind": kind,
+                "role": role,
+                "installed": installed,
+                "path": "python-pkg" if installed else None,
+            }
+    opt_found = sum(1 for info in opt_map.values() if info["installed"])
 
     netra_key = os.getenv("NETRA_API_KEY", "").strip() or settings.netra_api_key
     netra_set = bool(netra_key)
@@ -251,6 +280,9 @@ def run_preflight_checks(
         trustpositif_exists=tp_exists,
         warnings=warnings,
         blockers=blockers,
+        optional_tools=opt_map,
+        optional_tools_found=opt_found,
+        optional_tools_total=len(OPTIONAL_PASSIVE_TOOLS),
     )
 
 
