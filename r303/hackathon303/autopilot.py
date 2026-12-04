@@ -571,6 +571,8 @@ def run_lock_first(
     dry_run: bool = False,
     wait_cooldown: bool = True,
     mark_v1_submitted: bool = False,
+    enqueue: bool = True,
+    outbox_root: Path | str | None = None,
     clock_fn: Callable[[], float] | None = None,
     sleep_fn: Callable[[float], None] | None = None,
 ) -> dict[str, Any]:
@@ -744,6 +746,23 @@ def run_lock_first(
             v1_submitted=mark_v1_submitted,
             dry_run=dry_run,
         )
+
+        enqueued_entry: dict[str, Any] | None = None
+        if enqueue and val.valid:
+            from r303.hackathon303.orca_submitter import OutboxError, enqueue_bundle
+
+            resolved_outbox = Path(outbox_root) if outbox_root is not None else (subs_root.parent / "h303_outbox")
+            try:
+                enqueued_entry = enqueue_bundle(
+                    out_dir,
+                    outbox_root=resolved_outbox,
+                    mode="v1",
+                    require_valid=True,
+                    cluster_id=str(cl.get("cluster_id") or ""),
+                )
+            except OutboxError as exc:
+                warnings.append(f"Outbox enqueue skipped for {seed}: {exc}")
+
         results.append({
             "submission_id": sub_id,
             "seed_domain": seed,
@@ -756,14 +775,19 @@ def run_lock_first(
             "validation_errors": val.errors,
             "v1_submitted": mark_v1_submitted,
             "cooldown_waited_sec": cooldown_waited,
+            "enqueued": enqueued_entry is not None,
+            "outbox_entry": enqueued_entry,
         })
 
+    resolved_outbox_display = str(Path(outbox_root) if outbox_root is not None else (subs_root.parent / "h303_outbox"))
     return {
         "mode": "lock-first",
         "dry_run": dry_run,
         "generated_at_wib": now_wib_iso(),
         "total_selected": len(selected),
         "prepared_count": len(results),
+        "enqueued_count": sum(1 for r in results if r.get("enqueued")),
+        "outbox_root": resolved_outbox_display if enqueue else "",
         "skipped_count": len(skipped),
         "warnings": list(dict.fromkeys(warnings)),
         "results": results,
@@ -782,6 +806,8 @@ def run_deepen(
     contact: str | None = None,
     dry_run: bool = False,
     allow_unsubmitted_abuse: bool = False,
+    enqueue: bool = True,
+    outbox_root: Path | str | None = None,
 ) -> dict[str, Any]:
     """Phase 2 (Deepen): enrich submitted bundles with abuse kits and Free Updates (max 5)."""
     state = AutopilotState(state_path)
@@ -885,6 +911,24 @@ def run_deepen(
         entry["free_updates_used"] = int(tracker.data.get("free_updates_used") or 0)
         entry["score_capped"] = res.score.capped_total
 
+        enqueued_entry: dict[str, Any] | None = None
+        if enqueue:
+            val_upd = validate_submission(Path(res.claims_path), Path(res.pdf_path))
+            if val_upd.valid:
+                from r303.hackathon303.orca_submitter import OutboxError, enqueue_bundle
+
+                resolved_outbox = Path(outbox_root) if outbox_root is not None else (Path(state_path).parent / "h303_outbox")
+                try:
+                    enqueued_entry = enqueue_bundle(
+                        out_dir,
+                        outbox_root=resolved_outbox,
+                        mode="update",
+                        require_valid=True,
+                        cluster_id=str(entry.get("cluster_id") or ""),
+                    )
+                except OutboxError:
+                    pass
+
         updated.append({
             "submission_id": sub_id,
             "seed_domain": seed,
@@ -894,14 +938,19 @@ def run_deepen(
             "abuse_kit_ready": kit.ready_to_send_immediately,
             "abuse_manifest": kit.manifest_path,
             "pdf_path": res.pdf_path,
+            "enqueued": enqueued_entry is not None,
+            "outbox_entry": enqueued_entry,
         })
 
     state.save()
+    resolved_outbox_display = str(Path(outbox_root) if outbox_root is not None else (Path(state_path).parent / "h303_outbox"))
     return {
         "mode": "deepen",
         "dry_run": dry_run,
         "generated_at_wib": now_wib_iso(),
         "updated_count": len(updated),
+        "enqueued_count": sum(1 for u in updated if u.get("enqueued")),
+        "outbox_root": resolved_outbox_display if enqueue else "",
         "held_count": len(held),
         "updated": updated,
         "held": held,

@@ -100,6 +100,29 @@ Or double-click [`START.bat`](START.bat) on Windows to launch the supervised das
 
 Additional automation subcommands (`preflight`, `verify-vault`, `expand-clusters`, `autopilot`) are documented in [`docs/HACKATHON_303_STRATEGY.md`](docs/HACKATHON_303_STRATEGY.md).
 
+### 4.3 Full Orca Browser Queue Auto-Submitter (`r303 h303`)
+
+Passive, cooldown-safe sequential submission via the authenticated Orca Embedded Browser tab and deterministic folder outbox (`data/h303_outbox/{pending,updates,submitted,failed}`):
+
+```powershell
+# 1. Autopilot builds Lampiran C validated bundles and auto-enqueues them (--enqueue is default)
+.\.venv\Scripts\python.exe -m r303 h303 autopilot --mode lock-first --top 4 --enqueue
+
+# 2. Or manually validate & enqueue any submission bundle (v1 or free update)
+.\.venv\Scripts\python.exe -m r303 h303 enqueue data/h303_submissions/SUB-000001_example.xyz --mode v1
+.\.venv\Scripts\python.exe -m r303 h303 queue-status
+
+# 3. Inspect the live authenticated portal submit tab once (saves data/h303_submit_profile.json)
+orca tab list --json
+.\.venv\Scripts\python.exe -m r303 h303 orca-inspect --page <browserPageId>
+
+# 4. Dry-run preview (validates, resolves fresh @eN refs, fills without clicking Submit)
+.\.venv\Scripts\python.exe -m r303 h303 orca-submit-next --page <browserPageId> --dry-run
+
+# 5. Run the sequential 310s cooldown-safe submitter daemon (hard CAPTCHA/login halt, zero bypass)
+.\.venv\Scripts\python.exe -m r303 h303 orca-daemon --page <browserPageId> --interval 310 --max-submissions 60
+```
+
 ---
 
 ## 5. Official Templates, Dashboard & Strategy Docs
@@ -114,7 +137,7 @@ Additional automation subcommands (`preflight`, `verify-vault`, `expand-clusters
   - [`abuse_ads_payment.md`](templates/hackathon303/abuse_ads_payment.md) (Google AdSense / Safe Browsing, Meta Ads, Play Store, Bank/QRIS/PG `PAY_DOSSIER`)
   - [`top20_writeup_template.md`](templates/hackathon303/top20_writeup_template.md) (Handbook Bagian 7.3 Top 20 mandatory write-up, tools table & feedback)
 - **Hackathon 303 Readiness Dashboard (`http://127.0.0.1:8787/#h303`):**
-  - Read-only JSON APIs: `GET /api/h303/overview`, `GET /api/h303/clusters`, `GET /api/h303/submissions`
+  - Read-only JSON APIs: `GET /api/h303/overview`, `GET /api/h303/clusters`, `GET /api/h303/submissions`, `GET /api/h303/queue`
   - Displays Netra key status (boolean only, never leaks secret), 12 passive Go binary badges, multi-class cluster scoreboard (Top 4 full 1.0x + slots 5-60 0.5x projection), and Lampiran C submission bundle status.
 - **Full Competition Strategy & 24H Solo Runbook:** See [`docs/HACKATHON_303_STRATEGY.md`](docs/HACKATHON_303_STRATEGY.md).
 - **Portable Production Agent Skill:** See [`skill/r303/SKILL.md`](skill/r303/SKILL.md) (production-neutral scope).

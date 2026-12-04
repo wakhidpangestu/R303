@@ -6,7 +6,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import typer
 from rich.console import Console
@@ -41,6 +41,21 @@ from r303.hackathon303.evidence_collector import (
     collect_passive_evidence,
 )
 from r303.hackathon303.netra_client import NetraClient
+from r303.hackathon303.orca_submitter import (
+    DEFAULT_COOLDOWN_SEC,
+    DEFAULT_OUTBOX_ROOT,
+    DEFAULT_SUBMIT_PROFILE_PATH,
+    MAX_FULL_WEIGHT_SUBMISSIONS,
+    OrcaBrowserDriver,
+    OrcaBrowserError,
+    OrcaCLINotFoundError,
+    OutboxError,
+    enqueue_bundle,
+    inspect_submit_form,
+    list_queue,
+    run_daemon,
+    submit_next,
+)
 from r303.hackathon303.root_verifier import audit_vault_roots, verify_root_candidates
 from r303.hackathon303.vault_pipeline import (
     DEFAULT_EXPANDED_CLUSTERS_PATH,
@@ -607,6 +622,8 @@ def cmd_autopilot(
     screenshots: bool = typer.Option(True, "--screenshots/--no-screenshots", help="Capture Playwright screenshots"),
     wait_cooldown: bool = typer.Option(True, "--wait-cooldown/--no-wait-cooldown", help="Wait 300s cooldown between submissions"),
     mark_v1_submitted: bool = typer.Option(False, "--mark-v1-submitted", help="Mark prepared v1 bundles as submitted"),
+    enqueue: bool = typer.Option(True, "--enqueue/--no-enqueue", help="Automatically enqueue validated bundles into h303_outbox"),
+    outbox: Optional[Path] = typer.Option(None, "--outbox", help="Optional outbox root directory (default: sibling h303_outbox)"),
 ) -> None:
     """24-Hour Solo 'Lock First, Deepen Later' Automation Engine."""
     m = mode.strip().lower()
@@ -642,22 +659,35 @@ def cmd_autopilot(
             dry_run=dry_run,
             wait_cooldown=wait_cooldown,
             mark_v1_submitted=mark_v1_submitted,
+            enqueue=enqueue,
+            outbox_root=outbox,
         )
         for w in res.get("warnings") or []:
             console.print(f"[yellow]WARN:[/yellow] {w}")
         console.print(Panel.fit(
             f"Mode: lock-first | Dry-Run: {res['dry_run']}\n"
-            f"Prepared: [bold green]{res['prepared_count']}[/bold green] | Skipped: {res['skipped_count']}\n"
-            f"State: {res['state_path']}",
+            f"Prepared: [bold green]{res['prepared_count']}[/bold green] | "
+            f"Enqueued: [bold cyan]{res.get('enqueued_count', 0)}[/bold cyan] | "
+            f"Skipped: {res['skipped_count']}\n"
+            f"State: {res['state_path']}"
+            + (f"\nOutbox: {res.get('outbox_root')}" if res.get("outbox_root") else ""),
             title="Autopilot Lock-First Complete",
         ))
         return
 
     if m == "deepen":
-        res = run_deepen(state_path=state_file, dry_run=dry_run)
+        res = run_deepen(
+            state_path=state_file,
+            dry_run=dry_run,
+            enqueue=enqueue,
+            outbox_root=outbox,
+        )
         console.print(Panel.fit(
             f"Mode: deepen | Dry-Run: {res['dry_run']}\n"
-            f"Updated: [bold green]{res['updated_count']}[/bold green] | Held: {res['held_count']}",
+            f"Updated: [bold green]{res['updated_count']}[/bold green] | "
+            f"Enqueued: [bold cyan]{res.get('enqueued_count', 0)}[/bold cyan] | "
+            f"Held: {res['held_count']}"
+            + (f"\nOutbox: {res.get('outbox_root')}" if res.get("outbox_root") else ""),
             title="Autopilot Deepen Complete",
         ))
         for h in res.get("held") or []:
@@ -687,6 +717,230 @@ def cmd_autopilot(
 
     console.print(f"[red]ERROR:[/red] Unsupported autopilot mode {mode!r}; expected preflight|lock-first|deepen|monitor-effects")
     raise typer.Exit(code=1)
+
+
+# --------------------------------------------------------------------------- Orca Browser Outbox Submitter Commands
+
+
+@app.command("enqueue")
+def cmd_enqueue(
+    bundle_dir: Path = typer.Argument(..., help="Submission bundle directory containing claims.json and dossier.pdf"),
+    outbox: Path = typer.Option(DEFAULT_OUTBOX_ROOT, "--outbox", help="Outbox queue root directory"),
+    mode: str = typer.Option("v1", "--mode", help="Queue mode: v1 | update"),
+) -> None:
+    """Validate a report bundle against Lampiran C and enqueue it into data/h303_outbox/."""
+    try:
+        entry = enqueue_bundle(bundle_dir, outbox_root=outbox, mode=mode, require_valid=True)
+    except OutboxError as exc:
+        console.print(f"[red]ERROR:[/red] {exc}")
+        raise typer.Exit(code=1)
+
+    console.print(Panel.fit(
+        f"Queue Item: [bold green]{entry['bucket']}/{entry['queue_name']}[/bold green]\n"
+        f"Submission ID: {entry['submission_id']} | Seed: {entry['seed_domain']} | "
+        f"Cluster: {entry['cluster_id'] or '-'} | Mode: {entry['mode']}\n"
+        f"Path: {entry['path']}",
+        title="Bundle Enqueued",
+    ))
+
+
+@app.command("queue-status")
+def cmd_queue_status(
+    outbox: Path = typer.Option(DEFAULT_OUTBOX_ROOT, "--outbox", help="Outbox queue root directory"),
+) -> None:
+    """Show ordered FIFO counts and items across pending/, updates/, submitted/, and failed/."""
+    q = list_queue(outbox)
+    console.print(Panel.fit(
+        f"Outbox Root: [bold]{outbox}[/bold]\n"
+        f"Pending (v1): [bold cyan]{len(q['pending'])}[/bold cyan] | "
+        f"Updates (free): [bold yellow]{len(q['updates'])}[/bold yellow] | "
+        f"Submitted: [bold green]{len(q['submitted'])}[/bold green] | "
+        f"Failed: [bold red]{len(q['failed'])}[/bold red]",
+        title="Hackathon 303 Outbox Queue Status",
+    ))
+
+    tbl = Table(title="Outbox Queue Items")
+    tbl.add_column("Bucket")
+    tbl.add_column("Queue Dir")
+    tbl.add_column("Submission ID")
+    tbl.add_column("seed_domain", no_wrap=True)
+    tbl.add_column("Mode")
+    tbl.add_column("Cluster ID")
+    tbl.add_column("Enqueued / Info")
+    for bucket in ("updates", "pending", "submitted", "failed"):
+        for item in q[bucket]:
+            info = item.get("enqueued_at") or "-"
+            if bucket == "submitted" and isinstance(item.get("receipt"), dict):
+                info = str(item["receipt"].get("portal_submission_id") or item["receipt"].get("timestamp_wib") or info)
+            elif bucket == "failed" and isinstance(item.get("error"), dict):
+                info = str(item["error"].get("error_code") or item["error"].get("error_message") or info)
+            tbl.add_row(
+                bucket,
+                str(item.get("queue_name") or "-"),
+                str(item.get("submission_id") or "-"),
+                str(item.get("seed_domain") or "-"),
+                str(item.get("mode") or "-"),
+                str(item.get("cluster_id") or "-"),
+                info,
+            )
+    console.print(tbl)
+
+
+@app.command("orca-inspect")
+def cmd_orca_inspect(
+    page: Optional[str] = typer.Option(None, "--page", help="Stable Orca browser page ID from 'orca tab list --json'"),
+    url: Optional[str] = typer.Option(None, "--url", help="Optional portal submit URL to open or navigate to"),
+    profile: Path = typer.Option(DEFAULT_SUBMIT_PROFILE_PATH, "--profile", help="Output mapping profile JSON path"),
+) -> None:
+    """Inspect a live Orca Browser submit page and save field ref/label matchers to profile JSON."""
+    driver = OrcaBrowserDriver()
+    try:
+        resolved_page = (page or "").strip()
+        portal_url = (url or "").strip()
+        if not resolved_page:
+            if portal_url:
+                created = driver.tab_create(portal_url)
+                resolved_page = str(created.get("pageId") or created.get("page_id") or created.get("id") or "").strip()
+                portal_url = ""
+            else:
+                tabs = driver.tab_list()
+                if tabs:
+                    first = next((t for t in tabs if t.get("active")), tabs[0])
+                    resolved_page = str(first.get("pageId") or first.get("page_id") or first.get("id") or "").strip()
+        if not resolved_page:
+            console.print("[red]ERROR:[/red] No Orca browser page ID resolved. Pass --page <browserPageId> or --url <url>.")
+            raise typer.Exit(code=1)
+
+        res = inspect_submit_form(driver, resolved_page, profile_path=profile, portal_url=portal_url)
+    except (OrcaCLINotFoundError, OrcaBrowserError) as exc:
+        console.print(f"[red]ERROR:[/red] {exc}")
+        raise typer.Exit(code=1)
+
+    if res.get("blocked"):
+        blk = res.get("blocker") or {}
+        console.print(Panel.fit(
+            f"[bold yellow]HUMAN ACTION REQUIRED ({blk.get('blocker_type', 'BLOCKER')})[/bold yellow]\n"
+            f"Reason: {blk.get('reason', '-')}\n"
+            f"Action: {blk.get('action_required', '-')}",
+            title="Orca Form Inspection Halted Safely",
+        ))
+        raise typer.Exit(code=2)
+
+    fields = res.get("fields") or {}
+    console.print(Panel.fit(
+        f"Page ID: [bold]{res['page_id']}[/bold] | Interactive Elements: {res.get('elements_count', 0)}\n"
+        f"Mapped Fields: [bold green]{len(fields)}[/bold green] | Profile: {res['profile_path']}",
+        title="Orca Submit Form Profile Saved",
+    ))
+    tbl = Table(title="Detected Portal Field Matchers")
+    tbl.add_column("Field")
+    tbl.add_column("Ref")
+    tbl.add_column("Action")
+    tbl.add_column("Role")
+    tbl.add_column("Label")
+    for fname, cfg in fields.items():
+        tbl.add_row(fname, str(cfg.get("ref") or "-"), str(cfg.get("action") or "-"), str(cfg.get("role") or "-"), str(cfg.get("label") or "-"))
+    console.print(tbl)
+
+
+@app.command("orca-submit-next")
+def cmd_orca_submit_next(
+    page: str = typer.Option(..., "--page", help="Stable Orca browser page ID"),
+    outbox: Path = typer.Option(DEFAULT_OUTBOX_ROOT, "--outbox", help="Outbox queue root directory"),
+    profile: Path = typer.Option(DEFAULT_SUBMIT_PROFILE_PATH, "--profile", help="Saved submit form profile JSON"),
+    state_file: Path = typer.Option(DEFAULT_AUTOPILOT_STATE_PATH, "--state-file", help="Autopilot state JSON path"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Fill/validate and print planned trace without clicking Submit"),
+    check_live: bool = typer.Option(True, "--check-live/--no-check-live", help="Run passive HTTP 200 OK liveness check on seed_domain"),
+    interval: int = typer.Option(DEFAULT_COOLDOWN_SEC, "--interval", help="Cooldown seconds between new v1 submissions"),
+    max_submissions: int = typer.Option(MAX_FULL_WEIGHT_SUBMISSIONS, "--max-submissions", help="Submission cap warning threshold"),
+) -> None:
+    """Validate and submit the next queued bundle via Orca Embedded Browser with hard safety guards."""
+    try:
+        res = submit_next(
+            page,
+            outbox_root=outbox,
+            profile_path=profile,
+            state_path=state_file,
+            dry_run=dry_run,
+            check_live_http=check_live,
+            cooldown_sec=interval,
+            max_submissions=max_submissions,
+        )
+    except (OrcaCLINotFoundError, OrcaBrowserError) as exc:
+        console.print(f"[red]ERROR:[/red] {exc}")
+        raise typer.Exit(code=1)
+
+    for w in res.get("warnings") or []:
+        console.print(f"[yellow]WARN:[/yellow] {w}")
+
+    status = str(res.get("status") or "")
+    if status == "human_action_required":
+        blk = res.get("blocker") or {}
+        console.print(Panel.fit(
+            f"[bold yellow]HUMAN ACTION REQUIRED ({blk.get('blocker_type', 'BLOCKER')})[/bold yellow]\n"
+            f"Reason: {blk.get('reason', '-')}\n"
+            f"Action: {blk.get('action_required', '-')}",
+            title="Submission Halted Safely (Zero Bypass)",
+        ))
+        raise typer.Exit(code=2)
+
+    console.print(Panel.fit(
+        f"Status: [bold]{status}[/bold] | Mode: {res.get('mode', '-')} | Dry-Run: {res.get('dry_run')}\n"
+        f"Submission ID: {res.get('submission_id', '-')} | Seed: {res.get('seed_domain', '-')}\n"
+        + (f"Remaining Cooldown: {res.get('remaining_sec')}s\n" if "remaining_sec" in res else "")
+        + (f"Receipt: {res.get('receipt_path')}\n" if res.get("receipt_path") else "")
+        + (f"Reason: {res.get('reason') or res.get('error') or '-'}" if not res.get("ok") else ""),
+        title="Orca Submit Next",
+    ))
+    if not res.get("ok") and status not in ("cooldown_wait", "queue_empty"):
+        raise typer.Exit(code=1)
+
+
+@app.command("orca-daemon")
+def cmd_orca_daemon(
+    page: str = typer.Option(..., "--page", help="Stable Orca browser page ID"),
+    outbox: Path = typer.Option(DEFAULT_OUTBOX_ROOT, "--outbox", help="Outbox queue root directory"),
+    profile: Path = typer.Option(DEFAULT_SUBMIT_PROFILE_PATH, "--profile", help="Saved submit form profile JSON"),
+    state_file: Path = typer.Option(DEFAULT_AUTOPILOT_STATE_PATH, "--state-file", help="Autopilot state JSON path"),
+    interval: int = typer.Option(DEFAULT_COOLDOWN_SEC, "--interval", help="Cooldown seconds between new v1 submissions (default 310s)"),
+    max_submissions: int = typer.Option(MAX_FULL_WEIGHT_SUBMISSIONS, "--max-submissions", help="Max v1 submissions before daemon stops cleanly"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Run dry-run preview without clicking Submit"),
+    check_live: bool = typer.Option(True, "--check-live/--no-check-live", help="Run passive HTTP 200 OK liveness check on seed_domain"),
+    max_cycles: int = typer.Option(0, "--max-cycles", help="Optional cycle limit (0 = run until Ctrl+C or cap)"),
+) -> None:
+    """Sequential Orca Browser watcher daemon: submits 1 validated bundle per cooldown window."""
+    def _log_cycle(cycle: int, res: dict[str, Any]) -> None:
+        st = res.get("status")
+        seed = res.get("seed_domain") or "-"
+        sub_id = res.get("submission_id") or "-"
+        extra = f"wait={res.get('remaining_sec')}s" if st == "cooldown_wait" else str(res.get("reason") or res.get("receipt_path") or "")
+        console.print(f"[cycle {cycle}] status={st} mode={res.get('mode', '-')} sub={sub_id} seed={seed} {extra}".strip())
+
+    try:
+        summary = run_daemon(
+            page,
+            outbox_root=outbox,
+            profile_path=profile,
+            state_path=state_file,
+            interval_sec=interval,
+            max_submissions=max_submissions,
+            dry_run=dry_run,
+            check_live_http=check_live,
+            max_cycles=max_cycles,
+            on_cycle=_log_cycle,
+        )
+    except (OrcaCLINotFoundError, OrcaBrowserError) as exc:
+        console.print(f"[red]ERROR:[/red] {exc}")
+        raise typer.Exit(code=1)
+
+    console.print(Panel.fit(
+        f"Stopped Reason: [bold]{summary['stopped_reason']}[/bold]\n"
+        f"Cycles: {summary['cycles_run']} | v1 Submitted: [bold green]{summary['submitted_v1']}[/bold green] | "
+        f"Updates Submitted: [bold cyan]{summary['submitted_updates']}[/bold cyan]",
+        title="Orca Queue Daemon Summary",
+    ))
+    if not summary.get("ok"):
+        raise typer.Exit(code=2)
 
 
 if __name__ == "__main__":

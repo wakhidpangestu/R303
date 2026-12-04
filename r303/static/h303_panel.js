@@ -86,6 +86,7 @@
           '<code class="mono">python -m r303 h303 audit-vault --out data/h303_root_clusters.json</code> ' +
           'atau <code class="mono">python -m r303 h303 autopilot</code>.</div>';
       } else {
+        var oq = ov.outbox_queue || {};
         funnelEl.innerHTML =
           '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">' +
           '<span class="badge b-ice">Autopilot: ' + escHtml(ap.status || ov.status || 'ready') + '</span>' +
@@ -93,6 +94,11 @@
           '<span class="badge b-slate">PHISHING_ID: ' + Number(lockedCats.PHISHING_ID || 0) + '</span>' +
           '<span class="badge b-slate">PINJOL: ' + Number(lockedCats.PINJOL_ILEGAL || 0) + '</span>' +
           '<span class="badge b-amber">Live 200 Probed: ' + Number(vv.live_200_count || 0) + '/' + Number(vv.total_probed || 0) + '</span>' +
+          '<span class="badge b-ice">Orca Outbox: ' +
+          Number(oq.pending || 0) + ' pending / ' +
+          Number(oq.updates || 0) + ' upd / ' +
+          Number(oq.submitted || 0) + ' sent / ' +
+          Number(oq.failed || 0) + ' failed</span>' +
           '</div>';
       }
     }

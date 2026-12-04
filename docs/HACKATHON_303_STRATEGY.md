@@ -151,6 +151,36 @@ Sending abuse reports **before** submitting `dossier.pdf` v1 can cause the hosti
 
 ---
 
+## 8B. Full Orca Browser Queue Auto-Submitter Workflow
+
+To eliminate manual upload errors while staying 100% compliant with portal cooldown, anti-DQ, and zero-bypass rules, R303 pairs a deterministic FIFO folder outbox (`data/h303_outbox/`) with the authenticated Orca Embedded Browser (`r303/hackathon303/orca_submitter.py`):
+
+- **Folder Layout (`data/h303_outbox/`):**
+  - `pending/`: Ordered `v1` bundles (`001_<seed_domain>/`, `002_<seed_domain>/`, ...) containing `claims.json`, `dossier.pdf`, and `queue_meta.json`. Enforced unique `seed_domain` and `cluster_id`.
+  - `updates/`: Free-update bundles (max `5` per `submission_id`), bypassing the 5-minute new-submission cooldown.
+  - `submitted/`: Bundles moved atomically ONLY after confirmed browser Submit, with `receipt.json` (WIB timestamp, `page_id`, `portal_submission_id`, `receipt_screenshot`, `v1_submitted: true`).
+  - `failed/`: Rejected or errored bundles with `error.json` and diagnostic screenshot for safe human review.
+- **Hard Safety & Anti-DQ Guards:**
+  - **Zero CAPTCHA/Auth Bypass:** Every submit takes a live `orca snapshot --page <id> --interactive` and aborts cleanly (`human_action_required`) if any CAPTCHA, Turnstile, reCAPTCHA, hCaptcha, Cloudflare challenge, or unauthenticated login screen is present.
+  - **Pre-Submit Gate:** Re-runs all 12 Lampiran C checks (`validate_submission`), verifies `found_at <= 24h`, verifies `ai_used` Netra DeepSeek Uncensored, runs a fast passive `r303.ssrf` HTTP `200 OK` non-parked check, and enforces `>= 310s` cooldown between new `v1` submissions (`max-submissions 60` warning cap).
+  - **Auto-Enqueue:** `r303 h303 autopilot --mode lock-first --enqueue` and `--mode deepen --enqueue` (enabled by default) automatically drop every newly built validated bundle into `pending/` or `updates/`.
+
+```powershell
+# 1. Inspect the logged-in portal form once at Sunday 00:01 WIB
+.\.venv\Scripts\python.exe -m r303 h303 orca-inspect --page <browserPageId> --profile data/h303_submit_profile.json
+
+# 2. Verify queued FIFO bundles
+.\.venv\Scripts\python.exe -m r303 h303 queue-status
+
+# 3. Preview one submission without clicking Submit
+.\.venv\Scripts\python.exe -m r303 h303 orca-submit-next --page <browserPageId> --dry-run
+
+# 4. Start sequential 310s cooldown-safe daemon (Ctrl+C for graceful stop)
+.\.venv\Scripts\python.exe -m r303 h303 orca-daemon --page <browserPageId> --interval 310 --max-submissions 60
+```
+
+---
+
 ## 9. Post-Competition Audit & Top 20 SOP (`6 - 14 Dec 2026`)
 
 1. **Audit SLA (`2 x 24 Hours` - Handbook 7.2):**

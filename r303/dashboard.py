@@ -1466,6 +1466,14 @@ def create_app(db: VaultDB | None = None) -> FastAPI:
         verified_vault = _read_json_safe(data_dir / "h303_verified_vault.json")
         autopilot_state = _read_json_safe(data_dir / "h303_autopilot_state.json")
         submissions = _h303_scan_submissions(data_dir / "h303_submissions")
+        outbox_dir = data_dir / "h303_outbox"
+        if outbox_dir.is_dir():
+            from r303.hackathon303.orca_submitter import list_queue as _h303_list_queue
+
+            outbox_q = _h303_list_queue(outbox_dir)
+        else:
+            outbox_q = {"pending": [], "updates": [], "submitted": [], "failed": []}
+        outbox_counts = {k: len(outbox_q.get(k) or []) for k in ("pending", "updates", "submitted", "failed")}
 
         active_manifest = expanded_clusters if isinstance(expanded_clusters, dict) else (
             root_clusters if isinstance(root_clusters, dict) else {}
@@ -1481,7 +1489,13 @@ def create_app(db: VaultDB | None = None) -> FastAPI:
         go_ready = sum(1 for item in go_bins if item["installed"])
         netra_configured = bool(os.environ.get("NETRA_API_KEY", "").strip() or settings.netra_api_key)
 
-        has_any_data = bool(active_manifest or verified_summary or autopilot_summary or submissions)
+        has_any_data = bool(
+            active_manifest
+            or verified_summary
+            or autopilot_summary
+            or submissions
+            or any(outbox_counts.values())
+        )
         sorted_scores = sorted((int(s.get("capped_score") or 0) for s in submissions), reverse=True)
         projected_top4 = sum(sorted_scores[:4])
         projected_scaled = projected_top4 + round(sum(sorted_scores[4:60]) * 0.5, 1)
@@ -1517,6 +1531,11 @@ def create_app(db: VaultDB | None = None) -> FastAPI:
             "submissions_valid_count": sum(1 for s in submissions if s.get("lampiran_c_valid")),
             "projected_top4_score": projected_top4,
             "projected_scaled_score": projected_scaled,
+            "outbox_queue": {
+                **outbox_counts,
+                "submitted_count": int(autopilot_summary.get("submitted_count") or outbox_counts["submitted"]),
+                "last_submit_at": str(autopilot_summary.get("last_submit_at") or ""),
+            },
         }
 
     @app.get("/api/h303/clusters")
@@ -1571,6 +1590,29 @@ def create_app(db: VaultDB | None = None) -> FastAPI:
             "total_tickets": sum(int(s.get("ticket_count") or 0) for s in submissions),
             "projected_total_score": projected_total,
             "submissions": submissions,
+        }
+
+    @app.get("/api/h303/queue")
+    def api_h303_queue() -> dict[str, Any]:
+        data_dir = vault.db_path.parent
+        outbox_dir = data_dir / "h303_outbox"
+        autopilot_state = _read_json_safe(data_dir / "h303_autopilot_state.json")
+        ap = autopilot_state if isinstance(autopilot_state, dict) else {}
+        if outbox_dir.is_dir():
+            from r303.hackathon303.orca_submitter import list_queue as _h303_list_queue
+
+            q = _h303_list_queue(outbox_dir)
+        else:
+            q = {"pending": [], "updates": [], "submitted": [], "failed": []}
+        counts = {k: len(q.get(k) or []) for k in ("pending", "updates", "submitted", "failed")}
+        return {
+            "ok": True,
+            "has_data": any(counts.values()),
+            "outbox_root": str(outbox_dir),
+            "counts": counts,
+            "submitted_count": int(ap.get("submitted_count") or counts["submitted"]),
+            "last_submit_at": str(ap.get("last_submit_at") or ""),
+            "queue": q,
         }
 
     return app
