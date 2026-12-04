@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "r303"
+version = "3.0.0"
+description = "R303 — radar for Indonesian illegal online-gambling infrastructure: discovery, verification, and submission"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "aiohttp>=3.10.0",
+    "aiosqlite>=0.20.0",
+    "beautifulsoup4>=4.12.0",
+    "fastapi>=0.115.0",
+    "google-genai>=1.0.0",
+    "httpx>=0.27.0",
+    "lxml>=5.0.0",
+    "openai>=1.50.0",
+    "python-dotenv>=1.0.0",
+    "rich>=13.9.0",
+    "scrapling>=0.4.0",
+    "tldextract>=5.1.0",
+    "typer>=0.12.0",
+    "uvicorn>=0.30.0",
+    "websockets>=13.0",
+]
+
+[project.scripts]
+r303 = "r303.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["r303*"]
+
+[tool.setuptools.package-data]
+r303 = ["static/**/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
