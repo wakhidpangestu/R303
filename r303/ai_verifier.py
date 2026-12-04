@@ -4,20 +4,56 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import time
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 from bs4 import BeautifulSoup
 
-from r303.config import settings
+from r303.config import ALLOWED_LLM_BASE_HOSTS, settings
 from r303.lexicon import explain_page_signals
 from r303.normalize import canonicalize_url
 from r303.ssrf import SSRFBlockedError, safe_sync_get, validate_target_url
 
 logger = logging.getLogger(__name__)
+
+NETRA_BASE_URL = "https://api.netra.sh/v1"
+NETRA_DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash:uncensored"
+ALLOWED_PROVIDER_HOSTS: frozenset[str] = frozenset({
+    *ALLOWED_LLM_BASE_HOSTS,
+    "api.netra.sh",
+})
+
+
+def is_allowed_ai_provider_url(url: str) -> bool:
+    """Allow only HTTPS endpoints on allowlisted LLM hosts, including api.netra.sh."""
+    raw = (url or "").strip()
+    if not raw:
+        return False
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return False
+    if parts.scheme.lower() != "https":
+        return False
+    if parts.username is not None or parts.password is not None:
+        return False
+    if parts.port not in (None, 443):
+        return False
+    host = (parts.hostname or "").strip().lower().rstrip(".")
+    return host in ALLOWED_PROVIDER_HOSTS
+
+
+def _resolve_netra_config() -> tuple[str, str, str]:
+    api_key = os.getenv("NETRA_API_KEY", "").strip()
+    raw_base = os.getenv("NETRA_BASE_URL", NETRA_BASE_URL).strip() or NETRA_BASE_URL
+    base_url = raw_base if is_allowed_ai_provider_url(raw_base) else NETRA_BASE_URL
+    model = os.getenv("NETRA_MODEL", NETRA_DEFAULT_MODEL).strip() or NETRA_DEFAULT_MODEL
+    return api_key, base_url, model
 
 SYSTEM_PROMPT = (
     "You are an Indonesian cybercrime analyst classifying websites for an anti-illegal-web hackathon. "
@@ -118,8 +154,9 @@ def classify_borderline(
     heuristic_score: int,
     matched_terms: list[str],
 ) -> AIVerdict | None:
-    """Classify borderline pages (heuristic score 30..64) via DeepSeek or Gemini when configured."""
-    if not settings.has_ai:
+    """Classify borderline pages (heuristic score 30..64) via Netra, DeepSeek, or Gemini when configured."""
+    netra_api_key, netra_base_url, netra_model = _resolve_netra_config()
+    if not settings.has_ai and not netra_api_key:
         return None
 
     safe_url = _sanitize_untrusted(canonical_key, 300)
@@ -137,13 +174,13 @@ def classify_borderline(
         "Respond ONLY with JSON."
     )
 
-    if settings.deepseek_api_key:
+    if netra_api_key:
         try:
             from openai import OpenAI
 
-            client = OpenAI(api_key=settings.deepseek_api_key, base_url=settings.deepseek_base_url, timeout=10.0)
+            client = OpenAI(api_key=netra_api_key, base_url=netra_base_url, timeout=12.0)
             resp = client.chat.completions.create(
-                model=settings.deepseek_model,
+                model=netra_model,
                 messages=[
                     {"role": "system", "content": SYSTEM_PROMPT},
                     {"role": "user", "content": user_prompt},
@@ -152,7 +189,35 @@ def classify_borderline(
                 max_tokens=180,
             )
             content = resp.choices[0].message.content or ""
-            verdict = _parse_verdict(content, f"deepseek:{settings.deepseek_model}")
+            verdict = _parse_verdict(content, f"netra:{netra_model}")
+            if verdict:
+                return verdict
+        except Exception as exc:
+            logger.warning("Netra AI classification failed for %s: %s", canonical_key, exc)
+
+    if settings.deepseek_api_key:
+        try:
+            from openai import OpenAI
+
+            env_base = os.getenv("DEEPSEEK_BASE_URL", "").strip()
+            ds_base = env_base if is_allowed_ai_provider_url(env_base) else settings.deepseek_base_url
+            ds_model = (
+                NETRA_DEFAULT_MODEL
+                if urlsplit(ds_base).hostname == "api.netra.sh" and settings.deepseek_model == "deepseek-chat"
+                else settings.deepseek_model
+            )
+            client = OpenAI(api_key=settings.deepseek_api_key, base_url=ds_base, timeout=10.0)
+            resp = client.chat.completions.create(
+                model=ds_model,
+                messages=[
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": user_prompt},
+                ],
+                temperature=0.0,
+                max_tokens=180,
+            )
+            content = resp.choices[0].message.content or ""
+            verdict = _parse_verdict(content, f"deepseek:{ds_model}")
             if verdict:
                 return verdict
         except Exception as exc:
