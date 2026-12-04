@@ -179,6 +179,9 @@ class CorrelatedCluster:
     weight_multiplier: float = 1.0
     slot_tier: str = "TOP_4_FULL_WEIGHT"
     effective_weighted_score: float = 0.0
+    live_200_count: int = 0
+    raw_html_verified_count: int = 0
+    klaster_10_eligible: bool = False
     seed_selection: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -208,6 +211,7 @@ def _merge_member_records(records: list[dict[str, Any] | RootProbeResult]) -> di
                 "verify_grade": rec.get("verify_grade"),
                 "live_status": rec.get("live_status") if rec.get("live_status") is not None else rec.get("http_status"),
                 "is_live_200": bool(rec.get("is_live_200") or rec.get("live_status") == 200 or rec.get("http_status") == 200),
+                "raw_html_judol_verified": bool(rec.get("raw_html_judol_verified")),
                 "is_parked": bool(rec.get("is_parked")),
                 "title": str(rec.get("title") or ""),
                 "heuristic_score": int(rec.get("heuristic_score") or 0),
@@ -244,6 +248,8 @@ def _merge_member_records(records: list[dict[str, Any] | RootProbeResult]) -> di
         if rec.get("is_live_200") or rec.get("live_status") == 200 or rec.get("http_status") == 200:
             entry["is_live_200"] = True
             entry["live_status"] = 200
+        if rec.get("raw_html_judol_verified"):
+            entry["raw_html_judol_verified"] = True
         if not entry["title"] and rec.get("title"):
             entry["title"] = str(rec["title"])
         entry["heuristic_score"] = max(entry["heuristic_score"], int(rec.get("heuristic_score") or 0))
@@ -255,21 +261,22 @@ def _merge_member_records(records: list[dict[str, Any] | RootProbeResult]) -> di
         fhash = str(rec.get("favicon_mmh3") or rec.get("favicon_hash") or "").strip()
         if fhash and fhash not in GENERIC_FAVICON_HASHES:
             entry["favicon_hashes"].add(fhash)
-        for tid in _parse_list_field(rec.get("tracker_ids")):
+        for tid in [*_parse_list_field(rec.get("tracker_ids")), *_parse_list_field(rec.get("livechat_ids"))]:
             entry["tracker_ids"].add(tid.upper() if tid.upper().startswith(("G-", "UA-", "GTM-")) else tid.lower())
 
-        # 2. certificate (crt.sh / TLS SANs)
+        # 2. certificate (crt.sh / TLS SANs) - exclude shared Cloudflare Universal SSL / multi-tenant CDN certs
         sans_list = _parse_list_field(rec.get("tls_sans") or rec.get("tls_sans_json"))
-        if len(sans_list) <= MAX_SHARED_CERT_SANS:
+        is_shared_cert = bool(rec.get("cert_is_shared_cdn")) or len(sans_list) > MAX_SHARED_CERT_SANS
+        if not is_shared_cert:
             for san in sans_list:
                 if _is_shared_cdn_san(san):
                     continue
                 san_root = normalize_root_domain(san.lstrip("*."))
                 if san_root and san_root not in EXCLUDED_SHARED_ROOTS and san_root not in SAFE_ROOT_DOMAINS:
                     entry["tls_sans"].add(san_root)
-        cert_fp = str(rec.get("cert_fingerprint") or rec.get("cert_sha256") or "").strip().lower()
-        if cert_fp:
-            entry["cert_fingerprints"].add(cert_fp)
+            cert_fp = str(rec.get("cert_fingerprint") or rec.get("cert_sha256") or "").strip().lower()
+            if cert_fp:
+                entry["cert_fingerprints"].add(cert_fp)
 
         # 3. apk
         for pkg in _parse_list_field(rec.get("apk_packages") or rec.get("apk_package")):
@@ -398,7 +405,7 @@ def correlate_clusters(
     _link_bucket(fav_buckets, "content_tracker", "favicon_mmh3", max_spread=MAX_SHARED_FAVICON_SPREAD)
     _link_bucket(tracker_buckets, "content_tracker", "tracker_id")
     _link_bucket(cert_san_buckets, "certificate", "tls_san_group", max_spread=MAX_SHARED_CERT_SANS)
-    _link_bucket(cert_fp_buckets, "certificate", "cert_sha256")
+    _link_bucket(cert_fp_buckets, "certificate", "cert_sha256", max_spread=MAX_SHARED_CERT_SANS)
     _link_bucket(apk_pkg_buckets, "apk", "apk_pkg")
     _link_bucket(apk_cert_buckets, "apk", "apk_cert")
     _link_bucket(hub_buckets, "mirror_graph", "outbound_hub")
@@ -534,6 +541,10 @@ def correlate_clusters(
             proj += ITEM_POINTS["PAY_MAP"]
         projected_score = min(MAX_CLUSTER_SCORE, proj)
 
+        live_200_cnt = sum(1 for m in members if roots[m]["is_live_200"])
+        raw_html_cnt = sum(1 for m in members if roots[m].get("raw_html_judol_verified"))
+        klaster_10_ok = bool(multi_class_valid and domain_count >= 10)
+
         clusters.append(
             CorrelatedCluster(
                 cluster_id=f"CL-{comp_id}",
@@ -547,6 +558,9 @@ def correlate_clusters(
                 eligible_klaster_items=eligible_items,
                 signals_by_class={k: sorted(v) for k, v in sorted(sig_by_class.items())},
                 projected_score=projected_score,
+                live_200_count=live_200_cnt,
+                raw_html_verified_count=raw_html_cnt,
+                klaster_10_eligible=klaster_10_ok,
                 seed_selection=seed_sel.to_dict(),
             )
         )
@@ -582,6 +596,7 @@ def correlate_clusters(
             "total_unique_roots": len(roots),
             "total_clusters": len(clusters),
             "multi_class_valid_clusters": sum(1 for c in clusters if c.cluster_valid_multi_class),
+            "klaster_10_clusters": sum(1 for c in clusters if c.klaster_10_eligible),
             "submission_eligible_clusters": sum(1 for c in clusters if c.submission_eligible),
             "top_4_cluster_ids": [c.cluster_id for c in clusters[:TOP_FULL_WEIGHT_SLOTS]],
             "slot_5_to_60_count": sum(1 for c in clusters if TOP_FULL_WEIGHT_SLOTS < c.rank <= HALF_WEIGHT_MAX_SLOT),

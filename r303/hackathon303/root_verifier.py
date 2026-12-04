@@ -26,6 +26,8 @@ from r303.lexicon import (
     SUBDOMAIN_SHARED_ROOTS,
     detect_block_or_parked,
     extract_link_alternatif_urls,
+    is_cloudflare_challenge,
+    score_page,
 )
 from r303.normalize import (
     BLOCKED_LOCAL_SUFFIXES,
@@ -45,6 +47,15 @@ EXCLUDED_SHARED_ROOTS: frozenset[str] = frozenset({
     *BIOLINK_HUB_DOMAINS,
     *SUBDOMAIN_SHARED_ROOTS,
     *SHORTENER_HOSTS,
+    "pages.dev",
+    "workers.dev",
+    "heylink.me",
+    "linktr.ee",
+    "vercel.app",
+    "blogspot.com",
+    "s.id",
+    "bit.ly",
+    "t.me",
 })
 
 _ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff]")
@@ -64,6 +75,23 @@ _ADSENSE_RE = re.compile(r"\b(ca-pub-\d{10,20})\b", re.IGNORECASE)
 _META_PIXEL_RE = re.compile(
     r"(?:fbq\s*\(\s*['\"]init['\"]\s*,\s*['\"](\d{10,20})['\"]|"
     r"facebook\.com/tr\?[^\"'>]*\bid=(\d{10,20}))",
+    re.IGNORECASE,
+)
+_LIVECHAT_LICENSE_RE = re.compile(
+    r"(?:__lc\.license\s*=\s*(\d{5,12})|"
+    r"__lc\s*=\s*\{[^}]{0,120}?license\s*:\s*(\d{5,12})|"
+    r"livechatinc\.com/tracking\.js[^\s'\"<>]*?(\d{5,12}))",
+    re.IGNORECASE,
+)
+_TAWK_WIDGET_RE = re.compile(r"embed\.tawk\.to/([a-f0-9]{20,32}/[a-z0-9]+)", re.IGNORECASE)
+_JIVO_WIDGET_RE = re.compile(r"code\.jivosite\.com/widget/([A-Za-z0-9]{6,20})", re.IGNORECASE)
+_CRISP_WIDGET_RE = re.compile(r"CRISP_WEBSITE_ID\s*=\s*['\"]([a-f0-9-]{20,40})['\"]", re.IGNORECASE)
+_PLAY_STORE_PKG_RE = re.compile(r"play\.google\.com/store/apps/details\?id=([a-zA-Z0-9._]+)", re.IGNORECASE)
+_APK_FILE_RE = re.compile(r"https?://[^\s'\"<>]+?/([a-zA-Z0-9._-]+\.apk)(?:\?[^\s'\"<>]*)?", re.IGNORECASE)
+_EXTRA_PARKED_RE = re.compile(
+    r"(?:domain\s+(?:has\s+)?expired|this\s+domain\s+(?:is\s+)?parked|"
+    r"godaddy\s+domain\s+parking|namecheap\s+parking|courtesy\s+of\s+sedo|"
+    r"account\s+suspended|website\s+is\s+currently\s+unavailable)",
     re.IGNORECASE,
 )
 _DEPOSIT_HINT_RE = re.compile(
@@ -544,6 +572,19 @@ class RootProbeResult:
     has_rtp_page: bool = False
     link_alternatif_targets: list[str] = field(default_factory=list)
     raw_html_excerpt: str = ""
+    raw_html_bytes: int = 0
+    raw_html_judol_verified: bool = False
+    raw_html_matched_terms: list[str] = field(default_factory=list)
+    js_challenge_only: bool = False
+    is_trustpositif_blocked: bool = False
+    tls_sans: list[str] = field(default_factory=list)
+    cert_sha256: str = ""
+    cert_is_shared_cdn: bool = False
+    asn: str = ""
+    cdn_name: str = ""
+    is_cdn: bool = False
+    livechat_ids: list[str] = field(default_factory=list)
+    apk_packages: list[str] = field(default_factory=list)
     error: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -551,7 +592,7 @@ class RootProbeResult:
 
 
 def extract_tracker_ids(html_text: str) -> list[str]:
-    """Passively extract analytics/ad tracker IDs from HTML."""
+    """Passively extract analytics, ad, and livechat tracker IDs from HTML."""
     if not html_text:
         return []
     found: list[str] = []
@@ -569,7 +610,109 @@ def extract_tracker_ids(html_text: str) -> list[str]:
             if tok not in seen:
                 seen.add(tok)
                 found.append(tok)
+    for m in _LIVECHAT_LICENSE_RE.findall(html_text):
+        lic = next((g for g in m if g), "")
+        if lic:
+            tok = f"lc:{lic}"
+            if tok not in seen:
+                seen.add(tok)
+                found.append(tok)
+    for m in _TAWK_WIDGET_RE.findall(html_text):
+        tok = f"tawk:{str(m).lower()}"
+        if tok not in seen:
+            seen.add(tok)
+            found.append(tok)
+    for m in _JIVO_WIDGET_RE.findall(html_text):
+        tok = f"jivo:{str(m)}"
+        if tok not in seen:
+            seen.add(tok)
+            found.append(tok)
+    for m in _CRISP_WIDGET_RE.findall(html_text):
+        tok = f"crisp:{str(m).lower()}"
+        if tok not in seen:
+            seen.add(tok)
+            found.append(tok)
     return found
+
+
+def extract_livechat_and_apk(html_text: str) -> tuple[list[str], list[str]]:
+    """Extract LiveChat widget IDs and APK / Play Store package identifiers passively."""
+    if not html_text:
+        return [], []
+    chat_ids: list[str] = []
+    for tid in extract_tracker_ids(html_text):
+        if tid.startswith(("lc:", "tawk:", "jivo:", "crisp:")):
+            chat_ids.append(tid)
+    apk_pkgs: list[str] = []
+    seen_apk: set[str] = set()
+    for pkg in _PLAY_STORE_PKG_RE.findall(html_text):
+        clean = str(pkg).strip().lower()
+        if clean and clean not in seen_apk:
+            seen_apk.add(clean)
+            apk_pkgs.append(clean)
+    for apk_name in _APK_FILE_RE.findall(html_text):
+        clean = str(apk_name).strip().lower()
+        if clean and clean not in seen_apk:
+            seen_apk.add(clean)
+            apk_pkgs.append(clean)
+    return chat_ids, apk_pkgs
+
+
+def verify_protocol3_raw_html(
+    *,
+    title: str,
+    body_text: str,
+    raw_html: str,
+    root_domain: str,
+    final_url: str,
+) -> dict[str, Any]:
+    """Verify Protocol #3: raw HTTP HTML directly contains judol/illegal evidence (not JS-challenge only)."""
+    if not raw_html:
+        return {
+            "verified": False,
+            "js_challenge_only": False,
+            "score": 0,
+            "category": "UNKNOWN",
+            "matched_terms": [],
+        }
+
+    ps = score_page(
+        root_domain,
+        "/",
+        title=title,
+        body=body_text,
+        final_url=final_url or f"https://{root_domain}/",
+        root_domain=root_domain,
+    )
+    has_marker = bool(
+        _DEPOSIT_HINT_RE.search(raw_html)
+        or _RTP_HINT_RE.search(raw_html)
+        or _LINK_ALT_HINT_RE.search(raw_html)
+    )
+    challenge = is_cloudflare_challenge(200, title=title, body=body_text or raw_html[:3000])
+    non_block_cat = ps.category in ("JUDOL", "PHISHING_ID", "PINJOL_ILEGAL", "DEFACEMENT_JUDOL")
+    raw_terms = list(ps.matched_terms)
+    if has_marker and not raw_terms:
+        raw_terms.append("raw_html_judol_marker")
+
+    # JS-challenge-only if challenge interstitial detected and no meaningful judol signals in raw HTML.
+    js_only = bool(challenge and ps.score < 20 and not has_marker)
+    verified = bool(
+        not js_only
+        and ps.blocked_or_parked is None
+        and (
+            (non_block_cat and ps.score >= 20)
+            or (has_marker and ps.score >= 10)
+            or len(ps.matched_terms) >= 2
+        )
+    )
+    return {
+        "verified": verified,
+        "js_challenge_only": js_only,
+        "score": ps.score,
+        "category": ps.category,
+        "matched_terms": raw_terms,
+    }
 
 
 def _default_ns_lookup(root_domain: str) -> list[str]:
@@ -589,6 +732,10 @@ async def probe_single_root(
     max_redirects: int = 5,
     resolve_dns: bool = True,
     ns_lookup_fn: Callable[[str], list[str]] | None = None,
+    min_body_bytes: int = 0,
+    reject_js_challenge: bool = False,
+    pre_resolved_ips: list[str] | None = None,
+    pre_nameservers: list[str] | None = None,
 ) -> RootProbeResult:
     """Passively probe a single root domain via GET/HEAD with SSRF per-hop validation."""
     root = normalize_root_domain(raw_domain_or_url)
@@ -603,11 +750,11 @@ async def probe_single_root(
 
     start_url = f"https://{root}/"
     redirect_chain: list[dict[str, Any]] = []
-    resolved_ips: list[str] = []
+    resolved_ips: list[str] = list(pre_resolved_ips or [])
 
     try:
         current_url = validate_target_url(start_url, resolve_dns=resolve_dns)
-        if resolve_dns:
+        if resolve_dns and not resolved_ips:
             resolved_ips = validate_host(root, resolve_dns=True)
     except SSRFBlockedError as exc:
         return RootProbeResult(
@@ -703,9 +850,31 @@ async def probe_single_root(
             s.decompose()
         body_text = soup.get_text(" ", strip=True)[:10000]
 
+    raw_html_bytes = len(html_text.encode("utf-8", errors="ignore")) if html_text else 0
+    p3 = verify_protocol3_raw_html(
+        title=title,
+        body_text=body_text,
+        raw_html=html_text,
+        root_domain=root,
+        final_url=final_url,
+    )
+
     parked_reason = detect_block_or_parked(title=title, body=body_text, final_url=final_url)
+    if not parked_reason and _EXTRA_PARKED_RE.search(f"{title} {body_text[:2000]}"):
+        parked_reason = "PARKED_OR_SUSPENDED"
     if not parked_reason and title and _SOFT_404_TITLE_RE.search(title):
         parked_reason = "SOFT_404_OR_DEFAULT_PAGE"
+    if not parked_reason and reject_js_challenge and p3["js_challenge_only"]:
+        parked_reason = "JS_CHALLENGE_ONLY"
+    if (
+        not parked_reason
+        and min_body_bytes > 0
+        and status_code == 200
+        and raw_html_bytes < min_body_bytes
+        and not p3["verified"]
+    ):
+        parked_reason = f"THIN_BODY_LT_{min_body_bytes}B"
+
     is_parked = parked_reason is not None
     is_live_200 = status_code == 200 and not is_parked
 
@@ -723,14 +892,21 @@ async def probe_single_root(
             favicon_mmh3 = None
 
     tracker_ids = extract_tracker_ids(html_text)
+    livechat_ids, apk_packages = extract_livechat_and_apk(html_text)
     raw_mirrors = extract_link_alternatif_urls(html_text, final_url, aggressive=False, max_links=20)
     mirror_roots = sorted({
         mr for mr in (normalize_root_domain(u) for u in raw_mirrors)
         if mr and mr != root and mr not in EXCLUDED_SHARED_ROOTS and mr not in SAFE_ROOT_DOMAINS
     })
 
-    ns_fn = ns_lookup_fn or (_default_ns_lookup if resolve_dns else (lambda _d: []))
-    nameservers = ns_fn(root)
+    if pre_nameservers is not None:
+        nameservers = list(pre_nameservers)
+    elif ns_lookup_fn is not None:
+        nameservers = ns_lookup_fn(root)
+    elif resolve_dns:
+        nameservers = await asyncio.to_thread(_default_ns_lookup, root)
+    else:
+        nameservers = []
 
     return RootProbeResult(
         root_domain=root,
@@ -754,6 +930,12 @@ async def probe_single_root(
         has_rtp_page=bool(_RTP_HINT_RE.search(html_text)),
         link_alternatif_targets=mirror_roots,
         raw_html_excerpt=html_text[:8000],
+        raw_html_bytes=raw_html_bytes,
+        raw_html_judol_verified=bool(p3["verified"] and is_live_200),
+        raw_html_matched_terms=list(p3["matched_terms"]),
+        js_challenge_only=bool(p3["js_challenge_only"]),
+        livechat_ids=livechat_ids,
+        apk_packages=apk_packages,
     )
 
 

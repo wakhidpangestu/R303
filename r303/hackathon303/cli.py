@@ -20,6 +20,15 @@ from r303.hackathon303.abuse_kit import (
     check_takedown_effect,
     generate_abuse_kit,
 )
+from r303.hackathon303.autopilot import (
+    DEFAULT_AUTOPILOT_STATE_PATH,
+    DEFAULT_SUBMISSIONS_DIR,
+    PreflightReport,
+    run_deepen,
+    run_lock_first,
+    run_monitor_effects,
+    run_preflight_checks,
+)
 from r303.hackathon303.cluster_correlator import correlate_clusters, export_cluster_manifest
 from r303.hackathon303.dossier_builder import (
     build_dossier,
@@ -33,6 +42,12 @@ from r303.hackathon303.evidence_collector import (
 )
 from r303.hackathon303.netra_client import NetraClient
 from r303.hackathon303.root_verifier import audit_vault_roots, verify_root_candidates
+from r303.hackathon303.vault_pipeline import (
+    DEFAULT_EXPANDED_CLUSTERS_PATH,
+    DEFAULT_VERIFIED_VAULT_PATH,
+    expand_clusters_passively,
+    run_vault_verification_pipeline,
+)
 
 ensure_windows_utf8_and_proactor()
 
@@ -137,7 +152,7 @@ def cmd_audit_vault(
     tbl = Table(title=f"Top {min(show_n, len(clusters))} Ranked Clusters")
     tbl.add_column("Rank", justify="right")
     tbl.add_column("Cluster ID")
-    tbl.add_column("Primary seed_domain")
+    tbl.add_column("Primary seed_domain", no_wrap=True)
     tbl.add_column("Domains", justify="right")
     tbl.add_column("Multi-Class")
     tbl.add_column("Strong Signal Classes")
@@ -434,6 +449,230 @@ def cmd_check_effect(
         f"Recommended ACT_* Claims: {effect.recommended_act_claims or ['None yet']}",
         title="Passive Takedown Effect Check",
     ))
+
+
+def _render_preflight_report(rep: PreflightReport) -> None:
+    color = {"GO": "green", "CONDITIONAL_GO": "yellow", "NO_GO": "red"}.get(rep.go_no_go, "yellow")
+    netra_disp = f"SET ({rep.netra_api_key_masked})" if rep.netra_api_key_set else "UNSET"
+    db_disp = (
+        f"OK ({rep.db_total_rows:,} rows | VERIFIED+BOUNTY_LOCKED_3X={rep.db_locked_3x_rows:,})"
+        if rep.db_exists
+        else "MISSING"
+    )
+    console.print(Panel.fit(
+        f"Status: [bold {color}]{rep.go_no_go}[/bold {color}] | Checked: {rep.checked_at_wib}\n"
+        f"Go Binaries: {rep.go_binaries_found}/{rep.go_binaries_total} | "
+        f"Python Packages: {rep.python_packages_found}/{rep.python_packages_total}\n"
+        f"NETRA_API_KEY: {netra_disp} | Team: {rep.team_name} ({rep.contact_email})\n"
+        f"Vault DB ({rep.db_path}): {db_disp}\n"
+        f"TrustPositif Cache: {'OK' if rep.trustpositif_exists else 'MISSING'}",
+        title="Hackathon 303 Pre-Flight Go/No-Go Checklist",
+    ))
+
+    go_tbl = Table(title="Go Binary Readiness (12 Tools)")
+    go_tbl.add_column("Binary")
+    go_tbl.add_column("Status")
+    go_tbl.add_column("Resolved Path")
+    for bname, bpath in rep.go_binaries.items():
+        go_tbl.add_row(bname, "[green]OK[/green]" if bpath else "[red]MISSING[/red]", str(bpath or "-"))
+    console.print(go_tbl)
+
+    for w in rep.warnings:
+        console.print(f"[yellow]WARN:[/yellow] {w}")
+    for blk in rep.blockers:
+        console.print(f"[red]BLOCKER:[/red] {blk}")
+
+
+@app.command("preflight")
+def cmd_preflight(
+    db: Path = typer.Option(settings.db_path, "--db", help="Path to SQLite vault DB (read-only)"),
+    json_out: Optional[Path] = typer.Option(None, "--json-out", help="Optional path to save preflight report JSON"),
+) -> None:
+    """Check all 12 Go binaries, Python packages, NETRA_API_KEY, team config, and Vault DB health."""
+    rep = run_preflight_checks(db_path=db)
+    _render_preflight_report(rep)
+    if json_out is not None:
+        json_out.parent.mkdir(parents=True, exist_ok=True)
+        json_out.write_text(json.dumps(rep.to_dict(), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        console.print(f"Saved preflight JSON: {json_out}")
+    if rep.go_no_go == "NO_GO":
+        raise typer.Exit(code=1)
+
+
+@app.command("verify-vault")
+def cmd_verify_vault(
+    db: Path = typer.Option(settings.db_path, "--db", help="Path to SQLite vault DB (read-only)"),
+    domains_file: Optional[Path] = typer.Option(None, "--domains-file", help="Optional .txt/.csv candidate list instead of DB"),
+    limit: int = typer.Option(500, "--limit", help="Max unique locked eTLD+1 roots to verify (0 = all)"),
+    batch_size: int = typer.Option(50, "--batch-size", help="Checkpoint batch size"),
+    concurrency: int = typer.Option(40, "--concurrency", help="Async HTTP probe concurrency"),
+    resume: bool = typer.Option(True, "--resume/--no-resume", help="Resume from existing checkpoint JSON"),
+    require_bounty_locked: bool = typer.Option(True, "--bounty-locked/--all-verified", help="Strictly filter VERIFIED + BOUNTY_LOCKED_3X"),
+    out: Path = typer.Option(DEFAULT_VERIFIED_VAULT_PATH, "--out", help="Output checkpoint JSON path"),
+) -> None:
+    """Stage 1+2: Strict resumable passive liveness, anti-parked & Protocol #3 raw-HTML sweep."""
+    eff_limit = None if int(limit) <= 0 else int(limit)
+    payload = run_vault_verification_pipeline(
+        db_path=db,
+        domains_file=domains_file,
+        limit=eff_limit,
+        batch_size=batch_size,
+        concurrency=concurrency,
+        resume=resume,
+        out_path=out,
+        require_bounty_locked=require_bounty_locked,
+    )
+    st = payload.get("stage1") or {}
+    sm = payload.get("summary") or {}
+    console.print(Panel.fit(
+        f"Source: [bold]{st.get('source', '-')}[/bold]\n"
+        f"Stage 1 Standalone eTLD+1 Roots: {st.get('standalone_root_count', 0):,} | "
+        f"Selected: {st.get('selected_seed_count', 0):,} | "
+        f"Gov/Edu Defacements Separated: {st.get('defacement_target_count', 0):,}\n"
+        f"Probed Total: {sm.get('total_processed', 0):,} | "
+        f"Live 200 OK: [bold green]{sm.get('live_200_count', 0):,}[/bold green] | "
+        f"Protocol #3 Raw HTML Verified: [bold cyan]{sm.get('raw_html_protocol3_verified_count', 0):,}[/bold cyan]\n"
+        f"Parked/Blocked: {sm.get('parked_or_blocked_count', 0):,} | "
+        f"TrustPositif: {sm.get('trustpositif_blocked_count', 0):,} | "
+        f"Dead/Error: {sm.get('dead_or_error_count', 0):,}\n"
+        f"Saved: {out}",
+        title="Full-Vault Strict Passive Verification",
+    ))
+
+
+@app.command("expand-clusters")
+def cmd_expand_clusters(
+    verified_json: Path = typer.Option(DEFAULT_VERIFIED_VAULT_PATH, "--verified-json", help="Input verified vault JSON"),
+    out: Path = typer.Option(DEFAULT_EXPANDED_CLUSTERS_PATH, "--out", help="Output expanded cluster manifest JSON"),
+    use_tlsx: bool = typer.Option(True, "--use-tlsx/--no-tlsx", help="Enrich live roots with passive tlsx port-443 SANs"),
+    use_osint: bool = typer.Option(False, "--use-osint/--no-osint", help="Query optional passive crt.sh / urlscan.io"),
+    concurrency: int = typer.Option(40, "--concurrency", help="tlsx concurrency"),
+    require_bounty_locked: bool = typer.Option(True, "--bounty-locked/--all-verified", help="Require VERIFIED + BOUNTY_LOCKED_3X"),
+) -> None:
+    """Stage 3: Passive multi-class cluster expansion (tlsx, favicons, trackers, /link-alternatif)."""
+    manifest = expand_clusters_passively(
+        verified_json_path=verified_json,
+        out_path=out,
+        use_tlsx=use_tlsx,
+        use_osint=use_osint,
+        concurrency=concurrency,
+        require_bounty_locked=require_bounty_locked,
+    )
+    sm = manifest.get("summary") or {}
+    meta = manifest.get("pipeline_meta") or {}
+    console.print(Panel.fit(
+        f"Live Candidates Fed: {meta.get('live_candidates_fed', 0):,} | tlsx Enriched: {meta.get('tlsx_enriched', 0):,}\n"
+        f"Total Clusters: {sm.get('total_clusters', 0):,} | "
+        f"Multi-Class Valid (>=2): [bold green]{sm.get('multi_class_valid_clusters', 0):,}[/bold green] | "
+        f"KLASTER_10 (>=10): {sm.get('klaster_10_clusters', 0):,}\n"
+        f"Submission Eligible: {sm.get('submission_eligible_clusters', 0):,} | "
+        f"Weak-Only Rejected: {sm.get('weak_only_groups_rejected', 0):,} | "
+        f"Singletons: {sm.get('singleton_roots_count', 0):,}\n"
+        f"Saved: {out}",
+        title="Passive Multi-Class Cluster Expansion",
+    ))
+
+    clusters = list(manifest.get("clusters") or [])[:10]
+    tbl = Table(title="Top Ranked Expanded Clusters")
+    tbl.add_column("Rank", justify="right")
+    tbl.add_column("Cluster ID")
+    tbl.add_column("Primary seed_domain", no_wrap=True)
+    tbl.add_column("Domains", justify="right")
+    tbl.add_column("Strong Classes")
+    tbl.add_column("Score", justify="right")
+    tbl.add_column("Tier")
+    for cl in clusters:
+        tbl.add_row(
+            str(cl.get("rank", "-")),
+            str(cl.get("cluster_id", "-")),
+            str(cl.get("seed_domain") or "-"),
+            str(cl.get("domain_count", 0)),
+            ", ".join(cl.get("strong_signal_classes") or []) or "-",
+            str(cl.get("projected_score", 0)),
+            str(cl.get("slot_tier", "-")),
+        )
+    console.print(tbl)
+
+
+@app.command("autopilot")
+def cmd_autopilot(
+    mode: str = typer.Option("preflight", "--mode", help="preflight | lock-first | deepen | monitor-effects"),
+    clusters_json: Path = typer.Option(DEFAULT_EXPANDED_CLUSTERS_PATH, "--clusters-json", help="Expanded cluster manifest JSON"),
+    submissions_dir: Path = typer.Option(DEFAULT_SUBMISSIONS_DIR, "--submissions-dir", help="Output directory for prepared submission bundles"),
+    state_file: Path = typer.Option(DEFAULT_AUTOPILOT_STATE_PATH, "--state-file", help="Autopilot stateful ledger JSON"),
+    db: Path = typer.Option(settings.db_path, "--db", help="Vault DB path for preflight"),
+    top: int = typer.Option(5, "--top", help="Top N ranked clusters for lock-first mode"),
+    category: str = typer.Option("judol", "--category", help="judol | penipuan | ilegal_lain | tidak_yakin"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Simulate without live network/Netra calls"),
+    screenshots: bool = typer.Option(True, "--screenshots/--no-screenshots", help="Capture Playwright screenshots"),
+    wait_cooldown: bool = typer.Option(True, "--wait-cooldown/--no-wait-cooldown", help="Wait 300s cooldown between submissions"),
+    mark_v1_submitted: bool = typer.Option(False, "--mark-v1-submitted", help="Mark prepared v1 bundles as submitted"),
+) -> None:
+    """24-Hour Solo 'Lock First, Deepen Later' Automation Engine."""
+    m = mode.strip().lower()
+    if m == "preflight":
+        rep = run_preflight_checks(db_path=db)
+        _render_preflight_report(rep)
+        if rep.go_no_go == "NO_GO":
+            raise typer.Exit(code=1)
+        return
+
+    if m == "lock-first":
+        res = run_lock_first(
+            clusters_json_path=clusters_json,
+            submissions_dir=submissions_dir,
+            state_path=state_file,
+            top=top,
+            category=category,
+            screenshots=screenshots,
+            dry_run=dry_run,
+            wait_cooldown=wait_cooldown,
+            mark_v1_submitted=mark_v1_submitted,
+        )
+        for w in res.get("warnings") or []:
+            console.print(f"[yellow]WARN:[/yellow] {w}")
+        console.print(Panel.fit(
+            f"Mode: lock-first | Dry-Run: {res['dry_run']}\n"
+            f"Prepared: [bold green]{res['prepared_count']}[/bold green] | Skipped: {res['skipped_count']}\n"
+            f"State: {res['state_path']}",
+            title="Autopilot Lock-First Complete",
+        ))
+        return
+
+    if m == "deepen":
+        res = run_deepen(state_path=state_file, dry_run=dry_run)
+        console.print(Panel.fit(
+            f"Mode: deepen | Dry-Run: {res['dry_run']}\n"
+            f"Updated: [bold green]{res['updated_count']}[/bold green] | Held: {res['held_count']}",
+            title="Autopilot Deepen Complete",
+        ))
+        for h in res.get("held") or []:
+            console.print(f"[yellow]HELD ({h.get('submission_id')}):[/yellow] {h.get('reason')}")
+        return
+
+    if m == "monitor-effects":
+        res = run_monitor_effects(state_path=state_file, dry_run=dry_run)
+        tbl = Table(title="Passive Takedown Effect Monitor (T0 vs Live)")
+        tbl.add_column("Submission ID")
+        tbl.add_column("Domain", no_wrap=True)
+        tbl.add_column("DNS NXDOMAIN")
+        tbl.add_column("HTTP")
+        tbl.add_column("Block ID")
+        tbl.add_column("Recommended ACT_*")
+        for c in res.get("checks") or []:
+            tbl.add_row(
+                str(c.get("submission_id", "-")),
+                str(c.get("domain", "-")),
+                "YES" if c.get("dns_nxdomain") else "NO",
+                str(c.get("current_http_status") or "-"),
+                "YES" if c.get("block_id_detected") else "NO",
+                ", ".join(c.get("recommended_act_claims") or []) or "-",
+            )
+        console.print(tbl)
+        return
+
+    console.print(f"[red]ERROR:[/red] Unsupported autopilot mode {mode!r}; expected preflight|lock-first|deepen|monitor-effects")
+    raise typer.Exit(code=1)
 
 
 if __name__ == "__main__":
