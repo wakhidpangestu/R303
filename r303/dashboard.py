@@ -1473,7 +1473,9 @@ def create_app(db: VaultDB | None = None) -> FastAPI:
         cluster_summary = active_manifest.get("summary") if isinstance(active_manifest.get("summary"), dict) else {}
         vault_audit = active_manifest.get("vault_audit") if isinstance(active_manifest.get("vault_audit"), dict) else {}
         verified_summary = verified_vault if isinstance(verified_vault, dict) else {}
+        verified_stats = verified_summary.get("summary") if isinstance(verified_summary.get("summary"), dict) else verified_summary
         autopilot_summary = autopilot_state if isinstance(autopilot_state, dict) else {}
+        autopilot_subs = autopilot_summary.get("submissions") if isinstance(autopilot_summary.get("submissions"), dict) else {}
 
         go_bins = _h303_go_binaries_status()
         go_ready = sum(1 for item in go_bins if item["installed"])
@@ -1487,7 +1489,7 @@ def create_app(db: VaultDB | None = None) -> FastAPI:
         return {
             "ok": True,
             "has_data": has_any_data,
-            "status": str(autopilot_summary.get("status") or ("ready" if has_any_data else "not_run")),
+            "status": str(autopilot_summary.get("status") or ("active" if autopilot_subs else ("ready" if has_any_data else "not_run"))),
             "team_name": settings.h303_team_name,
             "netra_configured": netra_configured,
             "netra_model": "deepseek/deepseek-v4.1-flash:uncensored via api.netra.sh",
@@ -1498,18 +1500,18 @@ def create_app(db: VaultDB | None = None) -> FastAPI:
             "cluster_summary": cluster_summary,
             "verified_vault": {
                 "has_data": bool(verified_summary),
-                "total_probed": int(verified_summary.get("total_probed") or 0),
-                "live_200_count": int(verified_summary.get("live_200_count") or 0),
-                "parked_count": int(verified_summary.get("parked_count") or 0),
-                "updated_at": str(verified_summary.get("updated_at") or ""),
+                "total_probed": int(verified_stats.get("total_probed") or verified_stats.get("total_processed") or 0),
+                "live_200_count": int(verified_stats.get("live_200_count") or 0),
+                "parked_count": int(verified_stats.get("parked_count") or verified_stats.get("parked_or_blocked_count") or 0),
+                "updated_at": str(verified_summary.get("updated_at") or verified_summary.get("generated_at") or ""),
             },
             "autopilot": {
                 "has_data": bool(autopilot_summary),
-                "status": str(autopilot_summary.get("status") or "not_run"),
-                "stage": str(autopilot_summary.get("stage") or ""),
+                "status": str(autopilot_summary.get("status") or ("active" if autopilot_subs else "not_run")),
+                "stage": str(autopilot_summary.get("stage") or ("lock-first" if autopilot_subs else "")),
                 "started_at": str(autopilot_summary.get("started_at") or ""),
-                "updated_at": str(autopilot_summary.get("updated_at") or ""),
-                "submissions_built": int(autopilot_summary.get("submissions_built") or len(submissions)),
+                "updated_at": str(autopilot_summary.get("updated_at") or autopilot_summary.get("last_submission_at_wib") or ""),
+                "submissions_built": int(autopilot_summary.get("submissions_built") or len(autopilot_subs) or len(submissions)),
             },
             "submissions_count": len(submissions),
             "submissions_valid_count": sum(1 for s in submissions if s.get("lampiran_c_valid")),
@@ -1540,12 +1542,12 @@ def create_app(db: VaultDB | None = None) -> FastAPI:
                 "rank": int(cl.get("rank") or idx),
                 "cluster_id": str(cl.get("cluster_id") or f"CL-{idx:04d}"),
                 "seed_domain": str(cl.get("seed_domain") or ""),
-                "domain_count": int(cl.get("domain_count") or len(cl.get("domains") or [])),
+                "domain_count": int(cl.get("domain_count") or len(cl.get("domains") or cl.get("cluster_claim") or [])),
                 "cluster_valid_multi_class": bool(cl.get("cluster_valid_multi_class")),
                 "strong_signal_classes": list(cl.get("strong_signal_classes") or []),
                 "projected_score": int(cl.get("projected_score") or 0),
                 "slot_tier": str(cl.get("slot_tier") or ("FULL_1X" if idx <= 4 else "SCALED_0_5X")),
-                "sample_domains": list(cl.get("domains") or [])[:10],
+                "sample_domains": list(cl.get("domains") or cl.get("cluster_claim") or [])[:10],
             })
         return {
             "ok": True,

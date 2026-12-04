@@ -618,8 +618,22 @@ def cmd_autopilot(
         return
 
     if m == "lock-first":
+        manifest_override: dict[str, Any] | None = None
+        if not clusters_json.is_file():
+            if not dry_run:
+                console.print(
+                    f"[red]ERROR:[/red] Expanded clusters JSON not found: {clusters_json}. "
+                    "Run 'python -m r303 h303 expand-clusters' first."
+                )
+                raise typer.Exit(code=1)
+            console.print(
+                f"[yellow]WARN:[/yellow] Expanded clusters JSON not found ({clusters_json}); "
+                "running dry-run with 0 clusters (run 'python -m r303 h303 expand-clusters' to populate)."
+            )
+            manifest_override = {"clusters": []}
         res = run_lock_first(
             clusters_json_path=clusters_json,
+            clusters_manifest=manifest_override,
             submissions_dir=submissions_dir,
             state_path=state_file,
             top=top,

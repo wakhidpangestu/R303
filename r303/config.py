@@ -258,7 +258,7 @@ def resolve_binary(name: str, go_bin_dir: Path | None = None, allow_path_fallbac
 
 
 def mask_secret(val: str) -> str:
-    """Mask API secret safely for UI display (e.g. sk-****abcd) — never return raw secret."""
+    """Mask API secret safely for UI display (e.g. sk-****abcd) - never return raw secret."""
     s = (val or "").strip()
     if not s:
         return ""

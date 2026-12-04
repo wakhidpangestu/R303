@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from r303.hackathon303 import (
     abuse_kit,
+    autopilot,
     cluster_correlator,
     dossier_builder,
     evidence_collector,
     netra_client,
     root_verifier,
+    vault_pipeline,
 )
 from r303.hackathon303.abuse_kit import (
     AbuseContact,
@@ -18,6 +20,14 @@ from r303.hackathon303.abuse_kit import (
     check_takedown_effect,
     generate_abuse_kit,
     lookup_abuse_contacts,
+)
+from r303.hackathon303.autopilot import (
+    AutopilotState,
+    PreflightReport,
+    run_deepen,
+    run_lock_first,
+    run_monitor_effects,
+    run_preflight_checks,
 )
 from r303.hackathon303.cluster_correlator import (
     CorrelatedCluster,
@@ -60,11 +70,17 @@ from r303.hackathon303.root_verifier import (
     select_primary_roots,
     verify_root_candidates,
 )
+from r303.hackathon303.vault_pipeline import (
+    expand_clusters_passively,
+    extract_stage1_vault_roots,
+    run_vault_verification_pipeline,
+)
 
 __all__ = [
     "AbuseContact",
     "AbuseKitBundle",
     "AbuseTracker",
+    "AutopilotState",
     "BaselineSnapshot",
     "CorrelatedCluster",
     "DossierBuildResult",
@@ -73,6 +89,7 @@ __all__ = [
     "NETRA_ENDPOINT",
     "NETRA_MODEL",
     "NetraClient",
+    "PreflightReport",
     "PrimaryRootSelection",
     "RootEligibility",
     "RootProbeResult",
@@ -81,6 +98,7 @@ __all__ = [
     "VerifiedExtractionResult",
     "abuse_kit",
     "audit_vault_roots",
+    "autopilot",
     "build_dossier",
     "calculate_submission_score",
     "capture_evidence_screenshot",
@@ -91,7 +109,9 @@ __all__ = [
     "correlate_clusters",
     "dossier_builder",
     "evidence_collector",
+    "expand_clusters_passively",
     "export_cluster_manifest",
+    "extract_stage1_vault_roots",
     "generate_abuse_kit",
     "is_allowed_netra_url",
     "load_candidates_from_file",
@@ -100,9 +120,15 @@ __all__ = [
     "normalize_root_domain",
     "normalize_seed_domain",
     "root_verifier",
+    "run_deepen",
+    "run_lock_first",
+    "run_monitor_effects",
+    "run_preflight_checks",
+    "run_vault_verification_pipeline",
     "sanitize_untrusted_html",
     "select_primary_roots",
     "validate_submission",
+    "vault_pipeline",
     "verify_quotes_in_raw",
     "verify_root_candidates",
     "wrap_with_nonce_tag",

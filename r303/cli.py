@@ -25,7 +25,7 @@ from r303.trustpositif import TrustPositifCache
 
 ensure_windows_utf8_and_proactor()
 
-app = typer.Typer(help="R303 — radar for Indonesian illegal online-gambling infrastructure (active OSINT, verification & submission)", no_args_is_help=True)
+app = typer.Typer(help="R303 - radar for Indonesian illegal online-gambling infrastructure (active OSINT, verification & submission)", no_args_is_help=True)
 app.add_typer(h303_app, name="h303", help="Hackathon 303 passive OSINT root-domain, 2-pass dossier & legal abuse toolkit")
 console = Console(legacy_windows=False)
 
@@ -129,7 +129,7 @@ def cmd_wave_harvest(
     """1-Command Wave Harvest Pipeline: hunt-feeds -> hunt-gov-edu -> hunt-goldmines -> verify -> expand-mirrors -> verify."""
     db = VaultDB()
     before = db.get_stats()
-    console.print(Panel.fit("[bold cyan]R303 v2 — Full Wave Harvest Pipeline Starting[/bold cyan]"))
+    console.print(Panel.fit("[bold cyan]R303 v2 - Full Wave Harvest Pipeline Starting[/bold cyan]"))
 
     r_feeds = run_feed_harvester(db, limit=feeds_limit)
     console.print(f"  [1/6] [cyan]hunt-feeds[/cyan]: found={r_feeds['found']}, inserted={r_feeds['inserted']}")

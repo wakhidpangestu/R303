@@ -371,7 +371,7 @@ def analyze_dom_structure(
             parts.append(f"sidik jari infrastruktur [{', '.join(widget_trackers[:2])}]")
         if cloaking_indicators:
             parts.append(f"indikator cloaking/redirect [{', '.join(cloaking_indicators[:2])}]")
-        summary_id = " — ".join(parts) + "."
+        summary_id = " - ".join(parts) + "."
 
     return {
         "verdict": verdict_code,
@@ -544,7 +544,7 @@ def run_deep_forensic_second_opinion(
 
 
 def test_second_opinion_health() -> dict[str, Any]:
-    """Self-test for Settings 'Test AI / Second-Opinion Verifier' button — always works out-of-the-box."""
+    """Self-test for Settings 'Test AI / Second-Opinion Verifier' button - always works out-of-the-box."""
     sample_html = (
         "<!doctype html><html amp><head><title>SUPER88: Link Alternatif Resmi Situs Slot Gacor Maxwin</title>"
         '<meta name="keywords" content="slot gacor, deposit qris, rtp live" />'
