@@ -34,7 +34,12 @@ from r303.autosubmitter import AutosubmitController, SubmitFormConfig
 from r303.config import (
     ensure_windows_utf8_and_proactor,
     kill_active_job_subprocesses,
+    resolve_binary,
     settings,
+)
+from r303.hackathon303.dossier_builder import (
+    calculate_submission_score,
+    validate_submission,
 )
 from r303.db import VaultDB
 from r303.engines.feed_harvester import run_feed_harvester
@@ -118,6 +123,118 @@ _ALLOWED_LLM_BASE_HOSTS = frozenset({
     "openrouter.ai",
 })
 _CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_H303_GO_BINARIES: tuple[str, ...] = (
+    "subfinder",
+    "dnsx",
+    "pd-httpx",
+    "katana",
+    "gau",
+    "xurlfind3r",
+    "certstream-server-go",
+    "uncover",
+    "tlsx",
+    "cdncheck",
+    "asnmap",
+    "gowitness",
+)
+
+
+def _read_json_safe(path: Path) -> Any:
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def _h303_go_binaries_status() -> list[dict[str, Any]]:
+    statuses: list[dict[str, Any]] = []
+    for name in _H303_GO_BINARIES:
+        resolved = settings.pd_httpx_bin if name == "pd-httpx" else resolve_binary(name, settings.go_bin_dir)
+        statuses.append({"name": name, "installed": bool(resolved)})
+    return statuses
+
+
+def _h303_scan_submissions(submissions_dir: Path) -> list[dict[str, Any]]:
+    if not submissions_dir.is_dir():
+        return []
+    entries: list[dict[str, Any]] = []
+    for sub_dir in sorted(submissions_dir.iterdir(), key=lambda p: p.name):
+        if not sub_dir.is_dir():
+            continue
+        claims_path = sub_dir / "claims.json"
+        pdf_path = sub_dir / "dossier.pdf"
+        ledger_path = sub_dir / "abuse_ledger.json"
+        if not claims_path.is_file() and not pdf_path.is_file():
+            continue
+
+        claims_obj = _read_json_safe(claims_path) if claims_path.is_file() else None
+        claims_dict = claims_obj if isinstance(claims_obj, dict) else {}
+        claims_list = claims_dict.get("claims") if isinstance(claims_dict.get("claims"), list) else []
+
+        score_obj = calculate_submission_score(claims_list)
+        if claims_path.is_file():
+            try:
+                val = validate_submission(claims_path, pdf_path if pdf_path.is_file() else None)
+                valid = val.valid
+                errors = val.errors
+                warnings = val.warnings
+            except Exception as exc:
+                valid = False
+                errors = [f"Validation error: {exc}"]
+                warnings = []
+        else:
+            valid = False
+            errors = ["Missing claims.json"]
+            warnings = []
+
+        ledger = _read_json_safe(ledger_path) if ledger_path.is_file() else None
+        ledger_dict = ledger if isinstance(ledger, dict) else {}
+        ledger_tickets = ledger_dict.get("tickets") if isinstance(ledger_dict.get("tickets"), list) else []
+        claim_refs = [
+            {"rail": c.get("item_code"), "ref_id": c.get("ref_id"), "status": "claimed"}
+            for c in claims_list
+            if isinstance(c, dict) and str(c.get("ref_id") or "").strip()
+        ]
+        seen_refs: set[str] = set()
+        tickets: list[dict[str, Any]] = []
+        for t in ledger_tickets + claim_refs:
+            if not isinstance(t, dict):
+                continue
+            rid = str(t.get("ref_id") or "").strip()
+            if not rid or rid in seen_refs:
+                continue
+            seen_refs.add(rid)
+            tickets.append({
+                "rail": str(t.get("rail") or "-"),
+                "ref_id": rid,
+                "status": str(t.get("status") or "recorded"),
+            })
+
+        pdf_size = pdf_path.stat().st_size if pdf_path.is_file() else 0
+        entries.append({
+            "bundle_dir": sub_dir.name,
+            "submission_id": str(claims_dict.get("submission_id") or sub_dir.name),
+            "seed_domain": str(claims_dict.get("seed_domain") or ""),
+            "category_claim": str(claims_dict.get("category_claim") or ""),
+            "found_at": str(claims_dict.get("found_at") or ""),
+            "cluster_domains_count": len(claims_dict.get("cluster_claim") or []) + (1 if claims_dict.get("seed_domain") else 0),
+            "has_pdf": pdf_path.is_file(),
+            "pdf_size_bytes": pdf_size,
+            "has_claims": claims_path.is_file(),
+            "lampiran_c_valid": valid,
+            "validation_errors": errors,
+            "validation_warnings": warnings,
+            "raw_score": score_obj.raw_total,
+            "capped_score": score_obj.capped_total,
+            "highest_act_item": score_obj.highest_act_item,
+            "ticket_count": len(tickets),
+            "tickets": tickets,
+            "free_updates_used": int(ledger_dict.get("free_updates_used") or 0),
+            "max_free_updates": int(ledger_dict.get("max_free_updates") or 5),
+        })
+    return entries
 
 
 def _extract_hostname(raw: str, *, is_url: bool = False) -> str:
@@ -1337,5 +1454,121 @@ def create_app(db: VaultDB | None = None) -> FastAPI:
             media_type="text/markdown",
             headers={"Content-Disposition": 'attachment; filename="writeup_report.md"'},
         )
+
+    # ------------------------------------------------------------------
+    # Hackathon 303 Readiness, Cluster Scoreboard & Submission Bundles
+    # ------------------------------------------------------------------
+    @app.get("/api/h303/overview")
+    def api_h303_overview() -> dict[str, Any]:
+        data_dir = vault.db_path.parent
+        root_clusters = _read_json_safe(data_dir / "h303_root_clusters.json")
+        expanded_clusters = _read_json_safe(data_dir / "h303_expanded_clusters.json")
+        verified_vault = _read_json_safe(data_dir / "h303_verified_vault.json")
+        autopilot_state = _read_json_safe(data_dir / "h303_autopilot_state.json")
+        submissions = _h303_scan_submissions(data_dir / "h303_submissions")
+
+        active_manifest = expanded_clusters if isinstance(expanded_clusters, dict) else (
+            root_clusters if isinstance(root_clusters, dict) else {}
+        )
+        cluster_summary = active_manifest.get("summary") if isinstance(active_manifest.get("summary"), dict) else {}
+        vault_audit = active_manifest.get("vault_audit") if isinstance(active_manifest.get("vault_audit"), dict) else {}
+        verified_summary = verified_vault if isinstance(verified_vault, dict) else {}
+        autopilot_summary = autopilot_state if isinstance(autopilot_state, dict) else {}
+
+        go_bins = _h303_go_binaries_status()
+        go_ready = sum(1 for item in go_bins if item["installed"])
+        netra_configured = bool(os.environ.get("NETRA_API_KEY", "").strip() or settings.netra_api_key)
+
+        has_any_data = bool(active_manifest or verified_summary or autopilot_summary or submissions)
+        sorted_scores = sorted((int(s.get("capped_score") or 0) for s in submissions), reverse=True)
+        projected_top4 = sum(sorted_scores[:4])
+        projected_scaled = projected_top4 + round(sum(sorted_scores[4:60]) * 0.5, 1)
+
+        return {
+            "ok": True,
+            "has_data": has_any_data,
+            "status": str(autopilot_summary.get("status") or ("ready" if has_any_data else "not_run")),
+            "team_name": settings.h303_team_name,
+            "netra_configured": netra_configured,
+            "netra_model": "deepseek/deepseek-v4.1-flash:uncensored via api.netra.sh",
+            "go_binaries": go_bins,
+            "go_binaries_ready": go_ready,
+            "go_binaries_total": len(go_bins),
+            "vault_audit": vault_audit,
+            "cluster_summary": cluster_summary,
+            "verified_vault": {
+                "has_data": bool(verified_summary),
+                "total_probed": int(verified_summary.get("total_probed") or 0),
+                "live_200_count": int(verified_summary.get("live_200_count") or 0),
+                "parked_count": int(verified_summary.get("parked_count") or 0),
+                "updated_at": str(verified_summary.get("updated_at") or ""),
+            },
+            "autopilot": {
+                "has_data": bool(autopilot_summary),
+                "status": str(autopilot_summary.get("status") or "not_run"),
+                "stage": str(autopilot_summary.get("stage") or ""),
+                "started_at": str(autopilot_summary.get("started_at") or ""),
+                "updated_at": str(autopilot_summary.get("updated_at") or ""),
+                "submissions_built": int(autopilot_summary.get("submissions_built") or len(submissions)),
+            },
+            "submissions_count": len(submissions),
+            "submissions_valid_count": sum(1 for s in submissions if s.get("lampiran_c_valid")),
+            "projected_top4_score": projected_top4,
+            "projected_scaled_score": projected_scaled,
+        }
+
+    @app.get("/api/h303/clusters")
+    def api_h303_clusters(limit: int = Query(default=50, ge=1, le=200)) -> dict[str, Any]:
+        data_dir = vault.db_path.parent
+        expanded = _read_json_safe(data_dir / "h303_expanded_clusters.json")
+        root_cl = _read_json_safe(data_dir / "h303_root_clusters.json")
+        if isinstance(expanded, dict) and isinstance(expanded.get("clusters"), list):
+            source = "h303_expanded_clusters.json"
+            manifest = expanded
+        elif isinstance(root_cl, dict) and isinstance(root_cl.get("clusters"), list):
+            source = "h303_root_clusters.json"
+            manifest = root_cl
+        else:
+            return {"ok": True, "has_data": False, "source": "", "summary": {}, "clusters": []}
+
+        raw_clusters = manifest.get("clusters") or []
+        out_clusters: list[dict[str, Any]] = []
+        for idx, cl in enumerate(raw_clusters[:limit], start=1):
+            if not isinstance(cl, dict):
+                continue
+            out_clusters.append({
+                "rank": int(cl.get("rank") or idx),
+                "cluster_id": str(cl.get("cluster_id") or f"CL-{idx:04d}"),
+                "seed_domain": str(cl.get("seed_domain") or ""),
+                "domain_count": int(cl.get("domain_count") or len(cl.get("domains") or [])),
+                "cluster_valid_multi_class": bool(cl.get("cluster_valid_multi_class")),
+                "strong_signal_classes": list(cl.get("strong_signal_classes") or []),
+                "projected_score": int(cl.get("projected_score") or 0),
+                "slot_tier": str(cl.get("slot_tier") or ("FULL_1X" if idx <= 4 else "SCALED_0_5X")),
+                "sample_domains": list(cl.get("domains") or [])[:10],
+            })
+        return {
+            "ok": True,
+            "has_data": bool(out_clusters),
+            "source": source,
+            "summary": manifest.get("summary") or {},
+            "clusters": out_clusters,
+        }
+
+    @app.get("/api/h303/submissions")
+    def api_h303_submissions() -> dict[str, Any]:
+        data_dir = vault.db_path.parent
+        submissions = _h303_scan_submissions(data_dir / "h303_submissions")
+        sorted_scores = sorted((int(s.get("capped_score") or 0) for s in submissions), reverse=True)
+        projected_total = sum(sorted_scores[:4]) + round(sum(sorted_scores[4:60]) * 0.5, 1)
+        return {
+            "ok": True,
+            "has_data": bool(submissions),
+            "count": len(submissions),
+            "valid_count": sum(1 for s in submissions if s.get("lampiran_c_valid")),
+            "total_tickets": sum(int(s.get("ticket_count") or 0) for s in submissions),
+            "projected_total_score": projected_total,
+            "submissions": submissions,
+        }
 
     return app

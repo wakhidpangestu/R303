@@ -1,0 +1,45 @@
+{
+  "submission_id": "SUB-000001",
+  "team": "Tim Anda",
+  "seed_domain": "contoh-target-domain.xyz",
+  "category_claim": "judol",
+  "found_at": "2026-12-06T01:00:00+07:00",
+  "claims": [
+    {"item_code": "EVID_BASIC", "evidence_page": 3},
+    {"item_code": "EVID_ACTIVE", "evidence_page": 3},
+    {"item_code": "EVID_KEYWORD", "evidence_page": 4},
+    {"item_code": "EVID_FINGERPRINT", "evidence_page": 3},
+    {"item_code": "LINK_ALT", "evidence_page": 4},
+    {"item_code": "KLASTER_SIG2", "evidence_page": 5},
+    {"item_code": "KLASTER_3", "evidence_page": 5},
+    {"item_code": "KLASTER_DOSSIER", "evidence_page": 5},
+    {"item_code": "PAY_BANK", "evidence_page": 6},
+    {"item_code": "PAY_QRIS", "evidence_page": 6},
+    {"item_code": "PAY_VA", "evidence_page": 6},
+    {"item_code": "ADS_NETWORK", "evidence_page": 7},
+    {"item_code": "ADS_AUDIT", "evidence_page": 7},
+    {"item_code": "LEGAL_CLAIM", "evidence_page": 7},
+    {"item_code": "ACT_TICKET", "evidence_page": 9, "ref_id": "HS-000000-REPLACE"}
+  ],
+  "cluster_claim": [
+    "mirror-satu-target.com",
+    "mirror-dua-target.net",
+    "mirror-tiga-target.org"
+  ],
+  "tools_used": [
+    "r303-passive",
+    "dnsx",
+    "pd-httpx",
+    "subfinder",
+    "tlsx",
+    "cdncheck",
+    "asnmap",
+    "gowitness",
+    "crt.sh",
+    "urlscan.io"
+  ],
+  "ai_used": [
+    "deepseek/deepseek-v4.1-flash:uncensored via api.netra.sh"
+  ],
+  "contact": "ketua@tim-anda.example"
+}
