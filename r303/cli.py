@@ -20,11 +20,13 @@ from r303.engines.goldmine_pivots import run_goldmine_pivots
 from r303.engines.gov_edu_hunter import run_gov_edu_hunter
 from r303.engines.mirror_expander import run_mirror_expander
 from r303.engines.verifier import run_multipass_verification, run_verifier
+from r303.hackathon303.cli import app as h303_app
 from r303.trustpositif import TrustPositifCache
 
 ensure_windows_utf8_and_proactor()
 
 app = typer.Typer(help="R303 — radar for Indonesian illegal online-gambling infrastructure (active OSINT, verification & submission)", no_args_is_help=True)
+app.add_typer(h303_app, name="h303", help="Hackathon 303 passive OSINT root-domain, 2-pass dossier & legal abuse toolkit")
 console = Console(legacy_windows=False)
 
 

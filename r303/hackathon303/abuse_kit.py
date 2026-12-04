@@ -13,9 +13,12 @@ Strict Safety & Compliance Rules:
 
 from __future__ import annotations
 
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import tempfile
+import warnings
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -120,12 +123,55 @@ class AbuseKitBundle:
         }
 
 
+def _lookup_abuse_whois_sync(target: str, *, timeout_sec: float = 10.0) -> dict[str, str]:
+    """Optional passive lookup via abuse_whois with safe fallback if unavailable or failing."""
+    clean = str(target or "").strip()
+    if not clean:
+        return {}
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            import abuse_whois  # type: ignore
+
+        async def _query() -> Any:
+            return await asyncio.wait_for(abuse_whois.get_abuse_contacts(clean), timeout=timeout_sec)
+
+        try:
+            asyncio.get_running_loop()
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                contacts = pool.submit(lambda: asyncio.run(_query())).result(timeout=timeout_sec + 1.0)
+        except RuntimeError:
+            contacts = asyncio.run(_query())
+    except Exception:
+        return {}
+
+    out: dict[str, str] = {}
+    if contacts is None:
+        return out
+    reg = getattr(contacts, "registrar", None)
+    if reg is not None:
+        if getattr(reg, "provider", None):
+            out["registrar_provider"] = str(reg.provider).strip()
+        if getattr(reg, "address", None):
+            out["registrar_contact"] = str(reg.address).strip()
+            out["registrar_type"] = str(getattr(reg, "type", "email") or "email")
+    host = getattr(contacts, "hosting_provider", None) or getattr(contacts, "shared_hosting_provider", None)
+    if host is not None:
+        if getattr(host, "provider", None):
+            out["hosting_provider"] = str(host.provider).strip()
+        if getattr(host, "address", None):
+            out["hosting_contact"] = str(host.address).strip()
+            out["hosting_type"] = str(getattr(host, "type", "email") or "email")
+    return out
+
+
 def lookup_abuse_contacts(
     bundle: EvidenceBundle,
     *,
     client: httpx.Client | None = None,
     rdap_domain_fn: Callable[[httpx.Client, str], dict[str, Any]] | None = None,
     ip_asn_fn: Callable[[httpx.Client, str], dict[str, Any]] | None = None,
+    abuse_whois_fn: Callable[[str], dict[str, str]] | None = None,
 ) -> list[AbuseContact]:
     """Passively look up official abuse contacts across all 5 takedown rails."""
     owns_client = client is None
@@ -150,6 +196,29 @@ def lookup_abuse_contacts(
             origin_org = origin_org or str(ip_meta.get("org") or "")
             if ip_meta.get("abuse_emails"):
                 origin_email = str(ip_meta["abuse_emails"][0])
+
+        # Optional abuse_whois enrichment when live (or explicitly injected), falling back safely to RDAP/WHOIS.
+        use_abuse_whois = abuse_whois_fn is not None or (rdap_domain_fn is None and ip_asn_fn is None)
+        if use_abuse_whois and (not whois_info.get("abuse_email") or (origin_ip and not origin_email)):
+            aw_fn = abuse_whois_fn or _lookup_abuse_whois_sync
+            aw_dom = aw_fn(bundle.seed_domain) or {}
+            if aw_dom:
+                if not whois_info.get("registrar") and aw_dom.get("registrar_provider"):
+                    whois_info["registrar"] = aw_dom["registrar_provider"]
+                if not whois_info.get("abuse_email") and aw_dom.get("registrar_contact"):
+                    whois_info["abuse_email"] = aw_dom["registrar_contact"]
+                    whois_info["source"] = f"{whois_info.get('source') or 'RDAP/WHOIS'} + abuse_whois"
+                if not origin_org and aw_dom.get("hosting_provider"):
+                    origin_org = aw_dom["hosting_provider"]
+                if not origin_email and aw_dom.get("hosting_contact"):
+                    origin_email = aw_dom["hosting_contact"]
+            if origin_ip and not origin_email:
+                aw_ip = aw_fn(origin_ip) or {}
+                if aw_ip:
+                    if not origin_org and aw_ip.get("hosting_provider"):
+                        origin_org = aw_ip["hosting_provider"]
+                    if not origin_email and aw_ip.get("hosting_contact"):
+                        origin_email = aw_ip["hosting_contact"]
 
         # 1. Origin Hosting
         contacts.append(AbuseContact(

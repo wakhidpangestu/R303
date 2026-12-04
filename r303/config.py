@@ -285,6 +285,11 @@ class Settings:
     deepseek_base_url: str = field(default_factory=_resolve_deepseek_base_url)
     deepseek_model: str = field(default_factory=lambda: os.getenv("DEEPSEEK_MODEL", "deepseek-chat").strip() or "deepseek-chat")
     urlscan_api_key: str = field(default_factory=lambda: os.getenv("URLSCAN_API_KEY", "").strip())
+    netra_api_key: str = field(default_factory=lambda: os.getenv("NETRA_API_KEY", "").strip())
+    h303_team_name: str = field(default_factory=lambda: os.getenv("H303_TEAM_NAME", "Tim R303").strip() or "Tim R303")
+    h303_contact_email: str = field(
+        default_factory=lambda: os.getenv("H303_CONTACT_EMAIL", "ketua@example.com").strip() or "ketua@example.com"
+    )
     certstream_ws_url: str = field(
         default_factory=lambda: os.getenv("CERTSTREAM_WS_URL", "ws://127.0.0.1:8080/full-stream").strip()
         or "ws://127.0.0.1:8080/full-stream"
@@ -344,6 +349,9 @@ class Settings:
         self.deepseek_base_url = _resolve_deepseek_base_url()
         self.deepseek_model = os.getenv("DEEPSEEK_MODEL", "deepseek-chat").strip() or "deepseek-chat"
         self.urlscan_api_key = os.getenv("URLSCAN_API_KEY", "").strip()
+        self.netra_api_key = os.getenv("NETRA_API_KEY", "").strip()
+        self.h303_team_name = os.getenv("H303_TEAM_NAME", "Tim R303").strip() or "Tim R303"
+        self.h303_contact_email = os.getenv("H303_CONTACT_EMAIL", "ketua@example.com").strip() or "ketua@example.com"
 
     def get_public_view(self) -> dict[str, Any]:
         return {
@@ -356,6 +364,10 @@ class Settings:
             "gemini_model": self.gemini_model,
             "urlscan_api_key_masked": mask_secret(self.urlscan_api_key),
             "urlscan_configured": bool(self.urlscan_api_key),
+            "netra_api_key_masked": mask_secret(self.netra_api_key),
+            "netra_configured": bool(self.netra_api_key),
+            "h303_team_name": self.h303_team_name,
+            "h303_contact_email": self.h303_contact_email,
             "has_ai": self.has_ai,
             "active_verifier_mode": (
                 "Cloud LLM + Local Deep DOM Forensic Engine"
@@ -374,6 +386,9 @@ class Settings:
             "GEMINI_API_KEY",
             "GEMINI_MODEL",
             "URLSCAN_API_KEY",
+            "NETRA_API_KEY",
+            "H303_TEAM_NAME",
+            "H303_CONTACT_EMAIL",
         }
         env_file = self.project_root / ".env"
         raw_current = dotenv_values(env_file) if env_file.is_file() else {}

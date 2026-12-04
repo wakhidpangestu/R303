@@ -1,8 +1,10 @@
-"""Standalone Typer sub-app for Hackathon 303 passive dossier building & multi-rail abuse kit."""
+"""Unified Typer sub-app for Hackathon 303 passive OSINT, root-domain audit, 2-pass dossier & abuse kit."""
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
 from pathlib import Path
 from typing import Optional
 
@@ -11,13 +13,14 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
-from r303.config import ensure_windows_utf8_and_proactor
+from r303.config import ensure_windows_utf8_and_proactor, settings
 from r303.hackathon303.abuse_kit import (
     SUBMIT_V1_FIRST_ADVISORY,
     AbuseTracker,
     check_takedown_effect,
     generate_abuse_kit,
 )
+from r303.hackathon303.cluster_correlator import correlate_clusters, export_cluster_manifest
 from r303.hackathon303.dossier_builder import (
     build_dossier,
     capture_evidence_screenshot,
@@ -28,11 +31,13 @@ from r303.hackathon303.evidence_collector import (
     EvidenceBundle,
     collect_passive_evidence,
 )
+from r303.hackathon303.netra_client import NetraClient
+from r303.hackathon303.root_verifier import audit_vault_roots, verify_root_candidates
 
 ensure_windows_utf8_and_proactor()
 
 app = typer.Typer(
-    help="Hackathon 303 - Passive Evidence Extractor, 2-Pass Dossier Builder & Multi-Rail Abuse Kit",
+    help="Hackathon 303 - Passive OSINT Root Verifier, Multi-Class Correlator, 2-Pass Dossier & Abuse Kit",
     no_args_is_help=True,
 )
 console = Console(legacy_windows=False)
@@ -48,23 +53,225 @@ def _load_evidence_json(path: Path) -> EvidenceBundle:
     return EvidenceBundle.from_dict(json.loads(path.read_text(encoding="utf-8")))
 
 
+def _resolve_team_contact(team: str | None, contact: str | None) -> tuple[str, str]:
+    team_val = (team or "").strip() or os.getenv("H303_TEAM_NAME", "").strip() or settings.h303_team_name
+    contact_val = (contact or "").strip() or os.getenv("H303_CONTACT_EMAIL", "").strip() or settings.h303_contact_email
+    return team_val, contact_val
+
+
+def _build_netra_context_blob(bundle: EvidenceBundle) -> str:
+    """Build a compact factual context document from passive evidence for Netra verification."""
+    parts = [
+        f"Seed Domain: {bundle.seed_domain}",
+        f"Final URL: {bundle.final_url}",
+        f"Page Title: {bundle.page_title}",
+        f"Matched Terms: {', '.join((bundle.keyword_evidence or {}).get('matched_terms') or [])}",
+        f"Promo Quotes: {' | '.join((bundle.keyword_evidence or {}).get('promo_quotes') or [])}",
+        f"Payment Evidence: {json.dumps(bundle.payment_evidence or {}, ensure_ascii=False)}",
+        f"Ads Trackers: {json.dumps(bundle.ads_trackers or {}, ensure_ascii=False)}",
+        f"Legal Claims: {json.dumps(bundle.legal_claims or {}, ensure_ascii=False)}",
+        f"Mirrors: {', '.join(str(m.get('domain') or '') for m in (bundle.link_alt_mirrors or []))}",
+    ]
+    return "\n".join(parts)
+
+
+@app.command("audit-vault")
+def cmd_audit_vault(
+    db: Path = typer.Option(settings.db_path, "--db", help="Path to SQLite vault DB (opened strictly read-only)"),
+    out: Optional[Path] = typer.Option(None, "--out", help="Optional output JSON manifest path (e.g. data/h303_root_clusters.json)"),
+    top: int = typer.Option(10, "--top", help="Number of top ranked clusters to display"),
+    require_bounty_locked: bool = typer.Option(
+        True,
+        "--bounty-locked/--all-verified",
+        help="Require VERIFIED + BOUNTY_LOCKED_3X for seed eligibility",
+    ),
+) -> None:
+    """Read-only vault audit using root_verifier and multi-class cluster_correlator."""
+    audit = audit_vault_roots(db, max_seed_examples=1_000_000)
+    eligible_seeds = list(audit.get("eligible_seeds") or [])
+    manifest = correlate_clusters(eligible_seeds, require_bounty_locked=require_bounty_locked)
+
+    audit_summary = {k: v for k, v in audit.items() if k != "eligible_seeds"}
+    audit_summary["eligible_seed_examples"] = eligible_seeds[:25]
+    manifest["vault_audit"] = audit_summary
+
+    if out is not None:
+        export_cluster_manifest(manifest, out)
+
+    locked_by_cat = audit.get("distinct_valid_roots_locked") or {}
+    all_by_cat = audit.get("distinct_valid_roots_all") or {}
+    excluded = audit.get("excluded_counts") or {}
+    csum = manifest.get("summary") or {}
+
+    console.print(Panel.fit(
+        f"DB: [bold]{db}[/bold] (read-only)\n"
+        f"Total Rows: {audit.get('total_rows', 0):,} | "
+        f"VERIFIED: {audit.get('verified_count', 0):,} | "
+        f"BOUNTY_LOCKED_3X: {audit.get('bounty_locked_3x_count', 0):,} "
+        f"(VERIFIED+LOCKED: {audit.get('verified_and_locked_count', 0):,})\n"
+        f"Distinct eTLD+1 Roots (Locked): JUDOL={locked_by_cat.get('JUDOL', 0):,}, "
+        f"PHISHING_ID={locked_by_cat.get('PHISHING_ID', 0):,}, "
+        f"PINJOL_ILEGAL={locked_by_cat.get('PINJOL_ILEGAL', 0):,}, "
+        f"DEFACEMENT_JUDOL={locked_by_cat.get('DEFACEMENT_JUDOL', 0):,}\n"
+        f"Distinct eTLD+1 Roots (All):    JUDOL={all_by_cat.get('JUDOL', 0):,}, "
+        f"PHISHING_ID={all_by_cat.get('PHISHING_ID', 0):,}, "
+        f"PINJOL_ILEGAL={all_by_cat.get('PINJOL_ILEGAL', 0):,}, "
+        f"DEFACEMENT_JUDOL={all_by_cat.get('DEFACEMENT_JUDOL', 0):,}\n"
+        f"Excluded: safe={excluded.get('SAFE_ALLOWLIST', 0):,}, "
+        f"shared_host={excluded.get('SHARED_HOST_OR_BIOLINK', 0):,}, "
+        f"gov_protected={excluded.get('INSTITUTIONAL_ROOT_PROTECTED', 0):,}, "
+        f"gov_deface={excluded.get('INSTITUTIONAL_DEFACEMENT_TARGET', 0):,}, "
+        f"parked_blocked={excluded.get('PARKED_OR_BLOCKED', 0):,}, "
+        f"invalid={excluded.get('INVALID_DOMAIN', 0):,}\n"
+        f"Clusters: total={csum.get('total_clusters', 0):,}, "
+        f"multi_class_valid={csum.get('multi_class_valid_clusters', 0):,}, "
+        f"submission_eligible={csum.get('submission_eligible_clusters', 0):,}, "
+        f"weak_only_rejected={csum.get('weak_only_groups_rejected', 0):,}, "
+        f"singletons={csum.get('singleton_roots_count', 0):,}"
+        + (f"\nManifest: {out}" if out is not None else ""),
+        title="Hackathon 303 Vault Funnel & Cluster Audit",
+    ))
+
+    clusters = list(manifest.get("clusters") or [])
+    show_n = max(1, int(top))
+    tbl = Table(title=f"Top {min(show_n, len(clusters))} Ranked Clusters")
+    tbl.add_column("Rank", justify="right")
+    tbl.add_column("Cluster ID")
+    tbl.add_column("Primary seed_domain")
+    tbl.add_column("Domains", justify="right")
+    tbl.add_column("Multi-Class")
+    tbl.add_column("Strong Signal Classes")
+    tbl.add_column("Proj. Score", justify="right")
+    tbl.add_column("Slot Tier")
+
+    for cl in clusters[:show_n]:
+        tbl.add_row(
+            str(cl.get("rank", "-")),
+            str(cl.get("cluster_id", "-")),
+            str(cl.get("seed_domain") or "(ineligible)"),
+            str(cl.get("domain_count", 0)),
+            "YES" if cl.get("cluster_valid_multi_class") else "NO",
+            ", ".join(cl.get("strong_signal_classes") or []) or "-",
+            str(cl.get("projected_score", 0)),
+            str(cl.get("slot_tier", "-")),
+        )
+    console.print(tbl)
+
+
+@app.command("verify-roots")
+def cmd_verify_roots(
+    db: Path = typer.Option(settings.db_path, "--db", help="Path to SQLite vault DB (read-only)"),
+    clusters_json: Optional[Path] = typer.Option(None, "--clusters-json", help="Optional cluster manifest JSON to source top seed domains"),
+    limit: int = typer.Option(50, "--limit", help="Max unique root domains to passively probe"),
+    concurrency: int = typer.Option(10, "--concurrency", help="Async probe concurrency"),
+    out: Optional[Path] = typer.Option(None, "--out", help="Optional output JSON path (e.g. data/h303_verified_roots.json)"),
+) -> None:
+    """Live passive HTTP 200 OK and canonical redirect verification on top root candidates."""
+    candidates: list[str] = []
+    if clusters_json is not None and clusters_json.is_file():
+        data = json.loads(clusters_json.read_text(encoding="utf-8"))
+        for cl in data.get("clusters") or []:
+            sd = str(cl.get("seed_domain") or "").strip()
+            if sd and sd not in candidates:
+                candidates.append(sd)
+            if len(candidates) >= limit:
+                break
+    else:
+        audit = audit_vault_roots(db, max_seed_examples=max(limit, 500))
+        for item in audit.get("eligible_seeds") or []:
+            rd = str(item.get("root_domain") or "").strip()
+            if rd and rd not in candidates:
+                candidates.append(rd)
+            if len(candidates) >= limit:
+                break
+
+    if not candidates:
+        console.print("[yellow]No eligible root candidates found to probe.[/yellow]")
+        return
+
+    results = asyncio.run(verify_root_candidates(candidates[:limit], concurrency=concurrency))
+    live_200 = sum(1 for r in results if r.is_live_200)
+    parked = sum(1 for r in results if r.is_parked)
+    errors = sum(1 for r in results if r.error)
+
+    if out is not None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "total_probed": len(results),
+            "live_200_count": live_200,
+            "parked_count": parked,
+            "error_count": errors,
+            "results": [r.to_dict() for r in results],
+        }
+        out.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    console.print(Panel.fit(
+        f"Probed: {len(results)} | Live 200 OK: [bold green]{live_200}[/bold green] | "
+        f"Parked/Blocked: {parked} | Errors: {errors}"
+        + (f"\nSaved: {out}" if out is not None else ""),
+        title="Live Passive Root Verification",
+    ))
+
+    tbl = Table(title="Root Probe Sample (top 20)")
+    tbl.add_column("Root Domain")
+    tbl.add_column("HTTP", justify="right")
+    tbl.add_column("Live 200")
+    tbl.add_column("Canonical Root")
+    tbl.add_column("Parked / Error")
+    for r in results[:20]:
+        tbl.add_row(
+            r.root_domain,
+            str(r.live_status or "-"),
+            "YES" if r.is_live_200 else "NO",
+            str(r.final_canonical_root or r.canonical_link_root or "-"),
+            str(r.parked_reason or r.error or "-"),
+        )
+    console.print(tbl)
+
+
 @app.command("prepare-dossier")
 def cmd_prepare_dossier(
     seed_domain: str = typer.Option(..., "--seed-domain", help="Target seed domain (normalized without www/path)"),
     out_dir: Path = typer.Option(Path("data/h303_submission"), "--out-dir", help="Output directory for dossier.pdf and claims.json"),
     submission_id: str = typer.Option("SUB-000001", "--submission-id", help="Hackathon submission ID"),
-    team: str = typer.Option("Tim R303", "--team", help="Team name"),
-    contact: str = typer.Option("ketua@example.com", "--contact", help="Team leader email"),
+    team: Optional[str] = typer.Option(None, "--team", help="Team name (defaults to H303_TEAM_NAME or Tim R303)"),
+    contact: Optional[str] = typer.Option(None, "--contact", help="Team leader email (defaults to H303_CONTACT_EMAIL)"),
     category: str = typer.Option("judol", "--category", help="judol / penipuan / ilegal_lain / tidak_yakin"),
     evidence_json: Optional[Path] = typer.Option(None, "--evidence-json", help="Optional pre-collected evidence.json"),
     screenshots: bool = typer.Option(False, "--screenshots/--no-screenshots", help="Capture passive 1440x900 Playwright screenshots"),
 ) -> None:
     """Collect passive public evidence and build 2-pass synchronized dossier.pdf + claims.json."""
+    team_val, contact_val = _resolve_team_contact(team, contact)
     out_dir.mkdir(parents=True, exist_ok=True)
     if evidence_json is not None and evidence_json.is_file():
         bundle = _load_evidence_json(evidence_json)
     else:
         bundle = collect_passive_evidence(seed_domain, category_claim=category)
+
+    netra_key = os.getenv("NETRA_API_KEY", "").strip() or settings.netra_api_key
+    if netra_key:
+        try:
+            netra = NetraClient(api_key=netra_key)
+            netra_res = netra.extract_verified_evidence(
+                _build_netra_context_blob(bundle),
+                url=bundle.final_url or f"https://{bundle.seed_domain}/",
+                headers=bundle.http_headers,
+                task_type="prepare_dossier",
+            )
+            audit_sum = netra.get_audit_summary()
+            bundle.ai_used = list(audit_sum.get("ai_used") or bundle.ai_used)
+            note = str(audit_sum.get("metode_summary_id") or "")
+            if note and note not in bundle.ai_summary_notes:
+                bundle.ai_summary_notes = (bundle.ai_summary_notes + "\n" + note).strip()
+            if netra_res.get("used_live_api"):
+                console.print(f"[green]Netra AI verified extraction active:[/green] {bundle.ai_used[0]}")
+        except Exception as exc:
+            console.print(f"[yellow]WARN:[/yellow] Netra AI call failed ({exc}); falling back to deterministic local extraction.")
+    else:
+        console.print(
+            "[yellow]INFO:[/yellow] NETRA_API_KEY is unset; using deterministic local extraction. "
+            "Reminder: NETRA_API_KEY is mandatory for final competition submissions."
+        )
 
     if screenshots:
         shot_dir = out_dir / "screenshots"
@@ -79,7 +286,7 @@ def cmd_prepare_dossier(
             bundle.screenshots.append(cap3.to_dict())
 
     ev_path = _save_evidence_json(bundle, out_dir)
-    res = build_dossier(bundle, out_dir, submission_id=submission_id, team=team, contact=contact)
+    res = build_dossier(bundle, out_dir, submission_id=submission_id, team=team_val, contact=contact_val)
     val = validate_submission(Path(res.claims_path), Path(res.pdf_path))
 
     console.print(Panel.fit(
@@ -118,10 +325,11 @@ def cmd_generate_abuse_kit(
     out_dir: Path = typer.Option(..., "--out-dir", help="Submission directory containing evidence.json (or target dir)"),
     seed_domain: str = typer.Option("", "--seed-domain", help="Seed domain if evidence.json does not exist yet"),
     v1_submitted: bool = typer.Option(False, "--v1-submitted/--no-v1-submitted", help="Set true ONLY after v1 baseline is submitted while target is live"),
-    team: str = typer.Option("Tim R303", "--team", help="Reporter team name"),
-    contact: str = typer.Option("ketua@example.com", "--contact", help="Reporter contact email"),
+    team: Optional[str] = typer.Option(None, "--team", help="Reporter team name"),
+    contact: Optional[str] = typer.Option(None, "--contact", help="Reporter contact email"),
 ) -> None:
     """Generate multi-rail abuse takedown drafts with Submit-v1-First timing protection."""
+    team_val, contact_val = _resolve_team_contact(team, contact)
     ev_path = out_dir / "evidence.json"
     if ev_path.is_file():
         bundle = _load_evidence_json(ev_path)
@@ -137,8 +345,8 @@ def cmd_generate_abuse_kit(
         bundle,
         out_dir,
         v1_submitted=v1_submitted,
-        reporter_team=team,
-        reporter_contact=contact,
+        reporter_team=team_val,
+        reporter_contact=contact_val,
     )
     console.print(Panel.fit(
         f"[bold yellow]{SUBMIT_V1_FIRST_ADVISORY}[/bold yellow]\n"
@@ -163,13 +371,14 @@ def cmd_attach_ticket(
     ref_id: str = typer.Option(..., "--ref-id", help="Real ticket or aduan reference ID (never fabricated)"),
     target: str = typer.Option("", "--target", help="Abuse desk / provider name"),
     submission_id: str = typer.Option("SUB-000001", "--submission-id", help="Submission ID"),
-    team: str = typer.Option("Tim R303", "--team", help="Team name"),
-    contact: str = typer.Option("ketua@example.com", "--contact", help="Team leader email"),
+    team: Optional[str] = typer.Option(None, "--team", help="Team name"),
+    contact: Optional[str] = typer.Option(None, "--contact", help="Team leader email"),
     screenshot: str = typer.Option("", "--screenshot", help="Optional confirmation screenshot path"),
     ack_summary: str = typer.Option("", "--ack-summary", help="Optional official abuse desk reply summary (ACT_ACK)"),
     apply_free_update: bool = typer.Option(True, "--apply-free-update/--ledger-only", help="Rebuild dossier via Free Update (max 5)"),
 ) -> None:
     """Attach a real abuse ticket/aduan ref_id and rebuild dossier via 5x Free Update workflow."""
+    team_val, contact_val = _resolve_team_contact(team, contact)
     ev_path = out_dir / "evidence.json"
     if not ev_path.is_file():
         console.print(f"[red]ERROR:[/red] evidence.json not found in {out_dir}")
@@ -196,8 +405,8 @@ def cmd_attach_ticket(
             bundle,
             out_dir,
             submission_id=submission_id,
-            team=team,
-            contact=contact,
+            team=team_val,
+            contact=contact_val,
             existing_claims=existing_codes,
         )
         _save_evidence_json(bundle, out_dir)
