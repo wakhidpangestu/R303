@@ -1307,6 +1307,13 @@ WORKBENCH_HTML = r"""<!DOCTYPE html>
             </span>
             <span class="nav-count">20/batch</span>
           </a>
+          <a class="nav-item" data-view="h303" href="#h303" onclick="switchView('h303', event)">
+            <span class="nav-left">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M12 2l7 4v6c0 5-3.5 9-7 10-3.5-1-7-5-7-10V6l7-4z"/><path d="M9 12l2 2 4-4"/></svg>
+              <span>Hackathon 303</span>
+            </span>
+            <span class="nav-count" id="nav-h303-cnt">0 subs</span>
+          </a>
           <a class="nav-item" data-view="settings" href="#settings" onclick="switchView('settings', event)">
             <span class="nav-left">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.08a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
@@ -1896,6 +1903,99 @@ WORKBENCH_HTML = r"""<!DOCTYPE html>
           </div>
         </section>
 
+        <!-- WORKSPACE 5B: HACKATHON 303 READINESS & CLUSTER SCOREBOARD -->
+        <section class="ws-view" id="view-h303">
+          <div class="panel" style="margin-bottom:14px;">
+            <div class="panel-head">
+              <div>
+                <h2 class="panel-title">Hackathon 303 Readiness &amp; Passive OSINT Matrix</h2>
+                <div class="sec-sub">Status Netra DeepSeek Uncensored, 12 binary Go pasif, kesiapan root eTLD+1 Vault, dan proyeksi skor (Cap 20 x 4 penuh + 0.5x slot 5-60).</div>
+              </div>
+              <button class="btn-xs btn-subtle-emerald" onclick="if (typeof window.loadH303Panel === 'function') window.loadH303Panel();">Refresh H303</button>
+            </div>
+
+            <div class="arsenal-summary-bar" style="grid-template-columns:repeat(5, minmax(0, 1fr));margin-bottom:12px;">
+              <div>
+                <div class="arsenal-metric-lbl">NETRA AI (WAJIB)</div>
+                <div class="arsenal-metric-val" id="h303-kpi-netra"><span class="badge b-slate">CHECKING</span></div>
+              </div>
+              <div>
+                <div class="arsenal-metric-lbl">PASSIVE GO BINARIES</div>
+                <div class="arsenal-metric-val" id="h303-kpi-bins"><span class="badge b-slate">0/12</span></div>
+              </div>
+              <div>
+                <div class="arsenal-metric-lbl">MULTI-CLASS CLUSTERS</div>
+                <div class="arsenal-metric-val" id="h303-kpi-clusters">0</div>
+              </div>
+              <div>
+                <div class="arsenal-metric-lbl">SUBMISSION BUNDLES</div>
+                <div class="arsenal-metric-val" id="h303-kpi-subs">0/0 valid</div>
+              </div>
+              <div>
+                <div class="arsenal-metric-lbl">PROJECTED SCORE</div>
+                <div class="arsenal-metric-val ok-txt" id="h303-kpi-score">0 pts</div>
+              </div>
+            </div>
+
+            <div id="h303-funnel-summary" style="margin-bottom:10px;"></div>
+
+            <div class="insp-label">12 PASSIVE GO OSINT BINARIES</div>
+            <div id="h303-bin-badges" style="display:flex;gap:6px;flex-wrap:wrap;"></div>
+          </div>
+
+          <div class="panel" style="margin-bottom:14px;">
+            <div class="panel-head">
+              <div>
+                <h2 class="panel-title">Top Multi-Class Cluster Scoreboard</h2>
+                <div class="sec-sub">Urutan klaster lintas-kelas sinyal independen (memilih 4 slot penuh 1.0x terlebih dahulu sebelum slot 5-60 berbobot 0.5x).</div>
+              </div>
+              <span class="badge b-slate" id="h303-clusters-source">No cluster manifest yet</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Rank</th>
+                    <th>Cluster ID</th>
+                    <th>Primary seed_domain</th>
+                    <th>Domains</th>
+                    <th>Signal Classes</th>
+                    <th>Proj. Score</th>
+                    <th>Slot Tier</th>
+                  </tr>
+                </thead>
+                <tbody id="h303-clusters-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <h2 class="panel-title">Submission Bundles &amp; Lampiran C Gate</h2>
+                <div class="sec-sub">Validasi otomatis schema claims.json, text-layer PDF &lt;= 25 MB, nol PII korban, dan jumlah tiket abuse resmi (ref_id).</div>
+              </div>
+              <span class="badge b-ice">templates/hackathon303/</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Submission ID</th>
+                    <th>seed_domain</th>
+                    <th>Lampiran C</th>
+                    <th>Score (Cap 20)</th>
+                    <th>Tickets / Free Updates</th>
+                    <th>PDF Size</th>
+                    <th>Highest ACT_*</th>
+                  </tr>
+                </thead>
+                <tbody id="h303-subs-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
         <!-- WORKSPACE 6: SETTINGS & WRITE-UP -->
         <section class="ws-view" id="view-settings">
           <div class="grid-2">
@@ -1998,6 +2098,7 @@ WORKBENCH_HTML = r"""<!DOCTYPE html>
   </div>
 
   <script src="/static/game3d_network.js"></script>
+  <script src="/static/h303_panel.js"></script>
   <script>
     /* ================= CSRF FETCH GUARD ================= */
     const R303_CSRF_TOKEN = '__R303_CSRF_TOKEN__';
@@ -2142,7 +2243,7 @@ WORKBENCH_HTML = r"""<!DOCTYPE html>
     /* ================= NAVIGATION & KPI SHORTCUTS ================= */
     function switchView(viewId, ev) {
       if (ev) ev.preventDefault();
-      const valid = ['overview', 'arsenal', 'vault', 'clusters', 'submit', 'settings'];
+      const valid = ['overview', 'arsenal', 'vault', 'clusters', 'submit', 'h303', 'settings'];
       const target = valid.includes(viewId) ? viewId : 'overview';
       currentView = target;
       if (window.location.hash !== '#' + target) {
@@ -2163,6 +2264,7 @@ WORKBENCH_HTML = r"""<!DOCTYPE html>
         loadNetworkGraph();
       }
       if (target === 'submit') { loadBatchesHistory(); loadAutosubmitStatus(); }
+      if (target === 'h303' && typeof window.loadH303Panel === 'function') { window.loadH303Panel(); }
       if (target === 'settings') { loadSettingsView(); loadWriteupPreview(false); loadArsenalStatus(); }
     }
 

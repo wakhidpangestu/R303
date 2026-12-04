@@ -34,6 +34,7 @@ from reportlab.lib.units import mm
 from reportlab.pdfgen import canvas as rl_canvas
 from reportlab.platypus import (
     Flowable,
+    HRFlowable,
     Image as RLImage,
     PageBreak,
     Paragraph,
@@ -447,6 +448,9 @@ class _NumberedCanvas(rl_canvas.Canvas):
         self.restoreState()
 
 
+NumberedCanvas = _NumberedCanvas
+
+
 def _sanitize_pdf_text(text: Any) -> str:
     """Ensure zero em-dash (\u2014) or en-dash issues and safe XML escaping for ReportLab Paragraphs."""
     s = str(text if text is not None else "")
@@ -638,11 +642,27 @@ def _build_story(
 
     # --- SECTION 1: SAMPUL (Page 1) ---
     story.append(_SectionAnchor("sec_cover"))
-    story.append(Paragraph("HACKATHON 303 | BERANTAS WEB ILEGAL DI INDO", st["kicker"]))
-    story.append(Paragraph("IMPHNEN | didukung AMD dan Netra Runtime", st["kicker"]))
-    story.append(Spacer(1, 3 * mm))
+    banner_tbl = Table(
+        [
+            [Paragraph("HACKATHON 303 | BERANTAS WEB ILEGAL DI INDO", st["kicker"])],
+            [Paragraph("IMPHNEN | didukung AMD dan Netra Runtime", st["kicker"])],
+        ],
+        colWidths=[usable_w],
+    )
+    banner_tbl.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#F8FAFC")),
+        ("LINEABOVE", (0, 0), (-1, 0), 1.4, colors.HexColor("#0F172A")),
+        ("LINEBELOW", (0, -1), (-1, -1), 0.75, colors.HexColor("#94A3B8")),
+        ("TOPPADDING", (0, 0), (-1, 0), 5),
+        ("BOTTOMPADDING", (0, -1), (-1, -1), 5),
+        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+    ]))
+    story.append(banner_tbl)
+    story.append(Spacer(1, 3.5 * mm))
     story.append(Paragraph("Dossier Temuan", st["title"]))
     story.append(Paragraph(_sanitize_pdf_text(bundle.seed_domain), st["subtitle"]))
+    story.append(HRFlowable(width="100%", thickness=0.6, color=colors.HexColor("#CBD5E1"), spaceBefore=0, spaceAfter=4 * mm))
 
     cluster_count = max(1, 1 + len(claims_payload.get("cluster_claim") or []))
     cluster_label = f"{bundle.cluster_id or 'CL-PASSIVE'} ({cluster_count} domain terverifikasi)"
@@ -656,7 +676,7 @@ def _build_story(
         [Paragraph("<b>Waktu temuan</b>", st["cell"]), Paragraph(_sanitize_pdf_text(format_wib_human(bundle.found_at)), st["cell"])],
         [Paragraph("<b>Waktu submit</b>", st["cell"]), Paragraph(_sanitize_pdf_text(format_wib_human(submit_time_wib)), st["cell"])],
         [Paragraph("<b>Klaster</b>", st["cell"]), Paragraph(_sanitize_pdf_text(cluster_label), st["cell"])],
-        [Paragraph("<b>Klasifikasi data</b>", st["cell"]), Paragraph("Publik (hanya instrumen /deposit publik, nol PII korban)", st["cell"])],
+        [Paragraph("<b>Klasifikasi data</b>", st["cell"]), Paragraph("Publik (tidak ada data pribadi di luar nama pemilik rekening halaman /deposit)", st["cell"])],
     ]
     story.append(_swiss_table(meta_rows, [42 * mm, usable_w - 42 * mm], has_header=False))
     story.append(Spacer(1, 4 * mm))
@@ -1265,7 +1285,13 @@ def build_dossier(
         ref_id = str(act.get("ref_id") or "").strip()
         rail = str(act.get("rail") or "").lower()
         code = "ACT_ADUAN" if "komdigi" in rail or "trustpositif" in rail else "ACT_TICKET"
-        if ref_id and code not in seen_codes:
+        if not ref_id:
+            continue
+        existing_act = next((x for x in claims_list if x["item_code"] == code), None)
+        if existing_act is not None:
+            if not str(existing_act.get("ref_id") or "").strip():
+                existing_act["ref_id"] = ref_id
+        else:
             seen_codes.add(code)
             claims_list.append({"item_code": code, "evidence_page": 9, "ref_id": ref_id})
 
@@ -1575,3 +1601,122 @@ def validate_submission(
         warnings=list(dict.fromkeys(warnings)),
         score=score,
     )
+
+
+# --------------------------------------------------------------------------- Official Template Helpers
+
+TEMPLATES_DIR = Path(__file__).resolve().parent.parent.parent / "templates" / "hackathon303"
+
+
+def get_templates_dir() -> Path:
+    """Return path to official Hackathon 303 templates directory."""
+    return TEMPLATES_DIR
+
+
+def load_official_template(filename: str) -> str:
+    """Safely load one official template file from `templates/hackathon303/` without path traversal."""
+    clean_name = Path(str(filename or "")).name
+    if not clean_name or clean_name != str(filename):
+        raise ValueError(f"Invalid template filename: {filename!r}")
+    target = (TEMPLATES_DIR / clean_name).resolve()
+    base = TEMPLATES_DIR.resolve()
+    if target.parent != base or not target.is_file():
+        raise FileNotFoundError(f"Official template not found: {clean_name}")
+    return _sanitize_plain(target.read_text(encoding="utf-8"))
+
+
+def render_claims_template(
+    seed_domain: str,
+    *,
+    submission_id: str = "SUB-000001",
+    team: str = "Tim R303",
+    contact: str = "ketua@example.com",
+    category_claim: str = "judol",
+    found_at: str | None = None,
+    cluster_claim: list[str] | None = None,
+    claims: list[dict[str, Any]] | None = None,
+    tools_used: list[str] | None = None,
+) -> dict[str, Any]:
+    """Instantiate a Lampiran B compliant claims payload from `claims.template.json`."""
+    raw = json.loads(load_official_template("claims.template.json"))
+    norm = canonicalize_url(seed_domain)
+    clean_seed = norm.host if norm else str(seed_domain).strip().lower()
+    raw["submission_id"] = _sanitize_plain(submission_id)
+    raw["team"] = _sanitize_plain(team)
+    raw["seed_domain"] = clean_seed
+    raw["category_claim"] = category_claim if category_claim in VALID_CATEGORIES else "tidak_yakin"
+    raw["found_at"] = found_at or now_wib_iso()
+    if claims is not None:
+        raw["claims"] = list(claims)
+    if cluster_claim is not None:
+        raw["cluster_claim"] = [str(d).strip().lower() for d in cluster_claim if str(d).strip()]
+    if tools_used is not None:
+        raw["tools_used"] = [str(t) for t in tools_used]
+    raw["ai_used"] = ["deepseek/deepseek-v4.1-flash:uncensored via api.netra.sh"]
+    raw["contact"] = _sanitize_plain(contact)
+    return raw
+
+
+def render_dossier_markdown_from_bundle(
+    bundle: EvidenceBundle,
+    claims_payload: dict[str, Any],
+    score: ScoreBreakdown | None = None,
+    *,
+    submit_time_wib: str | None = None,
+) -> str:
+    """Render a clean Lampiran D Markdown summary matching `dossier_template.md` with zero em-dash."""
+    calc = score or calculate_submission_score(claims_payload.get("claims") or [])
+    sub_id = _sanitize_plain(claims_payload.get("submission_id") or "SUB-000001")
+    team = _sanitize_plain(claims_payload.get("team") or "Tim R303")
+    contact = _sanitize_plain(claims_payload.get("contact") or "ketua@example.com")
+    submit_ts = format_wib_human(submit_time_wib or now_wib_iso())
+    found_ts = format_wib_human(str(claims_payload.get("found_at") or bundle.found_at))
+    cluster_members = claims_payload.get("cluster_claim") or []
+
+    lines: list[str] = [
+        "# HACKATHON 303 | BERANTAS WEB ILEGAL DI INDO",
+        "**IMPHNEN | didukung AMD dan Netra Runtime**",
+        "",
+        f"# Dossier Temuan: `{_sanitize_plain(bundle.seed_domain)}`",
+        "",
+        "| Field | Nilai |",
+        "| :--- | :--- |",
+        f"| **Submission ID** | `{sub_id}` |",
+        f"| **Tim** | {team} |",
+        f"| **Seed domain** | `{_sanitize_plain(bundle.seed_domain)}` |",
+        f"| **Kategori** | `{_sanitize_plain(bundle.category_claim)}` |",
+        f"| **Waktu temuan** | {found_ts} |",
+        f"| **Waktu submit** | {submit_ts} |",
+        f"| **Klaster** | `{_sanitize_plain(bundle.cluster_id or 'CL-PASSIVE')}` ({len(cluster_members) + 1} domain) |",
+        "| **Klasifikasi data** | Publik (tidak ada PII korban; hanya instrumen /deposit publik) |",
+        "",
+        "## Klaim Item dan Poin",
+        "",
+        "| `item_code` | Kelas | Poin | Halaman Bukti |",
+        "| :--- | :--- | ---: | :--- |",
+    ]
+    score_map = {r.item_code: r for r in calc.items}
+    for c in claims_payload.get("claims") or []:
+        code = str(c.get("item_code") or "")
+        spec = ITEM_CATALOG.get(code)
+        sr = score_map.get(code)
+        pts = sr.effective_points if sr else (spec.points if spec else 0)
+        cls = spec.verification_class if spec else "-"
+        pg = int(c.get("evidence_page") or 1)
+        lines.append(f"| `{code}` | {cls} | {pts} | Hal. {pg} |")
+    lines.extend([
+        f"| **Total (setelah cap 20)** | | **{calc.capped_total}** | (raw: {calc.raw_total}) |",
+        "",
+        "## 1. Blok `claims.json`",
+        "",
+        "```json",
+        _wrap_json_lines(claims_payload),
+        "```",
+        "",
+        "## 10. Penutup & Kontak",
+        "",
+        f"- **AI Wajib:** {', '.join(claims_payload.get('ai_used') or ['deepseek/deepseek-v4.1-flash:uncensored via api.netra.sh'])}",
+        f"- **Kontak Tim:** {team} | {contact}",
+        "",
+    ])
+    return _sanitize_plain("\n".join(lines))
