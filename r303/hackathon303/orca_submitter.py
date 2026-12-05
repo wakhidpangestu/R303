@@ -53,7 +53,7 @@ DEFAULT_PORTAL_SUBMIT_URL = "https://imphnen.dev/hackaton-anti-judol/submit"
 DEFAULT_COOLDOWN_SEC = 310
 DEFAULT_MAX_PREVIEW_POLLS = 45
 DEFAULT_PREVIEW_POLL_SEC = 1.0
-DEFAULT_POST_SUBMIT_CONFIRM_POLLS = 15
+DEFAULT_POST_SUBMIT_CONFIRM_POLLS = 45
 MAX_FULL_WEIGHT_SUBMISSIONS = 60
 MAX_FREE_UPDATES_PER_SUBMISSION = MAX_FREE_UPDATES
 MAX_FOUND_AT_AGE_HOURS = 24
@@ -922,6 +922,12 @@ _POST_SUBMIT_ACCEPTED_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bkirim\s+submission\s+lain\b", re.IGNORECASE), "kirim_submission_lain"),
     (re.compile(r"\b(?:berhasil\s+dikirim|submission\s+berhasil|terima\s+kasih[^\n]{0,40}submission)\b", re.IGNORECASE), "berhasil_dikirim"),
 )
+_POST_SUBMIT_UPLOADING_RE = re.compile(
+    r"(?:\bmengunggah\s+dossier\b|\bmengunggah\b[^\n]{0,40}\b(?:pdf|file|claims)\b|\bprogressbar\b|"
+    r"\bsedang\s+(?:mengunggah|mengirim|memvalidasi)\b|\blagi\s+(?:mengunggah|mengirim|mengecek)\b)",
+    re.IGNORECASE,
+)
+_TEAM_SECTION_BREAK_RE = re.compile(r"^(?:-\s*)?(?:region|heading|alert|button)\b", re.IGNORECASE)
 
 
 def _extract_team_submission_count(snapshot_text: str) -> int | None:
@@ -939,10 +945,11 @@ def _extract_team_submission_count(snapshot_text: str) -> int | None:
 
 
 def _split_team_submission_section(snapshot_text: str) -> tuple[list[str], list[str]]:
-    """Split snapshot lines into (non_team_lines, team_section_lines) using region indentation."""
+    """Split snapshot lines into (non_team_lines, team_section_lines) using region/heading indentation."""
     non_team: list[str] = []
     team_section: list[str] = []
     in_team = False
+    header_is_region = False
     base_indent = 0
 
     for raw_ln in snapshot_text.splitlines():
@@ -956,10 +963,14 @@ def _split_team_submission_section(snapshot_text: str) -> tuple[list[str], list[
             if indent > base_indent:
                 team_section.append(clean_ln)
                 continue
+            if not header_is_region and indent == base_indent and not _TEAM_SECTION_BREAK_RE.search(clean_ln):
+                team_section.append(clean_ln)
+                continue
             in_team = False
 
         if _TEAM_SUBMISSION_HEADER_RE.search(clean_ln):
             in_team = True
+            header_is_region = bool(re.match(r"^(?:-\s*)?region\b", clean_ln, re.IGNORECASE))
             base_indent = indent
             team_section.append(clean_ln)
             continue
@@ -1037,6 +1048,11 @@ def detect_post_submit_confirmation(
                     "matched_line": clean_ln[:240],
                     "reason": clean_ln[:240],
                 }
+
+    # 1b. While dossier upload / validation progressbar is still active, keep polling (never return early).
+    for clean_ln in lines:
+        if _POST_SUBMIT_UPLOADING_RE.search(clean_ln):
+            return None
 
     # 2. Check explicit post-submit acceptance signals outside the pre-existing 'Submission tim' summary region.
     non_team_lines, team_lines = _split_team_submission_section(snapshot_text)
@@ -2828,21 +2844,34 @@ class OrcaQueueSubmitter:
                                 post_submit_snap = full_post_snap
                     if post_submit_confirmation is not None:
                         break
-                if post_submit_confirmation is None:
-                    warnings.append(
-                        "Post-submit portal confirmation text was not detected within polling window; "
-                        "verify acceptance in receipt_screenshot."
-                    )
 
-            if post_submit_confirmation is not None and (
-                post_submit_confirmation.get("retryable_error")
-                or post_submit_confirmation.get("confirmed") is False
+            # Strict post-submit confirmation gate: NEVER call move_to_submitted() or increment
+            # submitted_count unless portal acceptance is strictly confirmed=True.
+            if (
+                post_submit_confirmation is None
+                or post_submit_confirmation.get("retryable_error")
+                or post_submit_confirmation.get("confirmed") is not True
             ):
-                err_reason = str(
-                    post_submit_confirmation.get("reason")
-                    or post_submit_confirmation.get("matched_line")
-                    or "Portal reported transient submission error; bundle kept in queue for retry."
-                )
+                if post_submit_confirmation is None:
+                    err_reason = (
+                        f"Post-submit portal confirmation was not detected after "
+                        f"{self.post_submit_confirm_polls} polls; bundle kept in queue for retry."
+                    )
+                    portal_err_payload: dict[str, Any] = {
+                        "confirmed": False,
+                        "retryable_error": True,
+                        "source": "post_submit_timeout",
+                        "signal": "confirmation_timeout",
+                        "polls": self.post_submit_confirm_polls,
+                        "reason": err_reason,
+                    }
+                else:
+                    err_reason = str(
+                        post_submit_confirmation.get("reason")
+                        or post_submit_confirmation.get("matched_line")
+                        or "Portal reported transient submission error; bundle kept in queue for retry."
+                    )
+                    portal_err_payload = post_submit_confirmation
                 warnings.append(f"Transient portal submit error (bundle kept in queue): {err_reason}")
                 return {
                     "ok": False,
@@ -2858,7 +2887,7 @@ class OrcaQueueSubmitter:
                     "page_id": str(page_id),
                     "error": err_reason,
                     "reason": err_reason,
-                    "portal_error": post_submit_confirmation,
+                    "portal_error": portal_err_payload,
                     "warnings": warnings,
                 }
 

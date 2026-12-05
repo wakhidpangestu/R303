@@ -25,6 +25,7 @@ from r303.hackathon303.orca_submitter import (
     DEFAULT_COOLDOWN_SEC,
     DEFAULT_MAX_PREVIEW_POLLS,
     DEFAULT_PORTAL_SUBMIT_URL,
+    DEFAULT_POST_SUBMIT_CONFIRM_POLLS,
     DEFAULT_PREVIEW_POLL_SEC,
     MAX_FREE_UPDATES_PER_SUBMISSION,
     DuplicateSubmissionError,
@@ -2063,6 +2064,195 @@ def test_run_daemon_recovers_after_502_transient_error_and_submits(tmp_path: Pat
     assert summary2["history"][0]["retryable"] is True
     assert summary2["history"][1]["status"] == "submitted"
     assert summary2["submitted_v1"] == 1
+
+
+LIVE_UPLOADING_DOSSIER_PROGRESSBAR_SNAPSHOT = """
+page: 819b4074-ac49-4c85-88ae-810fa6d8d247
+Submit: 1 seed domain, claims.json, dan PDF dossier - https://imphnen.dev/hackaton-anti-judol/submit
+- progressbar "Mengunggah dossier.pdf: 100%" [ref=e1190]
+- StaticText "Mengunggah dossier.pdf: 100%"
+- region "Submission tim: 2, skor sementara 36" [ref=e911]
+  - heading "Submission tim: 2, skor sementara 36" [level=2, ref=e912]
+  - link "bioterres.com" [ref=e913]
+  - link "okebet99apk.com" [ref=e914]
+"""
+
+LIVE_TEAM_COUNT_TWO_PREVIEW_SNAPSHOT = """
+page: 819b4074-ac49-4c85-88ae-810fa6d8d247
+Submit: 1 seed domain, claims.json, dan PDF dossier - https://imphnen.dev/hackaton-anti-judol/submit
+- button "Ganti claims.json" [ref=e1061]
+- button "Ganti dossier.pdf" [ref=e1073]
+- region "Submission baru: hickoryridgegrill.com, 10 item, perkiraan 18 poin sementara" [ref=e1080]
+- button "Kirim submission baru" [ref=e1086]
+- region "Submission tim: 2, skor sementara 36" [ref=e911]
+  - heading "Submission tim: 2, skor sementara 36" [level=2, ref=e912]
+  - link "bioterres.com" [ref=e913]
+  - link "okebet99apk.com" [ref=e914]
+"""
+
+LIVE_TEAM_COUNT_THREE_SUMMARY_SNAPSHOT = """
+page: 819b4074-ac49-4c85-88ae-810fa6d8d247
+Submit: 1 seed domain, claims.json, dan PDF dossier - https://imphnen.dev/hackaton-anti-judol/submit
+- region "Submission tim: 3, skor sementara 54" [ref=e1211]
+  - heading "Submission tim: 3, skor sementara 54" [level=2, ref=e1212]
+  - link "bioterres.com" [ref=e1213]
+  - link "okebet99apk.com" [ref=e1214]
+"""
+
+
+def test_strict_post_submit_confirmation_timeout_keeps_pending_and_count_increment_confirms(tmp_path: Path) -> None:
+    assert DEFAULT_POST_SUBMIT_CONFIRM_POLLS == 45
+
+    # 1. Uploading dossier.pdf / progressbar must return None so polling continues and never confirms early
+    assert (
+        detect_post_submit_confirmation(
+            LIVE_UPLOADING_DOSSIER_PROGRESSBAR_SNAPSHOT,
+            seed_domain="hickoryridgegrill.com",
+            prev_submission_count=2,
+        )
+        is None
+    )
+    assert (
+        detect_post_submit_confirmation(
+            '- progressbar [ref=e900]\n- StaticText "Skor sementara: 36"',
+            seed_domain="hickoryridgegrill.com",
+            prev_submission_count=2,
+        )
+        is None
+    )
+
+    outbox = tmp_path / "h303_outbox"
+    profile_path = tmp_path / "h303_submit_profile.json"
+    state_path = tmp_path / "h303_autopilot_state.json"
+
+    b = _make_valid_bundle(
+        tmp_path / "src",
+        seed_domain="hickoryridgegrill.com",
+        submission_id="SUB-000003",
+        cluster_id="CL-HICKORY-3",
+    )
+    enq = enqueue_bundle(b, outbox_root=outbox, mode="v1")
+    pending_bundle_dir = Path(enq["path"])
+
+    rec_insp = _MockOrcaRecorder(snapshot_text=LIVE_UNLOCKED_RADIO_DUAL_UPLOAD_SNAPSHOT)
+    inspect_submit_form(
+        OrcaBrowserDriver(orca_bin="orca", runner=rec_insp),
+        "819b4074-ac49-4c85-88ae-810fa6d8d247",
+        profile_path=profile_path,
+    )
+
+    # 2. If post_submit_confirmation remains None after all polls (e.g. stuck uploading / unconfirmed),
+    #    submit_next MUST return transient_submit_error (retryable=True) and keep bundle in pending/!
+    timeout_interactive = [
+        LIVE_UNLOCKED_RADIO_DUAL_UPLOAD_SNAPSHOT,
+        LIVE_TEAM_COUNT_TWO_PREVIEW_SNAPSHOT,
+        LIVE_UPLOADING_DOSSIER_PROGRESSBAR_SNAPSHOT,
+        LIVE_UPLOADING_DOSSIER_PROGRESSBAR_SNAPSHOT,
+        LIVE_UPLOADING_DOSSIER_PROGRESSBAR_SNAPSHOT,
+    ]
+    timeout_sleeps: list[float] = []
+
+    def _runner_timeout(cmd: list[str]) -> tuple[int, str, str]:
+        if cmd[1] == "snapshot":
+            if "--interactive" in cmd:
+                return 0, timeout_interactive.pop(0) if timeout_interactive else LIVE_UPLOADING_DOSSIER_PROGRESSBAR_SNAPSHOT, ""
+            return 0, LIVE_TEAM_COUNT_TWO_PREVIEW_SNAPSHOT, ""
+        if cmd[1] == "click":
+            return 0, json.dumps({"id": "rpc-click-3", "ok": True, "result": {"clicked": True}}), ""
+        return 0, json.dumps({"ok": True}), ""
+
+    timeout_submitter = OrcaQueueSubmitter(
+        OrcaBrowserDriver(orca_bin="orca", runner=_runner_timeout),
+        clock_fn=lambda: 1_800_000_000.0,
+        sleep_fn=lambda s: timeout_sleeps.append(s),
+        live_check_fn=lambda d: (True, f"LIVE_200:{d}"),
+        post_submit_confirm_polls=3,
+    )
+    res_timeout = timeout_submitter.submit_next(
+        "819b4074-ac49-4c85-88ae-810fa6d8d247",
+        outbox_root=outbox,
+        profile_path=profile_path,
+        state_path=state_path,
+        dry_run=False,
+    )
+    assert res_timeout["ok"] is False
+    assert res_timeout["status"] == "transient_submit_error"
+    assert res_timeout["retryable"] is True
+    assert res_timeout["clicked_submit"] is True
+    assert res_timeout["confirmed"] is False
+    assert res_timeout["portal_error"]["signal"] == "confirmation_timeout"
+    assert timeout_sleeps == [1.0, 1.0]
+
+    # Bundle MUST remain untouched in pending/, NOT moved to submitted/ or failed/, state NOT incremented
+    q_after_timeout = list_queue(outbox)
+    assert len(q_after_timeout["pending"]) == 1
+    assert q_after_timeout["pending"][0]["seed_domain"] == "hickoryridgegrill.com"
+    assert len(q_after_timeout["submitted"]) == 0
+    assert len(q_after_timeout["failed"]) == 0
+    assert pending_bundle_dir.is_dir()
+    assert not (pending_bundle_dir / "receipt.json").exists()
+    st_after_timeout = AutopilotState(state_path)
+    assert int(st_after_timeout.data.get("submitted_count") or 0) == 0
+    assert st_after_timeout.data.get("last_submit_epoch") is None
+    assert "hickoryridgegrill.com" not in (st_after_timeout.data.get("orca_submitted_domains") or [])
+
+    # 3. Retry succeeds when "Submission tim: 2" -> "Submission tim: 3" after 2 uploading progressbar polls
+    inc_interactive = [
+        LIVE_UNLOCKED_RADIO_DUAL_UPLOAD_SNAPSHOT,
+        LIVE_TEAM_COUNT_TWO_PREVIEW_SNAPSHOT,  # pre-submit preview parses prev_submission_count=2
+        LIVE_UPLOADING_DOSSIER_PROGRESSBAR_SNAPSHOT,  # post-click poll 0: uploading progressbar -> keep polling
+        LIVE_UPLOADING_DOSSIER_PROGRESSBAR_SNAPSHOT,  # post-click poll 1: still uploading -> keep polling
+        LIVE_TEAM_COUNT_THREE_SUMMARY_SNAPSHOT,  # post-click poll 2: Submission tim: 2 -> 3 confirms!
+    ]
+    inc_full = [
+        LIVE_TEAM_COUNT_TWO_PREVIEW_SNAPSHOT,  # pre-submit full check
+        LIVE_UPLOADING_DOSSIER_PROGRESSBAR_SNAPSHOT,  # post-click poll 0 full
+        LIVE_UPLOADING_DOSSIER_PROGRESSBAR_SNAPSHOT,  # post-click poll 1 full
+    ]
+    inc_sleeps: list[float] = []
+
+    def _runner_count_inc(cmd: list[str]) -> tuple[int, str, str]:
+        if cmd[1] == "snapshot":
+            if "--interactive" in cmd:
+                return 0, inc_interactive.pop(0) if inc_interactive else LIVE_TEAM_COUNT_THREE_SUMMARY_SNAPSHOT, ""
+            return 0, inc_full.pop(0) if inc_full else LIVE_TEAM_COUNT_THREE_SUMMARY_SNAPSHOT, ""
+        if cmd[1] == "click":
+            return 0, json.dumps({"id": "rpc-click-4", "ok": True, "result": {"clicked": True}}), ""
+        if cmd[1] == "screenshot":
+            return 0, "", ""
+        return 0, json.dumps({"ok": True}), ""
+
+    inc_submitter = OrcaQueueSubmitter(
+        OrcaBrowserDriver(orca_bin="orca", runner=_runner_count_inc),
+        clock_fn=lambda: 1_800_000_010.0,
+        sleep_fn=lambda s: inc_sleeps.append(s),
+        live_check_fn=lambda d: (True, f"LIVE_200:{d}"),
+        post_submit_confirm_polls=5,
+    )
+    res_inc = inc_submitter.submit_next(
+        "819b4074-ac49-4c85-88ae-810fa6d8d247",
+        outbox_root=outbox,
+        profile_path=profile_path,
+        state_path=state_path,
+        dry_run=False,
+    )
+    assert res_inc["ok"] is True
+    assert res_inc["status"] == "submitted"
+    assert res_inc["confirmed"] is True
+    assert res_inc["confirmation"]["signal"] == "team_submission_count_increased"
+    assert res_inc["confirmation"]["prev_submission_count"] == 2
+    assert res_inc["confirmation"]["submission_count"] == 3
+    assert inc_sleeps == [1.0, 1.0]
+
+    q_final = list_queue(outbox)
+    assert len(q_final["pending"]) == 0
+    assert len(q_final["submitted"]) == 1
+    receipt = json.loads(Path(res_inc["receipt_path"]).read_text(encoding="utf-8"))
+    assert receipt["confirmed"] is True
+    assert receipt["confirmation"]["signal"] == "team_submission_count_increased"
+    st_final = AutopilotState(state_path)
+    assert int(st_final.data.get("submitted_count") or 0) == 1
+    assert "hickoryridgegrill.com" in (st_final.data.get("orca_submitted_domains") or [])
 
 
 
