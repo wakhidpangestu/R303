@@ -162,6 +162,9 @@ def _check_netra_ai_used(claims_obj: dict[str, Any]) -> tuple[bool, str]:
     return True, "OK"
 
 
+_HTML_TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+
+
 def check_seed_domain_live(
     seed_domain: str,
     *,
@@ -202,7 +205,15 @@ def check_seed_domain_live(
             body = (resp.text or "")[:120_000]
             if len(body.strip()) < 100:
                 return False, "EMPTY_OR_THIN_BODY"
-            blocked, reason = detect_block_or_parked(body, str(resp.url))
+            m_title = _HTML_TITLE_RE.search(body[:8192])
+            page_title = re.sub(r"\s+", " ", m_title.group(1)).strip() if m_title else ""
+            block_result = detect_block_or_parked(title=page_title, body=body, final_url=str(resp.url))
+            if isinstance(block_result, tuple):
+                blocked = bool(block_result[0]) if len(block_result) >= 1 else False
+                reason = str(block_result[1]) if len(block_result) >= 2 and block_result[1] else "blocked"
+            else:
+                blocked = bool(block_result)
+                reason = str(block_result) if block_result else ""
             if blocked:
                 return False, f"PARKED_OR_BLOCKED:{reason}"
             return True, f"LIVE_200:{resp.url}"

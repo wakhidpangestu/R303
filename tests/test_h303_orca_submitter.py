@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi.testclient import TestClient
+import httpx
 from PIL import Image
 import pytest
 from typer.testing import CliRunner
@@ -31,6 +32,7 @@ from r303.hackathon303.orca_submitter import (
     OutboxQueue,
     OutboxValidationError,
     UpdateCapExceededError,
+    check_seed_domain_live,
     detect_portal_blocker,
     detect_portal_cooldown,
     detect_preview_ignored_items,
@@ -1069,3 +1071,63 @@ def test_live_unlocked_dual_upload_radio_controls_mapping_and_mode_switch(tmp_pa
     assert len(upload_cmds) == 2
     assert any("--element" in c and "@e22" in c for c in upload_cmds)
     assert any("--element" in c and "@e23" in c for c in upload_cmds)
+
+
+def test_check_seed_domain_live_handles_str_none_and_tuple_detect_block_or_parked(monkeypatch: Any) -> None:
+    import r303.hackathon303.orca_submitter as orca_sub_mod
+
+    html_ok = (
+        "<html><head><title>Okebet99 Slot Resmi</title></head>"
+        "<body><h1>Daftar Slot Gacor Maxwin</h1>" + ("<p>Live active content payload.</p>" * 8) + "</body></html>"
+    )
+    html_parked = (
+        "<html><head><title>Domain For Sale - SedoParking</title></head>"
+        "<body><p>Buy this domain today via Sedo domain parking marketplace.</p>" + ("<p>Info.</p>" * 12) + "</body></html>"
+    )
+
+    def _make_client(body_html: str) -> httpx.Client:
+        transport = httpx.MockTransport(
+            lambda req: httpx.Response(200, text=body_html, request=req)
+        )
+        return httpx.Client(transport=transport)
+
+    # 1. Real detect_block_or_parked -> None (live non-parked site) and -> reason str (parked site)
+    with _make_client(html_ok) as c_ok:
+        ok, msg = check_seed_domain_live("okebet99apk.com", resolve_dns=False, client=c_ok)
+    assert ok is True
+    assert msg == "LIVE_200:https://okebet99apk.com/"
+
+    with _make_client(html_parked) as c_parked:
+        ok_p, msg_p = check_seed_domain_live("okebet99apk.com", resolve_dns=False, client=c_parked)
+    assert ok_p is False
+    assert msg_p.startswith("PARKED_OR_BLOCKED:")
+
+    # 2. Explicit monkeypatch returning None -> live
+    seen_kwargs: list[dict[str, Any]] = []
+
+    def _mock_none(*args: Any, **kwargs: Any) -> None:
+        seen_kwargs.append(dict(kwargs))
+        return None
+
+    monkeypatch.setattr(orca_sub_mod, "detect_block_or_parked", _mock_none)
+    with _make_client(html_ok) as c_none:
+        ok2, msg2 = check_seed_domain_live("okebet99apk.com", resolve_dns=False, client=c_none)
+    assert ok2 is True
+    assert msg2 == "LIVE_200:https://okebet99apk.com/"
+    assert seen_kwargs and seen_kwargs[0]["title"] == "Okebet99 Slot Resmi"
+    assert seen_kwargs[0]["final_url"] == "https://okebet99apk.com/"
+
+    # 3. Explicit monkeypatch returning "parked_reason" -> blocked
+    monkeypatch.setattr(orca_sub_mod, "detect_block_or_parked", lambda *a, **kw: "parked_reason")
+    with _make_client(html_ok) as c_reason:
+        ok3, msg3 = check_seed_domain_live("okebet99apk.com", resolve_dns=False, client=c_reason)
+    assert ok3 is False
+    assert msg3 == "PARKED_OR_BLOCKED:parked_reason"
+
+    # 4. Defensive tuple return compatibility -> blocked
+    monkeypatch.setattr(orca_sub_mod, "detect_block_or_parked", lambda *a, **kw: (True, "tuple_parked"))
+    with _make_client(html_ok) as c_tup:
+        ok4, msg4 = check_seed_domain_live("okebet99apk.com", resolve_dns=False, client=c_tup)
+    assert ok4 is False
+    assert msg4 == "PARKED_OR_BLOCKED:tuple_parked"
+
