@@ -42,6 +42,14 @@ from r303.hackathon303.dossier_builder import (
     calculate_submission_score,
     validate_submission,
 )
+from r303.hackathon303.netra_client import (
+    DEFAULT_NETRA_RPM,
+    NETRA_ENDPOINT,
+    NETRA_MODEL,
+    NetraClient,
+    TokenBucketRateLimiter,
+)
+from r303.deepseek_chat_ui import DEEPSEEK_CHAT_HTML
 from r303.db import VaultDB
 from r303.engines.feed_harvester import run_feed_harvester
 from r303.engines.goldmine_pivots import run_goldmine_pivots
@@ -112,6 +120,24 @@ class AutosubmitStartRequest(BaseModel):
     note_field: str = ""
     cookie: str = ""
     referer: str = ""
+
+
+class DeepSeekChatMessage(BaseModel):
+    role: str
+    content: str
+
+
+class DeepSeekChatRequest(BaseModel):
+    messages: list[DeepSeekChatMessage]
+    with_context: bool = True
+    temperature: float = 0.3
+    max_tokens: int = 2048
+
+
+_DEEPSEEK_CHAT_ALLOWED_ROLES = frozenset({"user", "assistant"})
+_DEEPSEEK_CHAT_MAX_MESSAGES = 50
+_DEEPSEEK_CHAT_MAX_MSG_CHARS = 16000
+_DEEPSEEK_CHAT_MAX_TOTAL_CHARS = 64000
 
 
 _LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "testserver"})
@@ -789,6 +815,7 @@ def create_app(db: VaultDB | None = None) -> FastAPI:
     app = FastAPI(title="R303 OS // v3.2 Workbench", version="3.2.0", lifespan=_lifespan)
     app.state.csrf_token = csrf_token
     hub = _LiveBroadcastHub(vault)
+    netra_chat_limiter = TokenBucketRateLimiter(rpm=DEFAULT_NETRA_RPM)
     static_dir = Path(__file__).resolve().parent / "static"
     static_dir.mkdir(parents=True, exist_ok=True)
     app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
@@ -821,6 +848,18 @@ def create_app(db: VaultDB | None = None) -> FastAPI:
     @app.get("/", response_class=HTMLResponse)
     def index() -> str:
         return WORKBENCH_HTML.replace("__R303_CSRF_TOKEN__", csrf_token)
+
+    @app.get("/deepseek-chat", response_class=HTMLResponse)
+    def deepseek_chat_page() -> str:
+        netra_configured = bool(os.environ.get("NETRA_API_KEY", "").strip())
+        key_status = "SET" if netra_configured else "UNSET"
+        key_class = "status-set" if netra_configured else "status-unset"
+        return (
+            DEEPSEEK_CHAT_HTML
+            .replace("__R303_CSRF_TOKEN__", csrf_token)
+            .replace("__NETRA_KEY_STATUS__", key_status)
+            .replace("__NETRA_KEY_CLASS__", key_class)
+        )
 
     @app.get("/favicon.ico")
     def favicon() -> Response:
@@ -1637,6 +1676,83 @@ def create_app(db: VaultDB | None = None) -> FastAPI:
             "submitted_count": int(ap.get("submitted_count") or counts["submitted"]),
             "last_submit_at": str(ap.get("last_submit_at") or ""),
             "queue": q,
+        }
+
+    @app.post("/api/h303/deepseek-chat")
+    async def api_h303_deepseek_chat(req: DeepSeekChatRequest) -> dict[str, Any]:
+        if not req.messages:
+            raise HTTPException(status_code=400, detail="messages must be a non-empty list")
+        if len(req.messages) > _DEEPSEEK_CHAT_MAX_MESSAGES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"messages exceeds maximum length of {_DEEPSEEK_CHAT_MAX_MESSAGES} turns",
+            )
+        if not (0.0 <= float(req.temperature) <= 2.0):
+            raise HTTPException(status_code=400, detail="temperature must be between 0.0 and 2.0")
+        if not (1 <= int(req.max_tokens) <= 8192):
+            raise HTTPException(status_code=400, detail="max_tokens must be between 1 and 8192")
+
+        clean_messages: list[dict[str, str]] = []
+        total_chars = 0
+        for idx, msg in enumerate(req.messages):
+            role = (msg.role or "").strip().lower()
+            if role not in _DEEPSEEK_CHAT_ALLOWED_ROLES:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Invalid role at messages[{idx}]: only 'user' and 'assistant' are allowed",
+                )
+            content = (msg.content or "").strip()
+            if not content:
+                raise HTTPException(status_code=400, detail=f"Empty content at messages[{idx}]")
+            if len(content) > _DEEPSEEK_CHAT_MAX_MSG_CHARS:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Message at messages[{idx}] exceeds {_DEEPSEEK_CHAT_MAX_MSG_CHARS} characters",
+                )
+            total_chars += len(content)
+            if total_chars > _DEEPSEEK_CHAT_MAX_TOTAL_CHARS:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Total conversation exceeds {_DEEPSEEK_CHAT_MAX_TOTAL_CHARS} characters",
+                )
+            clean_messages.append({"role": role, "content": content})
+
+        env_key = os.environ.get("NETRA_API_KEY", "").strip()
+        client = NetraClient(timeout_sec=60.0, rate_limiter=netra_chat_limiter)
+
+        try:
+            res = await asyncio.to_thread(
+                client.chat_messages,
+                clean_messages,
+                with_context=bool(req.with_context),
+                temperature=float(req.temperature),
+                max_tokens=int(req.max_tokens),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            err_msg = str(exc)
+            if env_key and env_key in err_msg:
+                err_msg = err_msg.replace(env_key, "[REDACTED]")
+            raise HTTPException(status_code=502, detail=f"Netra API request failed: {err_msg}") from exc
+
+        if not res.get("ok"):
+            raise HTTPException(
+                status_code=503,
+                detail=str(res.get("reply") or "NETRA_API_KEY is not configured on the server"),
+            )
+
+        usage = res.get("usage") or {}
+        return {
+            "ok": True,
+            "model": str(res.get("model") or NETRA_MODEL),
+            "endpoint": str(res.get("endpoint") or f"{NETRA_ENDPOINT}/chat/completions"),
+            "reply": str(res.get("reply") or ""),
+            "usage": {
+                "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+                "completion_tokens": int(usage.get("completion_tokens") or 0),
+                "total_tokens": int(usage.get("total_tokens") or 0),
+            },
         }
 
     return app

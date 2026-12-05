@@ -14,6 +14,7 @@ import threading
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
@@ -28,9 +29,18 @@ NETRA_LEGACY_HOST = "api.netra.sh"
 NETRA_MODEL = "deepseek/deepseek-v4.1-flash:uncensored"
 NETRA_AI_USED_LABEL = f"{NETRA_MODEL} via Netra ({NETRA_HOST})"
 NETRA_TEMPERATURE = 0.0
+DEFAULT_CHAT_TEMPERATURE = 0.3
+DEFAULT_CHAT_MAX_TOKENS = 2048
+MAX_CHAT_MAX_TOKENS = 8192
 MAX_NETRA_RPM = 28.0
 DEFAULT_NETRA_RPM = 28.0
 ALLOWED_NETRA_HOSTS: frozenset[str] = frozenset({NETRA_HOST, NETRA_LEGACY_HOST})
+ALLOWED_CHAT_ROLES: frozenset[str] = frozenset({"user", "assistant", "system"})
+DEFAULT_GENERAL_CHAT_SYSTEM_PROMPT = (
+    f"You are a helpful, concise AI assistant running on {NETRA_MODEL} via {NETRA_ENDPOINT}."
+)
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_H303_CONTEXT_PATH = _REPO_ROOT / "docs" / "official" / "CONTEXT.md"
 
 _ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff\u00ad\u202a-\u202e\u2066-\u2069]")
 _HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->", re.IGNORECASE)
@@ -45,6 +55,36 @@ _WHITESPACE_RE = re.compile(r"\s+")
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def load_h303_chat_system_prompt(
+    context_path: Path | str | None = None,
+    *,
+    max_chars: int = 8000,
+) -> str:
+    """Build a concise Hackathon 303 passive OSINT and claims.json system prompt from CONTEXT.md."""
+    header = (
+        f"You are the Hackathon 303 Passive OSINT & Legal Takedown Assistant running on {NETRA_MODEL} "
+        f"via {NETRA_ENDPOINT}. "
+        "Help the team analyze public OSINT evidence, cluster domains, validate claims.json schemas, "
+        "and draft legal abuse/takedown reports. "
+        "Strict rules: 100% passive public OSINT only, no DEEP_* items, no active exploitation, "
+        "no fabricated ref_id values, and zero em-dash characters.\n\n"
+    )
+    target = Path(context_path) if context_path is not None else DEFAULT_H303_CONTEXT_PATH
+    if target.is_file():
+        raw = target.read_text(encoding="utf-8", errors="replace").replace("\u2014", "-").strip()
+        budget = max(500, int(max_chars) - len(header))
+        if len(raw) > budget:
+            raw = raw[:budget].rstrip() + "\n[context truncated]"
+        return header + "Reference CONTEXT.md:\n" + raw
+    return (
+        header
+        + "Key rules: seed_domain (lowercase, no www/path/port), claims.json (1-40 items, unique item_code, "
+        "1-indexed evidence_page, max 64 KB), PDF dossier (max 25 MB, selectable text layer required), "
+        "ai_used must document deepseek/deepseek-v4.1-flash:uncensored via Netra (api.netraruntime.com), "
+        "max 20 points per cluster, 1 submission per 5 minutes, max 5 free updates."
+    )
 
 
 def is_allowed_netra_url(url: str) -> bool:
@@ -593,6 +633,7 @@ class NetraClient:
         return {
             "content": content,
             "parsed": payload,
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
             "offline_dry_run": True,
             "used_live_api": False,
             "audit": rec.to_dict(),
@@ -604,16 +645,22 @@ class NetraClient:
         *,
         task_type: str = "general",
         max_tokens: int = 800,
+        temperature: float | None = None,
         nonce_tag: str = "",
     ) -> dict[str, Any]:
         """Execute a synchronous Netra chat completion with 28 RPM limiter and 429/5xx retry."""
         if not self.is_configured:
             return self._offline_mock_response(task_type=task_type, nonce_tag=nonce_tag)
 
+        eff_temp = (
+            self.temperature
+            if temperature is None
+            else min(2.0, max(0.0, float(temperature)))
+        )
         body = {
             "model": self.model,
             "messages": messages,
-            "temperature": NETRA_TEMPERATURE,
+            "temperature": eff_temp,
             "max_tokens": int(max_tokens),
         }
         headers = {
@@ -653,6 +700,11 @@ class NetraClient:
                         return {
                             "content": content,
                             "parsed": _parse_json_object(content),
+                            "usage": {
+                                "prompt_tokens": rec.prompt_tokens,
+                                "completion_tokens": rec.completion_tokens,
+                                "total_tokens": rec.total_tokens,
+                            },
                             "offline_dry_run": False,
                             "used_live_api": True,
                             "audit": rec.to_dict(),
@@ -680,16 +732,22 @@ class NetraClient:
         *,
         task_type: str = "general",
         max_tokens: int = 800,
+        temperature: float | None = None,
         nonce_tag: str = "",
     ) -> dict[str, Any]:
         """Execute an asynchronous Netra chat completion with 28 RPM limiter and 429/5xx retry."""
         if not self.is_configured:
             return self._offline_mock_response(task_type=task_type, nonce_tag=nonce_tag)
 
+        eff_temp = (
+            self.temperature
+            if temperature is None
+            else min(2.0, max(0.0, float(temperature)))
+        )
         body = {
             "model": self.model,
             "messages": messages,
-            "temperature": NETRA_TEMPERATURE,
+            "temperature": eff_temp,
             "max_tokens": int(max_tokens),
         }
         headers = {
@@ -729,6 +787,11 @@ class NetraClient:
                         return {
                             "content": content,
                             "parsed": _parse_json_object(content),
+                            "usage": {
+                                "prompt_tokens": rec.prompt_tokens,
+                                "completion_tokens": rec.completion_tokens,
+                                "total_tokens": rec.total_tokens,
+                            },
                             "offline_dry_run": False,
                             "used_live_api": True,
                             "audit": rec.to_dict(),
@@ -749,6 +812,98 @@ class NetraClient:
         if last_exc is not None:
             raise last_exc
         raise RuntimeError(f"Netra API failed after retries (last_status={last_status})")
+
+    def chat_messages(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        system_prompt: str | None = None,
+        with_context: bool = False,
+        temperature: float = DEFAULT_CHAT_TEMPERATURE,
+        max_tokens: int = DEFAULT_CHAT_MAX_TOKENS,
+        task_type: str = "interactive_chat",
+    ) -> dict[str, Any]:
+        """Multi-turn interactive chat helper via hard-locked Netra endpoint and 28 RPM limiter."""
+        if not isinstance(messages, list) or not messages:
+            raise ValueError("messages must be a non-empty list")
+
+        normalized: list[dict[str, str]] = []
+        for idx, msg in enumerate(messages):
+            if not isinstance(msg, dict):
+                raise ValueError(f"messages[{idx}] must be a dict with role and content")
+            role = str(msg.get("role") or "").strip().lower()
+            content = str(msg.get("content") or "").strip()
+            if role not in ALLOWED_CHAT_ROLES:
+                raise ValueError(f"Unsupported role {role!r} at messages[{idx}]")
+            if not content:
+                raise ValueError(f"Empty message content at messages[{idx}]")
+            normalized.append({"role": role, "content": content})
+
+        has_leading_system = normalized[0]["role"] == "system"
+        prepared: list[dict[str, str]] = []
+        if system_prompt is not None:
+            clean_sys = str(system_prompt).strip()
+            if clean_sys:
+                prepared.append({"role": "system", "content": clean_sys})
+        elif not has_leading_system:
+            if with_context:
+                prepared.append({"role": "system", "content": load_h303_chat_system_prompt()})
+            else:
+                prepared.append({"role": "system", "content": DEFAULT_GENERAL_CHAT_SYSTEM_PROMPT})
+        prepared.extend(normalized)
+
+        eff_temp = min(2.0, max(0.0, float(temperature)))
+        eff_max_tokens = min(MAX_CHAT_MAX_TOKENS, max(1, int(max_tokens)))
+
+        if not self.is_configured:
+            msg_offline = (
+                "NETRA_API_KEY is not configured in .env. "
+                "Set NETRA_API_KEY to chat with DeepSeek via Netra."
+            )
+            rec = self._record_audit(
+                task_type=task_type,
+                prompt_text=json.dumps(prepared, ensure_ascii=False),
+                response_text=msg_offline,
+                usage={"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+                http_status=None,
+                attempts=0,
+                offline_dry_run=True,
+                nonce_tag="",
+            )
+            return {
+                "ok": False,
+                "model": self.model,
+                "endpoint": self.chat_completions_url,
+                "reply": msg_offline,
+                "content": "",
+                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+                "offline_dry_run": True,
+                "used_live_api": False,
+                "audit": rec.to_dict(),
+            }
+
+        res = self.chat_completion(
+            prepared,
+            task_type=task_type,
+            max_tokens=eff_max_tokens,
+            temperature=eff_temp,
+        )
+        reply_text = str(res.get("content") or "")
+        return {
+            "ok": True,
+            "model": self.model,
+            "endpoint": self.chat_completions_url,
+            "reply": reply_text,
+            "content": reply_text,
+            "usage": res.get("usage") or {
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+            },
+            "offline_dry_run": False,
+            "used_live_api": True,
+            "audit": res["audit"],
+        }
 
     def _build_extraction_messages(
         self,
@@ -835,3 +990,24 @@ class NetraClient:
                 "terhadap respons HTTP mentah sebelum diterima ke claims.json."
             ),
         }
+
+
+def chat_messages(
+    messages: list[dict[str, str]],
+    *,
+    system_prompt: str | None = None,
+    with_context: bool = False,
+    temperature: float = DEFAULT_CHAT_TEMPERATURE,
+    max_tokens: int = DEFAULT_CHAT_MAX_TOKENS,
+    api_key: str | None = None,
+    timeout_sec: float = 60.0,
+) -> dict[str, Any]:
+    """Module-level convenience wrapper around NetraClient.chat_messages."""
+    client = NetraClient(api_key=api_key, timeout_sec=timeout_sec)
+    return client.chat_messages(
+        messages,
+        system_prompt=system_prompt,
+        with_context=with_context,
+        temperature=temperature,
+        max_tokens=max_tokens,
+    )

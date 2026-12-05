@@ -52,7 +52,12 @@ from r303.hackathon303.evidence_collector import (
     EvidenceBundle,
     collect_passive_evidence,
 )
-from r303.hackathon303.netra_client import NetraClient
+from r303.hackathon303.netra_client import (
+    DEFAULT_CHAT_MAX_TOKENS,
+    DEFAULT_CHAT_TEMPERATURE,
+    NETRA_MODEL,
+    NetraClient,
+)
 from r303.hackathon303.orca_submitter import (
     DEFAULT_COOLDOWN_SEC,
     DEFAULT_OUTBOX_ROOT,
@@ -1451,6 +1456,132 @@ def cmd_run_24h(
     ))
     if not res.get("ok"):
         raise typer.Exit(code=2)
+
+
+@app.command("chat")
+def cmd_chat(
+    prompt: Optional[str] = typer.Option(
+        None,
+        "--prompt",
+        "-p",
+        help="Single-turn message to send to DeepSeek via Netra (omit for interactive multi-turn REPL)",
+    ),
+    with_context: bool = typer.Option(
+        True,
+        "--with-context/--no-context",
+        help="Include Hackathon 303 CONTEXT.md passive OSINT and claims.json schema as system context",
+    ),
+    temperature: float = typer.Option(
+        DEFAULT_CHAT_TEMPERATURE,
+        "--temperature",
+        help="Sampling temperature (0.0 to 2.0)",
+    ),
+    max_tokens: int = typer.Option(
+        DEFAULT_CHAT_MAX_TOKENS,
+        "--max-tokens",
+        help="Maximum completion tokens (1 to 8192)",
+    ),
+) -> None:
+    """Interactive or single-turn chat with DeepSeek v4.1 Flash Uncensored via Netra."""
+    if not (0.0 <= temperature <= 2.0):
+        console.print("[red]ERROR:[/red] --temperature must be between 0.0 and 2.0")
+        raise typer.Exit(code=1)
+    if not (1 <= max_tokens <= 8192):
+        console.print("[red]ERROR:[/red] --max-tokens must be between 1 and 8192")
+        raise typer.Exit(code=1)
+
+    client = NetraClient(timeout_sec=60.0)
+    env_key = os.getenv("NETRA_API_KEY", "").strip()
+
+    def _safe_err(exc: Exception) -> str:
+        msg = str(exc)
+        if env_key and env_key in msg:
+            msg = msg.replace(env_key, "[REDACTED]")
+        return msg
+
+    if prompt is not None:
+        clean_prompt = prompt.strip()
+        if not clean_prompt:
+            console.print("[red]ERROR:[/red] --prompt must not be empty")
+            raise typer.Exit(code=1)
+        try:
+            res = client.chat_messages(
+                [{"role": "user", "content": clean_prompt}],
+                with_context=with_context,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+        except Exception as exc:
+            console.print(f"[red]ERROR:[/red] Netra chat request failed: {_safe_err(exc)}")
+            raise typer.Exit(code=1)
+
+        if not res.get("ok"):
+            console.print(f"[yellow]WARN:[/yellow] {res.get('reply') or 'NETRA_API_KEY is not configured.'}")
+            raise typer.Exit(code=1)
+
+        typer.echo(str(res.get("reply") or ""))
+        return
+
+    key_status = "[bold green]SET[/bold green]" if client.is_configured else "[bold red]UNSET[/bold red]"
+    ctx_status = "Hackathon 303 CONTEXT.md (ON)" if with_context else "General Assistant (OFF)"
+    console.print(Panel.fit(
+        f"Model: [bold]{NETRA_MODEL}[/bold]\n"
+        f"Endpoint: {client.chat_completions_url}\n"
+        f"NETRA_API_KEY: {key_status} | Context: {ctx_status} | Temp: {temperature} | Max Tokens: {max_tokens}\n"
+        "Commands: type '/clear' to reset history, 'exit' or 'quit' to leave.",
+        title="Hackathon 303 DeepSeek Netra Chat",
+    ))
+
+    history: list[dict[str, str]] = []
+    while True:
+        try:
+            user_text = input("You> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            console.print("\n[dim]Session ended.[/dim]")
+            break
+
+        if not user_text:
+            continue
+        low = user_text.lower()
+        if low in {"exit", "quit", "/exit", "/quit"}:
+            console.print("[dim]Session ended.[/dim]")
+            break
+        if low == "/clear":
+            history.clear()
+            console.print("[cyan]Conversation history cleared.[/cyan]")
+            continue
+
+        history.append({"role": "user", "content": user_text})
+        try:
+            res = client.chat_messages(
+                history,
+                with_context=with_context,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+        except Exception as exc:
+            history.pop()
+            console.print(f"[red]ERROR:[/red] Netra chat request failed: {_safe_err(exc)}")
+            continue
+
+        reply = str(res.get("reply") or "")
+        if not res.get("ok"):
+            history.pop()
+            console.print(f"[yellow]WARN:[/yellow] {reply or 'NETRA_API_KEY is not configured.'}")
+            continue
+
+        history.append({"role": "assistant", "content": reply})
+        console.print("\n[bold green]DeepSeek>[/bold green]")
+        typer.echo(reply)
+        usage = res.get("usage") or {}
+        total_tok = int(usage.get("total_tokens") or 0)
+        if total_tok > 0:
+            console.print(
+                f"[dim][tokens: prompt={int(usage.get('prompt_tokens') or 0)} "
+                f"completion={int(usage.get('completion_tokens') or 0)} total={total_tok}][/dim]\n"
+            )
+        else:
+            console.print("")
 
 
 if __name__ == "__main__":
