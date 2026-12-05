@@ -1472,3 +1472,264 @@ def test_long_async_preview_poll_window_missing_button_and_post_submit_confirmat
     assert "okebet99apk.com" in st.data["orca_submitted_domains"]
 
 
+LIVE_TRANSIENT_NETWORK_ERROR_SNAPSHOT = """
+page: 819b4074-ac49-4c85-88ae-810fa6d8d247
+Submit: 1 seed domain, claims.json, dan PDF dossier - https://imphnen.dev/hackaton-anti-judol/submit
+- alert "Submission belum terkirim. Cek koneksi, lalu kirim lagi. File-mu masih terpilih dan belum ada yang tersimpan." [ref=e840]
+- button "Kirim submission baru" [ref=e844]
+- StaticText "Coba lagi."
+- region "Submission tim: 1, skor sementara 20" [ref=e711]
+  - heading "Submission tim: 1, skor sementara 20" [level=2, ref=e712]
+  - link "okebet99apk.com" [ref=e713]
+"""
+
+LIVE_EXISTING_TEAM_LIST_WITHOUT_ERROR_SNAPSHOT = """
+page: 819b4074-ac49-4c85-88ae-810fa6d8d247
+Submit: 1 seed domain, claims.json, dan PDF dossier - https://imphnen.dev/hackaton-anti-judol/submit
+- button "Ganti claims.json" [ref=e722]
+- button "Ganti dossier.pdf" [ref=e729]
+- region "Submission baru: bioterres.com, 10 item, perkiraan 16 poin sementara" [ref=e735]
+- button "Kirim submission baru" [ref=e742]
+- region "Submission tim: 1, skor sementara 20" [ref=e711]
+  - heading "Submission tim: 1, skor sementara 20" [level=2, ref=e712]
+  - link "okebet99apk.com" [ref=e713]
+"""
+
+LIVE_TEAM_LIST_UPDATED_SNAPSHOT = """
+page: 819b4074-ac49-4c85-88ae-810fa6d8d247
+Submit: 1 seed domain, claims.json, dan PDF dossier - https://imphnen.dev/hackaton-anti-judol/submit
+- region "Submission tim: 2, skor sementara 36" [ref=e911]
+  - heading "Submission tim: 2, skor sementara 36" [level=2, ref=e912]
+  - link "bioterres.com" [ref=e913]
+  - link "okebet99apk.com" [ref=e914]
+"""
+
+
+def test_detect_post_submit_confirmation_rejects_team_summary_false_positive_and_alerts() -> None:
+    # 1. Transient network error alert MUST override pre-existing "Submission tim: 1, skor sementara 20"
+    err = detect_post_submit_confirmation(
+        LIVE_TRANSIENT_NETWORK_ERROR_SNAPSHOT,
+        seed_domain="bioterres.com",
+        prev_submission_count=1,
+    )
+    assert err is not None
+    assert err["confirmed"] is False
+    assert err["retryable_error"] is True
+    assert err["signal"] == "submission_belum_terkirim"
+
+    # Other transient/rejection alert phrases MUST also return confirmed=False, retryable_error=True
+    for alert_line in (
+        '- alert "Cek koneksi, lalu kirim lagi."',
+        '- alert "Belum ada yang tersimpan."',
+        '- alert "Submission ditolak oleh server."',
+        '- alert "Perbaiki claims.json dulu sebelum mengirim."',
+        '- alert "Gagal mengirim submission."',
+    ):
+        res = detect_post_submit_confirmation(
+            alert_line + '\n- region "Submission tim: 1, skor sementara 20" [ref=e711]',
+            seed_domain="bioterres.com",
+            prev_submission_count=1,
+        )
+        assert res is not None, f"Expected error detection for: {alert_line}"
+        assert res["confirmed"] is False
+        assert res["retryable_error"] is True
+
+    # 2. Pre-existing "Submission tim: 1, skor sementara 20" ALONE must NEVER falsely confirm
+    assert detect_post_submit_confirmation(LIVE_EXISTING_TEAM_LIST_WITHOUT_ERROR_SNAPSHOT) is None
+    assert (
+        detect_post_submit_confirmation(
+            LIVE_EXISTING_TEAM_LIST_WITHOUT_ERROR_SNAPSHOT,
+            seed_domain="bioterres.com",
+            prev_submission_count=1,
+        )
+        is None
+    )
+
+    # 3. Appearing inside "Submission tim" list section confirms acceptance
+    conf_dom = detect_post_submit_confirmation(
+        LIVE_TEAM_LIST_UPDATED_SNAPSHOT,
+        seed_domain="bioterres.com",
+        prev_submission_count=1,
+    )
+    assert conf_dom is not None
+    assert conf_dom["confirmed"] is True
+    assert conf_dom["signal"] == "seed_domain_in_team_list"
+
+    # 4. Strictly increased "Submission tim: N" count confirms acceptance when prev_submission_count was parsed
+    conf_cnt = detect_post_submit_confirmation(
+        LIVE_TEAM_LIST_UPDATED_SNAPSHOT,
+        seed_domain="",
+        prev_submission_count=1,
+    )
+    assert conf_cnt is not None
+    assert conf_cnt["confirmed"] is True
+    assert conf_cnt["signal"] == "team_submission_count_increased"
+    assert conf_cnt["submission_count"] == 2
+
+
+def test_submit_next_keeps_bundle_pending_on_transient_belum_terkirim_alert(tmp_path: Path) -> None:
+    outbox = tmp_path / "h303_outbox"
+    profile_path = tmp_path / "h303_submit_profile.json"
+    state_path = tmp_path / "h303_autopilot_state.json"
+
+    b = _make_valid_bundle(
+        tmp_path / "src",
+        seed_domain="bioterres.com",
+        submission_id="SUB-000002",
+        cluster_id="CL-BIOTERRES",
+    )
+    enq = enqueue_bundle(b, outbox_root=outbox, mode="v1")
+    pending_bundle_dir = Path(enq["path"])
+
+    rec_insp = _MockOrcaRecorder(snapshot_text=LIVE_UNLOCKED_RADIO_DUAL_UPLOAD_SNAPSHOT)
+    inspect_submit_form(
+        OrcaBrowserDriver(orca_bin="orca", runner=rec_insp),
+        "819b4074-ac49-4c85-88ae-810fa6d8d247",
+        profile_path=profile_path,
+    )
+
+    interactive_snaps = [
+        LIVE_UNLOCKED_RADIO_DUAL_UPLOAD_SNAPSHOT,
+        LIVE_EXISTING_TEAM_LIST_WITHOUT_ERROR_SNAPSHOT,
+        LIVE_EXISTING_TEAM_LIST_WITHOUT_ERROR_SNAPSHOT,  # post-click interactive: no confirmation, falls through to full
+    ]
+    full_snaps = [
+        LIVE_EXISTING_TEAM_LIST_WITHOUT_ERROR_SNAPSHOT,  # pre-submit full preview check (clean)
+        LIVE_TRANSIENT_NETWORK_ERROR_SNAPSHOT,  # post-click full snapshot shows transient alert + pre-existing team region
+    ]
+
+    def _runner_transient(cmd: list[str]) -> tuple[int, str, str]:
+        if cmd[1] == "snapshot":
+            if "--interactive" in cmd:
+                return 0, interactive_snaps.pop(0) if interactive_snaps else LIVE_EXISTING_TEAM_LIST_WITHOUT_ERROR_SNAPSHOT, ""
+            return 0, full_snaps.pop(0) if full_snaps else LIVE_TRANSIENT_NETWORK_ERROR_SNAPSHOT, ""
+        if cmd[1] == "click":
+            return 0, json.dumps({"id": "rpc-click-2", "ok": True, "result": {"clicked": True}}), ""
+        return 0, json.dumps({"ok": True}), ""
+
+    submitter = OrcaQueueSubmitter(
+        OrcaBrowserDriver(orca_bin="orca", runner=_runner_transient),
+        clock_fn=lambda: 1_796_000_000.0,
+        sleep_fn=lambda _: None,
+        live_check_fn=lambda d: (True, f"LIVE_200:{d}"),
+    )
+    res = submitter.submit_next(
+        "819b4074-ac49-4c85-88ae-810fa6d8d247",
+        outbox_root=outbox,
+        profile_path=profile_path,
+        state_path=state_path,
+        dry_run=False,
+    )
+
+    assert res["ok"] is False
+    assert res["status"] == "transient_submit_error"
+    assert res["retryable"] is True
+    assert res["confirmed"] is False
+    assert "belum terkirim" in res["reason"].lower()
+
+    # Bundle MUST remain clean in pending/ (NOT moved to submitted/ or failed/, NO stale receipt.json or error.json)
+    q = list_queue(outbox)
+    assert len(q["pending"]) == 1
+    assert q["pending"][0]["seed_domain"] == "bioterres.com"
+    assert len(q["submitted"]) == 0
+    assert len(q["failed"]) == 0
+    assert pending_bundle_dir.is_dir()
+    assert not (pending_bundle_dir / "receipt.json").exists()
+    assert not (pending_bundle_dir / "error.json").exists()
+
+    # Autopilot state MUST NOT be falsely incremented
+    st = AutopilotState(state_path)
+    assert int(st.data.get("submitted_count") or 0) == 0
+
+
+def test_outbox_move_to_submitted_and_failed_windows_permission_error_fallback(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    import r303.hackathon303.orca_submitter as orca_sub_mod
+
+    outbox = tmp_path / "h303_outbox"
+    b1 = _make_valid_bundle(
+        tmp_path / "src",
+        seed_domain="locked-win1.xyz",
+        submission_id="SUB-000501",
+        cluster_id="CL-WIN-1",
+    )
+    b2 = _make_valid_bundle(
+        tmp_path / "src",
+        seed_domain="locked-win2.xyz",
+        submission_id="SUB-000502",
+        cluster_id="CL-WIN-2",
+    )
+    e1 = enqueue_bundle(b1, outbox_root=outbox, mode="v1")
+    e2 = enqueue_bundle(b2, outbox_root=outbox, mode="v1")
+    src1 = Path(e1["path"])
+    src2 = Path(e2["path"])
+
+    queue = OutboxQueue(outbox)
+
+    # Simulate Windows Chromium file handle lock: os.replace raises PermissionError (WinError 5)
+    # and shutil.rmtree cannot delete src1/src2 while dossier.pdf is locked.
+    real_replace = orca_sub_mod.os.replace
+
+    def _mock_replace(src: Any, dst: Any) -> None:
+        if Path(src) in (src1, src2):
+            err = PermissionError(13, "Access is denied", str(src), 5, str(dst))
+            raise err
+        real_replace(src, dst)
+
+    def _mock_rmtree(path: Any, ignore_errors: bool = False, *args: Any, **kwargs: Any) -> None:
+        # Leave locked src directory on disk to verify .moved marker fallback
+        if Path(path) in (src1, src2):
+            return
+        real_rmtree(path, ignore_errors=ignore_errors, *args, **kwargs)
+
+    real_rmtree = orca_sub_mod.shutil.rmtree
+    monkeypatch.setattr(orca_sub_mod.os, "replace", _mock_replace)
+    monkeypatch.setattr(orca_sub_mod.shutil, "rmtree", _mock_rmtree)
+
+    # 1. move_to_submitted succeeds via copytree + .moved marker; receipt.json exists ONLY in dest
+    dest1 = queue.move_to_submitted(
+        src1,
+        {"submission_id": "SUB-000501", "seed_domain": "locked-win1.xyz", "mode": "v1", "v1_submitted": True},
+    )
+    assert dest1.is_dir()
+    assert (dest1 / "claims.json").is_file()
+    assert (dest1 / "dossier.pdf").is_file()
+    assert (dest1 / "receipt.json").is_file()
+    assert not (dest1 / ".moved").exists()
+    assert src1.is_dir()
+    assert (src1 / ".moved").is_file()
+    assert (src1 / ".moved").stat().st_size == 0
+    assert not (src1 / "receipt.json").exists()
+
+    # next_item() and list_queue() MUST skip src1 because of .moved marker and advance to src2
+    nxt = queue.next_item()
+    assert nxt is not None
+    assert nxt["seed_domain"] == "locked-win2.xyz"
+    q_mid = queue.list_queue()
+    assert [x["seed_domain"] for x in q_mid["pending"]] == ["locked-win2.xyz"]
+    assert [x["seed_domain"] for x in q_mid["submitted"]] == ["locked-win1.xyz"]
+
+    # 2. move_to_failed also succeeds via copytree + .moved marker and cleans any stale receipt.json
+    (src2 / "receipt.json").write_text('{"stale": true}\n', encoding="utf-8")
+    dest2 = queue.move_to_failed(
+        src2,
+        {"error_code": "TEST_FAIL", "error_message": "Simulated failure"},
+    )
+    assert dest2.is_dir()
+    assert (dest2 / "error.json").is_file()
+    assert not (dest2 / "receipt.json").exists()
+    assert not (dest2 / ".moved").exists()
+    assert (src2 / ".moved").is_file()
+    assert not (src2 / "receipt.json").exists()
+    assert not (src2 / "error.json").exists()
+
+    assert queue.next_item() is None
+    q_final = queue.list_queue()
+    assert q_final["pending"] == []
+    assert [x["seed_domain"] for x in q_final["submitted"]] == ["locked-win1.xyz"]
+    assert [x["seed_domain"] for x in q_final["failed"]] == ["locked-win2.xyz"]
+
+
+

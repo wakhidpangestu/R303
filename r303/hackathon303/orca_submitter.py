@@ -259,7 +259,11 @@ class OutboxQueue:
         bdir = self.root / bucket
         if not bdir.is_dir():
             return []
-        entries = [p for p in bdir.iterdir() if p.is_dir() and not p.name.startswith(".")]
+        entries = [
+            p
+            for p in bdir.iterdir()
+            if p.is_dir() and not p.name.startswith(".") and not (p / ".moved").exists()
+        ]
         entries.sort(key=lambda p: p.name)
         return entries
 
@@ -453,22 +457,45 @@ class OutboxQueue:
             idx += 1
         return dest
 
+    def _move_bundle_dir(self, src: Path, dest: Path) -> Path:
+        try:
+            os.replace(src, dest)
+            return dest
+        except OSError as exc:
+            if not isinstance(exc, PermissionError) and getattr(exc, "winerror", None) not in (5, 32):
+                raise
+            # Windows fallback: Orca Browser (Chromium) can keep an open handle on uploaded dossier.pdf.
+            shutil.copytree(src, dest, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".moved"))
+            shutil.rmtree(src, ignore_errors=True)
+            if src.exists():
+                try:
+                    (src / ".moved").write_bytes(b"")
+                except OSError as marker_exc:
+                    logger.warning("Could not write .moved marker in %s: %s", src, marker_exc)
+            return dest
+
     def move_to_submitted(self, bundle_path: Path | str, receipt: dict[str, Any]) -> Path:
         self.ensure_dirs()
         src = Path(bundle_path)
-        _atomic_write_json(src / "receipt.json", receipt)
         mode = str(receipt.get("mode") or "v1").lower()
         suffix = "_upd" if mode == "update" else ""
         dest = self._unique_dest_dir(self.submitted_dir, src.name, suffix=suffix)
-        os.replace(src, dest)
+        dest = self._move_bundle_dir(src, dest)
+        _atomic_write_json(dest / "receipt.json", receipt)
         return dest
 
     def move_to_failed(self, bundle_path: Path | str, error_payload: dict[str, Any]) -> Path:
         self.ensure_dirs()
         src = Path(bundle_path)
-        _atomic_write_json(src / "error.json", error_payload)
         dest = self._unique_dest_dir(self.failed_dir, src.name)
-        os.replace(src, dest)
+        dest = self._move_bundle_dir(src, dest)
+        for stale_receipt in (dest / "receipt.json", src / "receipt.json"):
+            if stale_receipt.exists():
+                try:
+                    stale_receipt.unlink()
+                except OSError:
+                    pass
+        _atomic_write_json(dest / "error.json", error_payload)
         return dest
 
 
@@ -864,6 +891,16 @@ _CLICK_RESP_CONFIRMED_RE = re.compile(
     r"berhasil\s+dikirim|submission\s+diterima|skor\s+sementara)\b",
     re.IGNORECASE,
 )
+_TEAM_SUBMISSION_HEADER_RE = re.compile(r"\bsubmission\s+tim\b", re.IGNORECASE)
+_TEAM_SUBMISSION_COUNT_RE = re.compile(r"\bsubmission\s+tim\s*:\s*(\d+)\b", re.IGNORECASE)
+_POST_SUBMIT_TRANSIENT_ERROR_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bsubmission\s+belum\s+terkirim\b", re.IGNORECASE), "submission_belum_terkirim"),
+    (re.compile(r"\bcek\s+koneksi\s*,?\s*lalu\s+kirim\s+lagi\b", re.IGNORECASE), "cek_koneksi_kirim_lagi"),
+    (re.compile(r"\bbelum\s+ada\s+yang\s+tersimpan\b", re.IGNORECASE), "belum_ada_yang_tersimpan"),
+    (re.compile(r"\bperbaiki\s+claims\.json\s+dulu\b", re.IGNORECASE), "perbaiki_claims_json"),
+    (re.compile(r"\bgagal\s+mengirim\b", re.IGNORECASE), "gagal_mengirim"),
+    (re.compile(r"\bditolak\b", re.IGNORECASE), "submission_ditolak"),
+)
 _POST_SUBMIT_ACCEPTED_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bsubmission\b[^\n]{0,80}\b(?:masuk|diterima|berhasil|tercatat)\b", re.IGNORECASE), "submission_masuk"),
     (re.compile(r"\bupdate\b[^\n]{0,80}\b(?:masuk|diterima|berhasil|tercatat)\b", re.IGNORECASE), "update_masuk"),
@@ -871,6 +908,51 @@ _POST_SUBMIT_ACCEPTED_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bkirim\s+submission\s+lain\b", re.IGNORECASE), "kirim_submission_lain"),
     (re.compile(r"\b(?:berhasil\s+dikirim|submission\s+berhasil|terima\s+kasih[^\n]{0,40}submission)\b", re.IGNORECASE), "berhasil_dikirim"),
 )
+
+
+def _extract_team_submission_count(snapshot_text: str) -> int | None:
+    """Parse team submission count from 'Submission tim: N, skor sementara X' if present."""
+    if not snapshot_text:
+        return None
+    for raw_ln in snapshot_text.splitlines():
+        m = _TEAM_SUBMISSION_COUNT_RE.search(raw_ln)
+        if m:
+            try:
+                return int(m.group(1))
+            except ValueError:
+                return None
+    return None
+
+
+def _split_team_submission_section(snapshot_text: str) -> tuple[list[str], list[str]]:
+    """Split snapshot lines into (non_team_lines, team_section_lines) using region indentation."""
+    non_team: list[str] = []
+    team_section: list[str] = []
+    in_team = False
+    base_indent = 0
+
+    for raw_ln in snapshot_text.splitlines():
+        stripped = raw_ln.strip()
+        if not stripped:
+            continue
+        clean_ln = stripped.replace("\u2014", "-")
+        indent = len(raw_ln) - len(raw_ln.lstrip(" "))
+
+        if in_team:
+            if indent > base_indent:
+                team_section.append(clean_ln)
+                continue
+            in_team = False
+
+        if _TEAM_SUBMISSION_HEADER_RE.search(clean_ln):
+            in_team = True
+            base_indent = indent
+            team_section.append(clean_ln)
+            continue
+
+        non_team.append(clean_ln)
+
+    return non_team, team_section
 
 
 def _detect_click_response_confirmation(click_resp: Any) -> dict[str, Any] | None:
@@ -888,13 +970,32 @@ def _detect_click_response_confirmation(click_resp: Any) -> dict[str, Any] | Non
     }
 
 
-def detect_post_submit_confirmation(snapshot_text: str) -> dict[str, Any] | None:
-    """Detect portal acceptance confirmation after clicking Submit (masuk, Skor sementara, or cooldown banner)."""
+def detect_post_submit_confirmation(
+    snapshot_text: str,
+    seed_domain: str = "",
+    prev_submission_count: int | None = None,
+) -> dict[str, Any] | None:
+    """Detect portal acceptance confirmation or transient error alert after clicking Submit."""
     if not snapshot_text:
         return None
-    lines = [ln.strip() for ln in snapshot_text.splitlines() if ln.strip()]
-    for ln in lines:
-        clean_ln = ln.replace("\u2014", "-")
+    lines = [ln.strip().replace("\u2014", "-") for ln in snapshot_text.splitlines() if ln.strip()]
+
+    # 1. Always check transient/rejection alerts FIRST so pre-existing regions never mask an error.
+    for clean_ln in lines:
+        for pat, signal in _POST_SUBMIT_TRANSIENT_ERROR_PATTERNS:
+            if pat.search(clean_ln):
+                return {
+                    "confirmed": False,
+                    "retryable_error": True,
+                    "source": "portal_error_alert",
+                    "signal": signal,
+                    "matched_line": clean_ln[:240],
+                    "reason": clean_ln[:240],
+                }
+
+    # 2. Check explicit post-submit acceptance signals outside the pre-existing 'Submission tim' summary region.
+    non_team_lines, team_lines = _split_team_submission_section(snapshot_text)
+    for clean_ln in non_team_lines:
         for pat, signal in _POST_SUBMIT_ACCEPTED_PATTERNS:
             if pat.search(clean_ln):
                 return {
@@ -903,6 +1004,37 @@ def detect_post_submit_confirmation(snapshot_text: str) -> dict[str, Any] | None
                     "signal": signal,
                     "matched_line": clean_ln[:240],
                 }
+
+    # 3. Within 'Submission tim', confirm ONLY if seed_domain appears in the list or the count strictly increased.
+    norm_seed = (normalize_root_domain(seed_domain) or seed_domain or "").strip().lower()
+    if norm_seed and team_lines:
+        seed_re = re.compile(rf"(?<![a-z0-9-]){re.escape(norm_seed)}(?![a-z0-9-])", re.IGNORECASE)
+        for clean_ln in team_lines:
+            if seed_re.search(clean_ln):
+                return {
+                    "confirmed": True,
+                    "source": "portal_team_list",
+                    "signal": "seed_domain_in_team_list",
+                    "matched_line": clean_ln[:240],
+                }
+
+    if prev_submission_count is not None:
+        current_count = _extract_team_submission_count(snapshot_text)
+        if current_count is not None and current_count > int(prev_submission_count):
+            matched_count_line = next(
+                (ln for ln in team_lines if _TEAM_SUBMISSION_COUNT_RE.search(ln)),
+                f"Submission tim: {current_count}",
+            )
+            return {
+                "confirmed": True,
+                "source": "portal_team_list",
+                "signal": "team_submission_count_increased",
+                "matched_line": matched_count_line[:240],
+                "prev_submission_count": int(prev_submission_count),
+                "submission_count": current_count,
+            }
+
+    # 4. Detect the 5-minute post-submit cooldown banner.
     cd = detect_portal_cooldown(snapshot_text)
     if cd is not None:
         return {
@@ -1973,6 +2105,7 @@ class OrcaQueueSubmitter:
 
         # 4. Live Orca Browser snapshot + Hard CAPTCHA/Auth Guard + Portal Cooldown Banner + fresh @eN ref resolution
         snapshot_text = self.driver.snapshot_interactive(page_id)
+        prev_submission_count = _extract_team_submission_count(snapshot_text)
         blocker = detect_portal_blocker(snapshot_text)
         if blocker is not None:
             # Never move bundle to failed/ on human-action blockers; keep in queue for safe resume
@@ -2201,6 +2334,9 @@ class OrcaQueueSubmitter:
                 max_preview_polls = self.max_preview_polls
                 for poll_idx in range(max_preview_polls):
                     preview_snap = self.driver.snapshot_interactive(page_id)
+                    snap_team_count = _extract_team_submission_count(preview_snap)
+                    if snap_team_count is not None:
+                        prev_submission_count = snap_team_count
                     preview_blocker = detect_portal_blocker(preview_snap)
                     if preview_blocker is not None:
                         return {
@@ -2266,6 +2402,9 @@ class OrcaQueueSubmitter:
                             except Exception:
                                 full_preview_snap = ""
                             if full_preview_snap:
+                                full_team_count = _extract_team_submission_count(full_preview_snap)
+                                if full_team_count is not None:
+                                    prev_submission_count = full_team_count
                                 full_blocker = detect_portal_blocker(full_preview_snap)
                                 if full_blocker is not None:
                                     return {
@@ -2416,14 +2555,22 @@ class OrcaQueueSubmitter:
                         post_submit_snap = self.driver.snapshot_interactive(page_id)
                     except Exception:
                         post_submit_snap = ""
-                    post_submit_confirmation = detect_post_submit_confirmation(post_submit_snap)
+                    post_submit_confirmation = detect_post_submit_confirmation(
+                        post_submit_snap,
+                        seed_domain=seed_domain,
+                        prev_submission_count=prev_submission_count,
+                    )
                     if post_submit_confirmation is None and hasattr(self.driver, "snapshot_full"):
                         try:
                             full_post_snap = self.driver.snapshot_full(page_id)
                         except Exception:
                             full_post_snap = ""
                         if full_post_snap:
-                            post_submit_confirmation = detect_post_submit_confirmation(full_post_snap)
+                            post_submit_confirmation = detect_post_submit_confirmation(
+                                full_post_snap,
+                                seed_domain=seed_domain,
+                                prev_submission_count=prev_submission_count,
+                            )
                             if post_submit_confirmation is not None:
                                 post_submit_snap = full_post_snap
                     if post_submit_confirmation is not None:
@@ -2433,6 +2580,34 @@ class OrcaQueueSubmitter:
                         "Post-submit portal confirmation text was not detected within polling window; "
                         "verify acceptance in receipt_screenshot."
                     )
+
+            if post_submit_confirmation is not None and (
+                post_submit_confirmation.get("retryable_error")
+                or post_submit_confirmation.get("confirmed") is False
+            ):
+                err_reason = str(
+                    post_submit_confirmation.get("reason")
+                    or post_submit_confirmation.get("matched_line")
+                    or "Portal reported transient submission error; bundle kept in queue for retry."
+                )
+                warnings.append(f"Transient portal submit error (bundle kept in queue): {err_reason}")
+                return {
+                    "ok": False,
+                    "status": "transient_submit_error",
+                    "retryable": True,
+                    "dry_run": False,
+                    "clicked_submit": True,
+                    "confirmed": False,
+                    "mode": mode,
+                    "submission_id": sub_id,
+                    "seed_domain": seed_domain,
+                    "cluster_id": cluster_id,
+                    "page_id": str(page_id),
+                    "error": err_reason,
+                    "reason": err_reason,
+                    "portal_error": post_submit_confirmation,
+                    "warnings": warnings,
+                }
 
             raw_shot_path = ""
             try:
@@ -2465,7 +2640,7 @@ class OrcaQueueSubmitter:
                 "portal_submission_id": portal_sub_id,
                 "receipt_screenshot": local_receipt_shot,
                 "v1_submitted": True,
-                "confirmed": post_submit_confirmation is not None,
+                "confirmed": bool(post_submit_confirmation and post_submit_confirmation.get("confirmed")),
                 "confirmation": post_submit_confirmation,
                 "actions": [
                     {"field": a["field"], "action": a["action"], "ref": a["ref"]}
@@ -2539,7 +2714,7 @@ class OrcaQueueSubmitter:
                 "status": "submitted",
                 "dry_run": False,
                 "clicked_submit": True,
-                "confirmed": post_submit_confirmation is not None,
+                "confirmed": bool(post_submit_confirmation and post_submit_confirmation.get("confirmed")),
                 "confirmation": post_submit_confirmation,
                 "mode": mode,
                 "submission_id": sub_id,
@@ -2684,6 +2859,11 @@ class OrcaQueueSubmitter:
                         break
                     wait_s = min(float(res.get("remaining_sec") or poll_sec), float(interval_sec))
                     self._sleep(max(0.1, wait_s))
+                elif st == "transient_submit_error":
+                    if max_cycles > 0 and cycles >= max_cycles:
+                        stopped_reason = "max_cycles_reached"
+                        break
+                    self._sleep(max(0.1, float(poll_sec)))
                 elif st == "queue_empty":
                     if max_cycles > 0 and cycles >= max_cycles:
                         stopped_reason = "max_cycles_reached"
