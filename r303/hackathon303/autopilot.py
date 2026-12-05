@@ -60,6 +60,7 @@ from r303.hackathon303.deepseek_skills import (
 from r303.hackathon303.dossier_builder import (
     build_dossier,
     capture_evidence_screenshot,
+    is_unsupported_deep_item,
     validate_submission,
 )
 from r303.hackathon303.evidence_collector import (
@@ -560,7 +561,7 @@ def _build_dry_run_bundle(
     sig_classes = list(cluster.get("strong_signal_classes") or ["content_tracker", "certificate"])
     claims = ["EVID_BASIC", "EVID_ACTIVE", "EVID_KEYWORD", "EVID_FINGERPRINT"]
     for code in cluster.get("eligible_klaster_items") or []:
-        if code not in claims:
+        if code not in claims and not is_unsupported_deep_item(code):
             claims.append(code)
 
     return EvidenceBundle(
@@ -812,7 +813,7 @@ def run_lock_first(
             bundle.cluster_id = str(cl.get("cluster_id") or "")
             bundle.cluster_signal_classes = list(cl.get("strong_signal_classes") or [])
             for code in cl.get("eligible_klaster_items") or []:
-                if code not in bundle.suggested_claims:
+                if code not in bundle.suggested_claims and not is_unsupported_deep_item(code):
                     bundle.suggested_claims.append(code)
 
             if netra_key:
@@ -985,7 +986,7 @@ def run_deepen(
             if fresh.ads_trackers:
                 bundle.ads_trackers = fresh.ads_trackers
             for sc in fresh.suggested_claims:
-                if sc not in bundle.suggested_claims:
+                if sc not in bundle.suggested_claims and not is_unsupported_deep_item(sc):
                     bundle.suggested_claims.append(sc)
 
         kit = generate_abuse_kit(
@@ -1014,7 +1015,11 @@ def run_deepen(
                 existing_claims=existing_codes,
             )
         else:
-            merged_claims = list(dict.fromkeys([*existing_codes, *(bundle.suggested_claims or [])]))
+            merged_claims = [
+                c
+                for c in dict.fromkeys([*existing_codes, *(bundle.suggested_claims or [])])
+                if not is_unsupported_deep_item(c)
+            ]
             res = build_dossier(
                 bundle,
                 out_dir,

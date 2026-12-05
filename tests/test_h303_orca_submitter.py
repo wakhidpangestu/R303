@@ -17,10 +17,12 @@ from r303.dashboard import create_app
 from r303.db import VaultDB
 from r303.hackathon303.abuse_kit import AbuseTracker
 from r303.hackathon303.autopilot import AutopilotState
-from r303.hackathon303.dossier_builder import build_dossier
+from r303.hackathon303.dossier_builder import build_dossier, resolve_playwright_headless
 from r303.hackathon303.evidence_collector import EvidenceBundle, now_wib, now_wib_iso
+from r303.hackathon303.netra_client import NETRA_ENDPOINT, NetraClient
 from r303.hackathon303.orca_submitter import (
     DEFAULT_COOLDOWN_SEC,
+    DEFAULT_PORTAL_SUBMIT_URL,
     MAX_FREE_UPDATES_PER_SUBMISSION,
     DuplicateSubmissionError,
     OrcaBrowserDriver,
@@ -30,7 +32,11 @@ from r303.hackathon303.orca_submitter import (
     OutboxValidationError,
     UpdateCapExceededError,
     detect_portal_blocker,
+    detect_portal_cooldown,
+    detect_preview_ignored_items,
     enqueue_bundle,
+    ensure_portal_page,
+    extract_tab_page_id,
     inspect_submit_form,
     list_queue,
     resolve_live_refs,
@@ -361,7 +367,7 @@ def test_submit_next_dry_run_real_submit_stale_retry_and_blocker(tmp_path: Path)
     assert tracker.data["v1_submitted"] is True
 
 
-def test_cooldown_310s_free_update_bypass_cap_and_live_http_gate(tmp_path: Path) -> None:
+def test_cooldown_310s_enforced_for_v1_and_updates_cap_and_live_http_gate(tmp_path: Path) -> None:
     outbox = tmp_path / "h303_outbox"
     profile_path = tmp_path / "h303_submit_profile.json"
     state_path = tmp_path / "h303_autopilot_state.json"
@@ -398,9 +404,32 @@ def test_cooldown_310s_free_update_bypass_cap_and_live_http_gate(tmp_path: Path)
     assert r2_wait["status"] == "cooldown_wait"
     assert r2_wait["remaining_sec"] == pytest.approx(210.0)
 
-    # 3. Free updates (1..5) for SUB-000001 bypass the 310s cooldown immediately!
-    for upd_idx in range(1, MAX_FREE_UPDATES_PER_SUBMISSION + 1):
+    # 3. Playbook p.10 & p.13: 5-minute (310s) cooldown applies to UPDATES too!
+    enqueue_bundle(b1, outbox_root=outbox, mode="update", cluster_id="CL-0001")
+    r_upd_wait = submitter.submit_next("page-202", outbox_root=outbox, profile_path=profile_path, state_path=state_path)
+    assert r_upd_wait["ok"] is False
+    assert r_upd_wait["status"] == "cooldown_wait"
+    assert r_upd_wait["mode"] == "update"
+    assert r_upd_wait["remaining_sec"] == pytest.approx(210.0)
+
+    # Advance past 310s -> Update #1 succeeds AND resets cooldown!
+    fake_now[0] += 215.0
+    r_upd1 = submitter.submit_next("page-202", outbox_root=outbox, profile_path=profile_path, state_path=state_path)
+    assert r_upd1["ok"] is True
+    assert r_upd1["status"] == "submitted"
+    assert r_upd1["mode"] == "update"
+
+    # Immediately after Update #1, v1 (and next update) MUST wait full 310s cooldown!
+    fake_now[0] += 50.0
+    r_after_upd = submitter.submit_next("page-202", outbox_root=outbox, profile_path=profile_path, state_path=state_path)
+    assert r_after_upd["ok"] is False
+    assert r_after_upd["status"] == "cooldown_wait"
+    assert r_after_upd["remaining_sec"] == pytest.approx(260.0)
+
+    # Complete Updates #2..#5 with 315s spacing between each update
+    for upd_idx in range(2, MAX_FREE_UPDATES_PER_SUBMISSION + 1):
         enqueue_bundle(b1, outbox_root=outbox, mode="update", cluster_id="CL-0001")
+        fake_now[0] += 315.0
         r_upd = submitter.submit_next("page-202", outbox_root=outbox, profile_path=profile_path, state_path=state_path)
         assert r_upd["ok"] is True, f"Update #{upd_idx} failed: {r_upd}"
         assert r_upd["status"] == "submitted"
@@ -426,7 +455,7 @@ def test_cooldown_310s_free_update_bypass_cap_and_live_http_gate(tmp_path: Path)
     assert len(list_queue(outbox)["failed"]) == 1
 
     # 5. Advance clock past 310s -> second v1 succeeds; third dead/parked v1 rejected & moved to failed/
-    fake_now[0] += 215.0
+    fake_now[0] += 315.0
     r2_ok = submitter.submit_next("page-202", outbox_root=outbox, profile_path=profile_path, state_path=state_path)
     assert r2_ok["status"] == "submitted"
     assert r2_ok["seed_domain"] == "two-slot.xyz"
@@ -583,3 +612,460 @@ def test_zero_em_dash_in_orca_submitter_files() -> None:
     for p in files:
         txt = p.read_text(encoding="utf-8")
         assert "\u2014" not in txt, f"Forbidden em-dash found in {p}"
+
+
+IMPHNEN_LOCKED_SNAPSHOT = """
+page: 78a2c544-d5c9-4c4e-bc45-469a13c7f4e3
+Submit dibuka dalam, Hackathon Berantas Web Ilegal di Indo - https://imphnen.dev/hackaton-anti-judol/submit
+- link "Tim saya" [ref=e5]
+- region "Submit dibuka dalam" [ref=e6]
+  - heading "Submit dibuka dalam" [level=1, ref=e13]
+  - radio "Satu link" [checked=true, ref=e23]
+  - radio "Banyak sekaligus" [checked=false, ref=e24]
+  - textbox "Link atau domain" [disabled, ref=e25]
+  - textbox "Catatan (opsional) 0/140" [disabled, ref=e20]
+  - button "Tambah bukti" [expanded=false, disabled, ref=e26]
+  - button "Submit entri" [disabled, ref=e21]
+"""
+
+IMPHNEN_UNLOCKED_SNAPSHOT = """
+page: 78a2c544-d5c9-4c4e-bc45-469a13c7f4e3
+Submit entri - https://imphnen.dev/hackaton-anti-judol/submit
+- link "Tim saya" [ref=e5]
+- region "Submit entri" [ref=e6]
+  - radio "Satu link" [checked=true, ref=e23]
+  - radio "Banyak sekaligus" [checked=false, ref=e24]
+  - textbox "Link atau domain" [ref=e25]
+  - textbox "Catatan (opsional) 0/140" [ref=e20]
+  - button "Tambah bukti" [expanded=false, ref=e26]
+  - button "Submit entri" [ref=e21]
+"""
+
+
+def test_real_imphnen_portal_snapshot_locked_and_unlocked(tmp_path: Path) -> None:
+    profile_path = tmp_path / "h303_submit_profile.json"
+    outbox = tmp_path / "h303_outbox"
+    state_path = tmp_path / "h303_autopilot_state.json"
+
+    b1 = _make_valid_bundle(tmp_path / "src", seed_domain="real-portal88.xyz", submission_id="SUB-000010", cluster_id="CL-REAL-1")
+    enqueue_bundle(b1, outbox_root=outbox, mode="v1")
+
+    # 1. Pre-00:00 WIB locked snapshot maps all 6 real controls and detects form_locked cleanly
+    rec_locked = _MockOrcaRecorder(snapshot_text=IMPHNEN_LOCKED_SNAPSHOT)
+    driver_locked = OrcaBrowserDriver(orca_bin="orca", runner=rec_locked)
+    insp = inspect_submit_form(driver_locked, "78a2c544-d5c9-4c4e-bc45-469a13c7f4e3", profile_path=profile_path)
+    assert insp["ok"] is True
+    assert insp["form_locked"] is True
+    assert insp["portal_url"] == DEFAULT_PORTAL_SUBMIT_URL
+    fields = insp["fields"]
+    assert fields["mode_single"]["ref"] == "@e23"
+    assert fields["mode_single"]["checked"] is True
+    assert fields["mode_bulk"]["ref"] == "@e24"
+    assert fields["seed_domain"]["ref"] == "@e25"
+    assert fields["seed_domain"]["disabled"] is True
+    assert fields["notes"]["ref"] == "@e20"
+    assert fields["add_evidence_button"]["ref"] == "@e26"
+    assert fields["submit_button"]["ref"] == "@e21"
+    assert fields["submit_button"]["role"] == "button"
+    assert fields["submit_button"]["disabled"] is True
+
+    # 2. Attempting submit_next on locked form halts safely with form_locked and preserves pending queue
+    locked_res = submit_next(
+        "78a2c544-d5c9-4c4e-bc45-469a13c7f4e3",
+        outbox_root=outbox,
+        profile_path=profile_path,
+        state_path=state_path,
+        driver=driver_locked,
+        dry_run=True,
+        live_check_fn=lambda d: (True, f"LIVE_200:{d}"),
+    )
+    assert locked_res["ok"] is False
+    assert locked_res["status"] == "form_locked"
+    assert len(list_queue(outbox)["pending"]) == 1
+
+    # 3. Unlocked portal snapshot dry-run fills seed_domain + <=140-char notes and skips submit click
+    rec_open = _MockOrcaRecorder(snapshot_text=IMPHNEN_UNLOCKED_SNAPSHOT)
+    driver_open = OrcaBrowserDriver(orca_bin="orca", runner=rec_open)
+    open_res = submit_next(
+        "78a2c544-d5c9-4c4e-bc45-469a13c7f4e3",
+        outbox_root=outbox,
+        profile_path=profile_path,
+        state_path=state_path,
+        driver=driver_open,
+        dry_run=True,
+        live_check_fn=lambda d: (True, f"LIVE_200:{d}"),
+    )
+    assert open_res["ok"] is True
+    assert open_res["status"] == "dry_run_ready"
+    assert open_res["clicked_submit"] is False
+    fill_cmds = [c for c in rec_open.commands if c[1] == "fill"]
+    assert len(fill_cmds) == 2
+    assert "@e25" in fill_cmds[0] and "real-portal88.xyz" in fill_cmds[0]
+    assert "@e20" in fill_cmds[1]
+    note_val = fill_cmds[1][fill_cmds[1].index("--value") + 1]
+    assert len(note_val) <= 140
+    assert "\u2014" not in note_val
+
+
+def test_orca_envelope_tab_resolution_auto_open_and_browser_config(tmp_path: Path, monkeypatch: Any) -> None:
+    # 1. Verify real Orca JSON envelope unwrapping and browserPageId extraction (never JSON-RPC id)
+    envelope_tabs = {
+        "id": "rpc-req-999",
+        "ok": True,
+        "result": {
+            "tabs": [
+                {
+                    "browserPageId": "tab-unloaded",
+                    "url": DEFAULT_PORTAL_SUBMIT_URL,
+                    "active": False,
+                    "loaded": False,
+                },
+                {
+                    "browserPageId": "tab-live-loaded",
+                    "url": DEFAULT_PORTAL_SUBMIT_URL,
+                    "active": True,
+                    "loaded": True,
+                },
+            ]
+        },
+    }
+    created_envelope = {
+        "id": "rpc-create-777",
+        "ok": True,
+        "result": {"browserPageId": "tab-created-visible", "url": DEFAULT_PORTAL_SUBMIT_URL},
+    }
+    assert extract_tab_page_id(created_envelope) == "tab-created-visible"
+
+    monkeypatch.delenv("H303_ORCA_PAGE_ID", raising=False)
+
+    def _runner_existing(cmd: list[str]) -> tuple[int, str, str]:
+        if cmd[1:3] == ["tab", "list"]:
+            return 0, json.dumps(envelope_tabs), ""
+        return 0, json.dumps({"ok": True}), ""
+
+    driver_existing = OrcaBrowserDriver(orca_bin="orca", runner=_runner_existing)
+    page_id, src = ensure_portal_page(driver_existing, portal_url=DEFAULT_PORTAL_SUBMIT_URL)
+    assert page_id == "tab-live-loaded"
+    assert src == "existing_portal_tab"
+
+    # 2. When no matching tab is open, ensure_portal_page opens a visible tab with --focus
+    seen_create_cmds: list[list[str]] = []
+
+    def _runner_missing(cmd: list[str]) -> tuple[int, str, str]:
+        if cmd[1:3] == ["tab", "list"]:
+            return 0, json.dumps({"id": "rpc-1", "ok": True, "result": {"tabs": []}}), ""
+        if cmd[1:3] == ["tab", "create"]:
+            seen_create_cmds.append(list(cmd))
+            return 0, json.dumps(created_envelope), ""
+        return 0, json.dumps({"ok": True}), ""
+
+    driver_missing = OrcaBrowserDriver(orca_bin="orca", runner=_runner_missing)
+    created_id, src2 = ensure_portal_page(driver_missing, portal_url=DEFAULT_PORTAL_SUBMIT_URL, open_if_missing=True, focus=True)
+    assert created_id == "tab-created-visible"
+    assert src2 == "created_portal_tab"
+    assert seen_create_cmds and "--focus" in seen_create_cmds[0]
+
+    # 3. Verify H303_HEADLESS env resolution + explicit override
+    monkeypatch.setenv("H303_HEADLESS", "false")
+    assert resolve_playwright_headless() is False
+    assert resolve_playwright_headless(True) is True
+    monkeypatch.setenv("H303_HEADLESS", "true")
+    assert resolve_playwright_headless() is True
+    assert resolve_playwright_headless(False) is False
+
+    # 4. Verify NetraClient normalizes both official Netra hosts to /v1
+    nc_new = NetraClient(api_key="", base_url="https://api.netraruntime.com")
+    assert nc_new.base_url == NETRA_ENDPOINT == "https://api.netraruntime.com/v1"
+    nc_legacy = NetraClient(api_key="", base_url="https://api.netra.sh")
+    assert nc_legacy.base_url == "https://api.netra.sh/v1"
+
+
+PLAYBOOK_EMPTY_SUBMIT_SNAPSHOT = """
+page: 78a2c544-d5c9-4c4e-bc45-469a13c7f4e3
+Submit: 1 seed domain, claims.json, dan PDF dossier - https://imphnen.dev/hackaton-anti-judol/submit
+- link "Tim saya" [ref=e2]
+- link "Kirim submission" [ref=e3]
+- heading "Submit: 1 seed domain, claims.json, dan PDF dossier" [level=1, ref=e4]
+- button "contoh-claims.json" [ref=e5]
+- button "contoh-submission.pdf" [ref=e6]
+- tab "Pilih file" [ref=e7]
+- tab "Tempel isi" [ref=e8]
+- button "Pilih claims.json" [ref=e9]
+- button "Pilih dossier PDF" [ref=e10]
+- button "Kirim submission" [disabled, ref=e11]
+"""
+
+PLAYBOOK_PREVIEW_NEW_SNAPSHOT = """
+page: 78a2c544-d5c9-4c4e-bc45-469a13c7f4e3
+Submit: 1 seed domain, claims.json, dan PDF dossier - https://imphnen.dev/hackaton-anti-judol/submit
+- link "Tim saya" [ref=e2]
+- link "Kirim submission" [ref=e3]
+- button "contoh-claims.json" [ref=e5]
+- button "contoh-submission.pdf" [ref=e6]
+- tab "Pilih file" [ref=e7]
+- tab "Tempel isi" [ref=e8]
+- button "Pilih claims.json" [ref=e9]
+- button "Pilih dossier PDF" [ref=e10]
+- region "Submission baru: playbook-live88.xyz, 4 item, perkiraan 6 poin sementara" [ref=e20]
+- button "Kirim submission baru" [ref=e25]
+"""
+
+PLAYBOOK_PREVIEW_UPDATE_SNAPSHOT = """
+page: 78a2c544-d5c9-4c4e-bc45-469a13c7f4e3
+Submit: 1 seed domain, claims.json, dan PDF dossier - https://imphnen.dev/hackaton-anti-judol/submit
+- link "Tim saya" [ref=e2]
+- link "Kirim submission" [ref=e3]
+- button "Pilih claims.json" [ref=e9]
+- button "Pilih dossier PDF" [ref=e10]
+- region "Update ke-1 dari 5 untuk playbook-live88.xyz: setelah ini sisa 4 update" [ref=e30]
+- button "Kirim update ke-1 dari 5" [ref=e35]
+"""
+
+PLAYBOOK_PREVIEW_IGNORED_SNAPSHOT = """
+page: 78a2c544-d5c9-4c4e-bc45-469a13c7f4e3
+Submit: 1 seed domain, claims.json, dan PDF dossier - https://imphnen.dev/hackaton-anti-judol/submit
+- button "Pilih claims.json" [ref=e9]
+- button "Pilih dossier PDF" [ref=e10]
+- region "Diabaikan (1 item)" [ref=e40]
+  - ACT_TICKET: ref_id kosong atau tidak valid
+- button "Kirim submission baru" [ref=e45]
+"""
+
+PLAYBOOK_COOLDOWN_BANNER_SNAPSHOT = """
+page: 78a2c544-d5c9-4c4e-bc45-469a13c7f4e3
+Submit: 1 seed domain, claims.json, dan PDF dossier - https://imphnen.dev/hackaton-anti-judol/submit
+- region "Submit berikutnya, baru atau update, bisa dikirim dalam 04:54. Pilih file dan tombol kirim dikunci sampai jeda selesai." [ref=e50]
+- button "Pilih claims.json" [disabled, ref=e9]
+- button "Pilih dossier PDF" [disabled, ref=e10]
+- button "Kirim submission" [disabled, ref=e11]
+"""
+
+
+def test_playbook_dual_upload_ui_diabaikan_guard_and_cooldown_banner(tmp_path: Path) -> None:
+    outbox = tmp_path / "h303_outbox"
+    profile_path = tmp_path / "h303_submit_profile.json"
+    state_path = tmp_path / "h303_autopilot_state.json"
+
+    b1 = _make_valid_bundle(
+        tmp_path / "src",
+        seed_domain="playbook-live88.xyz",
+        submission_id="SUB-000303",
+        cluster_id="CL-PB-1",
+    )
+    enqueue_bundle(b1, outbox_root=outbox, mode="v1")
+
+    # 1. Inspect Playbook empty dual-upload UI: ignores contoh-* templates, maps upload pickers, NOT falsely form_locked!
+    rec_insp = _MockOrcaRecorder(snapshot_text=PLAYBOOK_EMPTY_SUBMIT_SNAPSHOT)
+    insp = inspect_submit_form(
+        OrcaBrowserDriver(orca_bin="orca", runner=rec_insp),
+        "78a2c544-d5c9-4c4e-bc45-469a13c7f4e3",
+        profile_path=profile_path,
+    )
+    assert insp["ok"] is True
+    assert insp["ui_mode"] == "dual_upload"
+    assert insp["form_locked"] is False
+    assert insp["fields"]["claims_file"]["ref"] == "@e9"
+    assert insp["fields"]["claims_file"]["action"] == "upload"
+    assert insp["fields"]["dossier_pdf"]["ref"] == "@e10"
+    assert insp["fields"]["dossier_pdf"]["action"] == "upload"
+    assert insp["fields"]["claims_paste_tab"]["ref"] == "@e8"
+    assert insp["fields"]["submit_button"]["ref"] == "@e11"
+
+    # 2. Yellow cooldown banner parser extracts exact 04:54 -> 294 seconds and halts with cooldown_wait
+    cd = detect_portal_cooldown(PLAYBOOK_COOLDOWN_BANNER_SNAPSHOT)
+    assert cd is not None
+    assert cd["remaining_sec"] == 294
+    assert cd["countdown_text"] == "04:54"
+
+    rec_cd = _MockOrcaRecorder(snapshot_text=PLAYBOOK_COOLDOWN_BANNER_SNAPSHOT)
+    cd_res = submit_next(
+        "78a2c544-d5c9-4c4e-bc45-469a13c7f4e3",
+        outbox_root=outbox,
+        profile_path=profile_path,
+        state_path=state_path,
+        driver=OrcaBrowserDriver(orca_bin="orca", runner=rec_cd),
+        live_check_fn=lambda d: (True, f"LIVE_200:{d}"),
+    )
+    assert cd_res["ok"] is False
+    assert cd_res["status"] == "cooldown_wait"
+    assert cd_res["cooldown_source"] == "portal_banner"
+    assert cd_res["remaining_sec"] == pytest.approx(294.0)
+    assert not any(c[1] in ("upload", "click") for c in rec_cd.commands)
+
+    # 3. Preview 'Diabaikan' guard aborts BEFORE clicking Submit and preserves pending bundle
+    assert detect_preview_ignored_items(PLAYBOOK_PREVIEW_NEW_SNAPSHOT) is None
+    ign = detect_preview_ignored_items(PLAYBOOK_PREVIEW_IGNORED_SNAPSHOT)
+    assert ign is not None
+    assert "ACT_TICKET" in ign["summary"]
+
+    snaps_ignored = [PLAYBOOK_EMPTY_SUBMIT_SNAPSHOT, PLAYBOOK_PREVIEW_IGNORED_SNAPSHOT]
+    cmds_ignored: list[list[str]] = []
+
+    def _runner_ignored(cmd: list[str]) -> tuple[int, str, str]:
+        cmds_ignored.append(list(cmd))
+        if cmd[1] == "snapshot":
+            return 0, snaps_ignored.pop(0) if snaps_ignored else PLAYBOOK_PREVIEW_IGNORED_SNAPSHOT, ""
+        return 0, json.dumps({"ok": True}), ""
+
+    ign_res = submit_next(
+        "78a2c544-d5c9-4c4e-bc45-469a13c7f4e3",
+        outbox_root=outbox,
+        profile_path=profile_path,
+        state_path=state_path,
+        driver=OrcaBrowserDriver(orca_bin="orca", runner=_runner_ignored),
+        live_check_fn=lambda d: (True, f"LIVE_200:{d}"),
+    )
+    assert ign_res["ok"] is False
+    assert ign_res["status"] == "preview_has_ignored_items"
+    assert ign_res["clicked_submit"] is False
+    assert "ACT_TICKET" in ign_res["ignored_warning"]["summary"]
+    assert not any(c[1] == "click" for c in cmds_ignored)
+    assert len(list_queue(outbox)["pending"]) == 1
+
+    # 4. Clean Playbook v1 flow: uploads BOTH claims.json & dossier.pdf, re-snapshots, clicks active "Kirim submission baru" (@e25)
+    fake_now = [1_780_000_000.0]
+    snaps_new = [PLAYBOOK_EMPTY_SUBMIT_SNAPSHOT, PLAYBOOK_PREVIEW_NEW_SNAPSHOT]
+    cmds_new: list[list[str]] = []
+
+    def _runner_new(cmd: list[str]) -> tuple[int, str, str]:
+        cmds_new.append(list(cmd))
+        if cmd[1] == "snapshot":
+            return 0, snaps_new.pop(0) if snaps_new else PLAYBOOK_PREVIEW_NEW_SNAPSHOT, ""
+        if cmd[1] == "screenshot":
+            return 0, "", ""
+        return 0, json.dumps({"ok": True, "message": "Submission masuk"}), ""
+
+    v1_res = submit_next(
+        "78a2c544-d5c9-4c4e-bc45-469a13c7f4e3",
+        outbox_root=outbox,
+        profile_path=profile_path,
+        state_path=state_path,
+        driver=OrcaBrowserDriver(orca_bin="orca", runner=_runner_new),
+        clock_fn=lambda: fake_now[0],
+        live_check_fn=lambda d: (True, f"LIVE_200:{d}"),
+    )
+    assert v1_res["ok"] is True
+    assert v1_res["status"] == "submitted"
+    upload_cmds_v1 = [c for c in cmds_new if c[1] == "upload"]
+    assert len(upload_cmds_v1) == 2
+    assert any("claims.json" in " ".join(c) for c in upload_cmds_v1)
+    assert any("dossier.pdf" in " ".join(c) for c in upload_cmds_v1)
+    click_cmds_v1 = [c for c in cmds_new if c[1] == "click"]
+    assert len(click_cmds_v1) == 1
+    assert "@e25" in click_cmds_v1[0]
+
+    # 5. Clean Playbook Update flow: enforces 310s cooldown, uploads BOTH files again, clicks "Kirim update ke-1 dari 5" (@e35)
+    enqueue_bundle(b1, outbox_root=outbox, mode="update", cluster_id="CL-PB-1")
+    fake_now[0] += 315.0
+    snaps_upd = [PLAYBOOK_EMPTY_SUBMIT_SNAPSHOT, PLAYBOOK_PREVIEW_UPDATE_SNAPSHOT]
+    cmds_upd: list[list[str]] = []
+
+    def _runner_upd(cmd: list[str]) -> tuple[int, str, str]:
+        cmds_upd.append(list(cmd))
+        if cmd[1] == "snapshot":
+            return 0, snaps_upd.pop(0) if snaps_upd else PLAYBOOK_PREVIEW_UPDATE_SNAPSHOT, ""
+        if cmd[1] == "screenshot":
+            return 0, "", ""
+        return 0, json.dumps({"ok": True, "message": "Update masuk"}), ""
+
+    upd_res = submit_next(
+        "78a2c544-d5c9-4c4e-bc45-469a13c7f4e3",
+        outbox_root=outbox,
+        profile_path=profile_path,
+        state_path=state_path,
+        driver=OrcaBrowserDriver(orca_bin="orca", runner=_runner_upd),
+        clock_fn=lambda: fake_now[0],
+        live_check_fn=lambda d: (True, f"LIVE_200:{d}"),
+    )
+    assert upd_res["ok"] is True
+    assert upd_res["status"] == "submitted"
+    assert upd_res["mode"] == "update"
+    upload_cmds_upd = [c for c in cmds_upd if c[1] == "upload"]
+    assert len(upload_cmds_upd) == 2
+    assert any("claims.json" in " ".join(c) for c in upload_cmds_upd)
+    assert any("dossier.pdf" in " ".join(c) for c in upload_cmds_upd)
+    click_cmds_upd = [c for c in cmds_upd if c[1] == "click"]
+    assert len(click_cmds_upd) == 1
+    assert "@e35" in click_cmds_upd[0]
+
+
+LIVE_UNLOCKED_RADIO_DUAL_UPLOAD_SNAPSHOT = """
+Kirim Submission - Hackathon 303 - https://imphnen.dev/hackaton-anti-judol/submit
+- heading "Submit: 1 seed domain, claims.json, dan PDF dossier" [level=1, ref=e14]
+- link "contoh-claims.json" [ref=e18]
+- link "contoh-submission.pdf" [ref=e19]
+- radio "Pilih file" [checked=true, ref=e25]
+- radio "Tempel isi" [checked=false, ref=e26]
+- button "Pilih claims.json" [ref=e22]
+- button "Pilih dossier PDF" [ref=e23]
+- button "Kirim submission" [disabled, ref=e24]
+"""
+
+
+def test_live_unlocked_dual_upload_radio_controls_mapping_and_mode_switch(tmp_path: Path) -> None:
+    outbox = tmp_path / "h303_outbox"
+    profile_path = tmp_path / "h303_submit_profile.json"
+    state_path = tmp_path / "h303_autopilot_state.json"
+
+    rec_insp = _MockOrcaRecorder(snapshot_text=LIVE_UNLOCKED_RADIO_DUAL_UPLOAD_SNAPSHOT)
+    insp = inspect_submit_form(
+        OrcaBrowserDriver(orca_bin="orca", runner=rec_insp),
+        "819b4074-ac49-4c85-88ae-810fa6d8d247",
+        profile_path=profile_path,
+    )
+    assert insp["ok"] is True
+    assert insp["ui_mode"] == "dual_upload"
+    assert insp["form_locked"] is False
+    assert insp["fields"]["claims_file_tab"]["ref"] == "@e25"
+    assert insp["fields"]["claims_file_tab"]["role"] == "radio"
+    assert insp["fields"]["claims_file_tab"]["checked"] is True
+    assert insp["fields"]["claims_paste_tab"]["ref"] == "@e26"
+    assert insp["fields"]["claims_paste_tab"]["role"] == "radio"
+    assert insp["fields"]["claims_paste_tab"]["checked"] is False
+    assert insp["fields"]["claims_file"]["ref"] == "@e22"
+    assert insp["fields"]["claims_file"]["action"] == "upload"
+    assert insp["fields"]["dossier_pdf"]["ref"] == "@e23"
+    assert insp["fields"]["dossier_pdf"]["action"] == "upload"
+    assert insp["fields"]["submit_button"]["ref"] == "@e24"
+    assert insp["fields"]["submit_button"]["disabled"] is True
+
+    # If portal radio was left on "Tempel isi" (Pilih file checked=false), submit_next clicks @e25 first
+    b = _make_valid_bundle(
+        tmp_path / "src",
+        seed_domain="radio-live88.xyz",
+        submission_id="SUB-000404",
+        cluster_id="CL-RAD-1",
+    )
+    enqueue_bundle(b, outbox_root=outbox, mode="v1")
+    unchecked_snap = LIVE_UNLOCKED_RADIO_DUAL_UPLOAD_SNAPSHOT.replace(
+        'radio "Pilih file" [checked=true, ref=e25]',
+        'radio "Pilih file" [checked=false, ref=e25]',
+    ).replace(
+        'radio "Tempel isi" [checked=false, ref=e26]',
+        'radio "Tempel isi" [checked=true, ref=e26]',
+    )
+    snaps = [unchecked_snap, PLAYBOOK_PREVIEW_NEW_SNAPSHOT]
+    cmds: list[list[str]] = []
+
+    def _runner(cmd: list[str]) -> tuple[int, str, str]:
+        cmds.append(list(cmd))
+        if cmd[1] == "snapshot":
+            return 0, snaps.pop(0) if snaps else PLAYBOOK_PREVIEW_NEW_SNAPSHOT, ""
+        return 0, json.dumps({"ok": True}), ""
+
+    dry_res = submit_next(
+        "819b4074-ac49-4c85-88ae-810fa6d8d247",
+        outbox_root=outbox,
+        profile_path=profile_path,
+        state_path=state_path,
+        driver=OrcaBrowserDriver(orca_bin="orca", runner=_runner),
+        dry_run=True,
+        live_check_fn=lambda d: (True, f"LIVE_200:{d}"),
+    )
+    assert dry_res["ok"] is True
+    assert dry_res["status"] == "dry_run_ready"
+    assert cmds[1][1] == "click" and "@e25" in cmds[1]
+    upload_cmds = [c for c in cmds if c[1] == "upload"]
+    assert len(upload_cmds) == 2
+    assert any("--element" in c and "@e22" in c for c in upload_cmds)
+    assert any("--element" in c and "@e23" in c for c in upload_cmds)

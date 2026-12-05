@@ -23,8 +23,10 @@ from typing import Any
 from r303.hackathon303.dossier_builder import (
     DEFAULT_AI_USED_ENTRY,
     ITEM_CATALOG,
+    MAX_CLUSTER_CLAIM_DOMAINS,
     TEMPLATES_DIR,
     calculate_submission_score,
+    is_unsupported_deep_item,
 )
 from r303.hackathon303.evidence_collector import EvidenceBundle, format_wib_human, now_wib_iso
 from r303.hackathon303.netra_client import (
@@ -163,6 +165,7 @@ def audit_three_zero_score_traps(
         issues.append("TRAP_3_EVIDENCE_PAGE: claims array is empty")
     else:
         max_pages = len(pdf_page_texts) if pdf_page_texts is not None else pdf_page_count
+        seen_codes: set[str] = set()
         for idx, entry in enumerate(claims_list):
             if not isinstance(entry, dict):
                 evidence_pages_valid = False
@@ -170,8 +173,15 @@ def audit_three_zero_score_traps(
                 continue
             code = str(entry.get("item_code") or "").strip()
             pg = entry.get("evidence_page")
-            if code not in ITEM_CATALOG:
+            if is_unsupported_deep_item(code):
+                issues.append(f"UNSUPPORTED_DEEP_ITEM: {code!r} is rejected on imphnen.dev (CONTEXT.md)")
+            elif code not in ITEM_CATALOG:
                 issues.append(f"UNKNOWN_ITEM_CODE: {code!r}")
+            if code:
+                if code in seen_codes:
+                    issues.append(f"DUPLICATE_ITEM_CODE: {code!r} appears more than once (CONTEXT.md)")
+                else:
+                    seen_codes.add(code)
             if isinstance(pg, bool) or not isinstance(pg, int) or pg < 1:
                 evidence_pages_valid = False
                 issues.append(f"TRAP_3_EVIDENCE_PAGE: {code} has invalid 1-indexed evidence_page={pg!r}")
@@ -190,6 +200,12 @@ def audit_three_zero_score_traps(
                 if not ref_id or ref_id.upper() in _PLACEHOLDER_REF_TOKENS:
                     no_fabricated_refs = False
                     issues.append(f"FABRICATED_OR_MISSING_REF_ID: {code} has invalid ref_id={ref_id!r}")
+
+    cluster_claim = claims_payload.get("cluster_claim")
+    if isinstance(cluster_claim, list) and len(cluster_claim) > MAX_CLUSTER_CLAIM_DOMAINS:
+        issues.append(
+            f"CLUSTER_CLAIM_OVER_LIMIT: cluster_claim has {len(cluster_claim)} domains (max {MAX_CLUSTER_CLAIM_DOMAINS} per CONTEXT.md)"
+        )
 
     serialized = json.dumps(claims_payload, ensure_ascii=False)
     no_em_dash = "\u2014" not in serialized

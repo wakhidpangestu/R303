@@ -255,10 +255,13 @@ def normalize_seed_domain(raw: str) -> str:
     norm = canonicalize_url(raw)
     if norm is None:
         raise ValueError(f"Invalid seed_domain: {raw!r}")
-    if norm.path:
-        # Strict seed_domain is bare host without path
-        norm = canonicalize_url(norm.host)
-        if norm is None:
+    host = norm.host
+    while host.startswith("www."):
+        host = host[4:]
+    if norm.path or host != norm.host:
+        # Strict seed_domain is bare host without path or www. prefix
+        norm = canonicalize_url(host)
+        if norm is None or norm.host.startswith("www."):
             raise ValueError(f"Invalid seed_domain host: {raw!r}")
     if is_allowlisted(norm.host, norm.root_domain, ""):
         raise ValueError(f"Refusing allowlisted domain as seed_domain: {norm.host}")
@@ -1343,8 +1346,13 @@ def collect_passive_evidence(
         # 9. Passive A.3 checks (read-only static JS sourcemap & sitemap metadata, NO brute-force)
         if html:
             bundle.sourcemap_findings = _check_passive_sourcemaps(http_client, rp, robots_fetched, html, bundle.final_url or root_url)
+            if bundle.sourcemap_findings:
+                bundle.passive_asset_notes.append(
+                    f"Ditemukan {len(bundle.sourcemap_findings)} JS sourcemap publik pasif "
+                    "(dicatat sebagai konteks pendukung dossier; item DEEP_* tidak diklaim di imphnen.dev sesuai CONTEXT.md)."
+                )
         bundle.passive_asset_notes.append(
-            "Pemeriksaan aset statis dilakukan 100% pasif (hanya tautan yang dirujuk HTML/robots.txt, tanpa brute-force path atau DEEP_WRITE)."
+            "Pemeriksaan aset statis dilakukan 100% pasif (hanya tautan yang dirujuk HTML/robots.txt, tanpa brute-force path atau klaim DEEP_*)."
         )
 
         # 10. Cluster enrichment if provided
@@ -1390,9 +1398,10 @@ def suggest_eligible_items(bundle: EvidenceBundle) -> list[str]:
         if len(bundle.cluster_domains) >= 10:
             items.append("KLASTER_10")
 
-    # A.3 passive static
-    if bundle.sourcemap_findings:
-        items.append("DEEP_SOURCEMAP")
+    # A.3 passive static: CONTEXT.md excludes all DEEP_* codes on imphnen.dev.
+    # Keep passive sourcemap findings as supplementary dossier evidence and support EVID_FINGERPRINT only.
+    if bundle.sourcemap_findings and "EVID_FINGERPRINT" not in items:
+        items.append("EVID_FINGERPRINT")
 
     # A.4 Uang & Legal
     pay = bundle.payment_evidence or {}
@@ -1425,7 +1434,7 @@ def suggest_eligible_items(bundle: EvidenceBundle) -> list[str]:
     if legal.get("inconsistencies"):
         items.append("LEGAL_INCONSISTENT")
 
-    return list(dict.fromkeys(items))
+    return [code for code in dict.fromkeys(items) if not str(code).upper().startswith("DEEP_")]
 
 
 # --------------------------------------------------------------------------- Static Offline APK Inspector

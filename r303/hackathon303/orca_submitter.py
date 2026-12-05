@@ -8,8 +8,8 @@ Safety & Compliance Rules:
   reCAPTCHA, hCaptcha, Cloudflare challenge, or unauthenticated login screen.
 - Strict Anti-DQ Pre-Submit Gate: enforces Lampiran C validation, live HTTP 200 OK non-parked
   check via r303.ssrf, found_at <= 24h freshness, ai_used Netra DeepSeek Uncensored, 310s
-  cooldown between new v1 submissions, duplicate domain/cluster guard, and <= 5 Free Updates
-  per submission_id.
+  cooldown between all submissions (both new v1 and updates), duplicate domain/cluster guard,
+  preview Diabaikan warning guard, and <= 5 Free Updates per submission_id.
 - Zero em-dash characters anywhere in code, docstrings, comments, or output.
 """
 
@@ -48,13 +48,24 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_OUTBOX_ROOT = settings.data_dir / "h303_outbox"
 DEFAULT_SUBMIT_PROFILE_PATH = settings.data_dir / "h303_submit_profile.json"
+DEFAULT_PORTAL_SUBMIT_URL = "https://imphnen.dev/hackaton-anti-judol/submit"
 
 DEFAULT_COOLDOWN_SEC = 310
 MAX_FULL_WEIGHT_SUBMISSIONS = 60
 MAX_FREE_UPDATES_PER_SUBMISSION = MAX_FREE_UPDATES
 MAX_FOUND_AT_AGE_HOURS = 24
+MAX_PORTAL_NOTES_CHARS = 140
 
 OUTBOX_BUCKETS: tuple[str, ...] = ("pending", "submitted", "updates", "failed")
+
+
+def get_default_portal_submit_url() -> str:
+    """Return configured Hackathon 303 portal submit URL (env override or official default)."""
+    return (
+        os.getenv("H303_PORTAL_SUBMIT_URL", "").strip()
+        or getattr(settings, "h303_portal_submit_url", "")
+        or DEFAULT_PORTAL_SUBMIT_URL
+    )
 
 
 # --------------------------------------------------------------------------- Custom Errors
@@ -536,6 +547,126 @@ def _parse_json_output(raw: str) -> Any:
         return {"raw_output": text}
 
 
+def extract_tab_page_id(tab_obj: Any) -> str:
+    """Extract stable Orca browserPageId from a tab object or Orca CLI JSON envelope."""
+    if not isinstance(tab_obj, dict):
+        return ""
+    # Unwrap Orca CLI JSON envelope: {"id": <rpc_id>, "ok": true, "result": {...}}
+    result = tab_obj.get("result")
+    if isinstance(result, dict):
+        inner_tab = result.get("tab")
+        if isinstance(inner_tab, dict):
+            found = extract_tab_page_id(inner_tab)
+            if found:
+                return found
+        for key in ("browserPageId", "pageId", "page_id"):
+            val = str(result.get(key) or "").strip()
+            if val:
+                return val
+        if "ok" not in result:
+            val = str(result.get("id") or "").strip()
+            if val:
+                return val
+    for key in ("browserPageId", "pageId", "page_id"):
+        val = str(tab_obj.get(key) or "").strip()
+        if val:
+            return val
+    # Only fall back to 'id' on plain tab dicts, never on JSON-RPC envelope {"id": ..., "ok": ...}
+    if "ok" not in tab_obj and "result" not in tab_obj:
+        val = str(tab_obj.get("id") or "").strip()
+        if val:
+            return val
+    return ""
+
+
+def _normalize_url_match_key(url: str) -> str:
+    raw = (url or "").strip().lower()
+    for prefix in ("https://", "http://"):
+        if raw.startswith(prefix):
+            raw = raw[len(prefix) :]
+            break
+    raw = raw.split("#", 1)[0].split("?", 1)[0].rstrip("/")
+    return raw
+
+
+def ensure_portal_page(
+    driver: "OrcaBrowserDriver",
+    *,
+    page_id: str = "",
+    portal_url: str = "",
+    profile_path: Path | str | None = None,
+    open_if_missing: bool = True,
+    focus: bool = True,
+) -> tuple[str, str]:
+    """Resolve an active Orca browser tab for the submit portal, opening one visibly if missing.
+
+    Returns (resolved_page_id, resolution_source).
+    """
+    explicit = (page_id or "").strip()
+    if explicit:
+        return explicit, "explicit"
+
+    target_url = (portal_url or "").strip() or get_default_portal_submit_url()
+    target_key = _normalize_url_match_key(target_url)
+
+    try:
+        tabs = driver.tab_list(all_worktrees=True)
+    except OrcaBrowserError:
+        tabs = driver.tab_list()
+
+    tabs_by_id: dict[str, dict[str, Any]] = {}
+    for tab in tabs:
+        tid = extract_tab_page_id(tab)
+        if tid:
+            tabs_by_id[tid] = tab
+
+    # 1. Preferred env H303_ORCA_PAGE_ID if still open
+    env_page = os.getenv("H303_ORCA_PAGE_ID", "").strip()
+    if env_page and env_page in tabs_by_id:
+        return env_page, "env_h303_orca_page_id"
+
+    # 2. Saved profile page_id if still open
+    if profile_path is not None:
+        prof = _read_json_file(Path(profile_path))
+        prof_page = str(prof.get("page_id") or "").strip()
+        if prof_page and prof_page in tabs_by_id:
+            return prof_page, "profile"
+
+    # 3. Existing open tab matching the portal URL (prefer loaded + active tabs)
+    if target_key and tabs:
+        matches: list[tuple[int, str]] = []
+        for tab in tabs:
+            tid = extract_tab_page_id(tab)
+            if not tid:
+                continue
+            tab_key = _normalize_url_match_key(str(tab.get("url") or ""))
+            if tab_key == target_key or (tab_key and target_key in tab_key):
+                score = (2 if tab.get("loaded") else 0) + (1 if tab.get("active") else 0)
+                matches.append((score, tid))
+        if matches:
+            matches.sort(key=lambda pair: pair[0], reverse=True)
+            return matches[0][1], "existing_portal_tab"
+
+    # 4. Open a visible Orca browser tab for the portal URL
+    if open_if_missing and target_url:
+        created = driver.tab_create(target_url, focus=focus)
+        created_id = extract_tab_page_id(created)
+        if created_id:
+            return created_id, "created_portal_tab"
+
+    # 5. Fallback to active or first available tab
+    if tabs:
+        first = next((t for t in tabs if t.get("active")), tabs[0])
+        tid = extract_tab_page_id(first)
+        if tid:
+            return tid, "active_tab_fallback"
+
+    raise OrcaBrowserError(
+        f"No Orca browser tab available and could not open {target_url!r}. "
+        "Open the submit portal in Orca Browser or pass --page <browserPageId>."
+    )
+
+
 class OrcaBrowserDriver:
     """Thin deterministic wrapper around verified Orca embedded browser CLI commands."""
 
@@ -575,18 +706,33 @@ class OrcaBrowserDriver:
             return _parse_json_output(stdout)
         return stdout
 
-    def tab_list(self) -> list[dict[str, Any]]:
-        data = self._run(["tab", "list", "--json"], expect_json=True)
+    def tab_list(self, *, all_worktrees: bool = False) -> list[dict[str, Any]]:
+        args = ["tab", "list"]
+        if all_worktrees:
+            args.extend(["--worktree", "all"])
+        args.append("--json")
+        data = self._run(args, expect_json=True)
         if isinstance(data, list):
             return data
         if isinstance(data, dict):
+            res = data.get("result")
+            if isinstance(res, list):
+                return res
+            if isinstance(res, dict):
+                for key in ("tabs", "pages", "items", "data"):
+                    if isinstance(res.get(key), list):
+                        return res[key]
             for key in ("tabs", "pages", "items", "data"):
                 if isinstance(data.get(key), list):
                     return data[key]
         return []
 
-    def tab_create(self, url: str) -> dict[str, Any]:
-        data = self._run(["tab", "create", "--url", str(url), "--json"], expect_json=True)
+    def tab_create(self, url: str, *, focus: bool = False) -> dict[str, Any]:
+        args = ["tab", "create", "--url", str(url)]
+        if focus:
+            args.append("--focus")
+        args.append("--json")
+        data = self._run(args, expect_json=True)
         return data if isinstance(data, dict) else {"result": data}
 
     def goto(self, page_id: str, url: str) -> dict[str, Any]:
@@ -661,9 +807,105 @@ _CAPTCHA_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 _PASSWORD_FIELD_RE = re.compile(r"\b(?:password|kata\s+sandi|passcode)\b", re.IGNORECASE)
 _LOGIN_BUTTON_RE = re.compile(r"\b(?:sign\s*in|log\s*in|login|masuk)\b", re.IGNORECASE)
 _SUBMISSION_FIELD_HINT_RE = re.compile(
-    r"\b(?:seed_domain|seed\s+domain|dossier|claims\.json|category_claim|kategori|found_at|waktu\s+temuan)\b",
+    r"\b(?:seed_domain|seed\s+domain|link\s+atau\s+domain|submit\s+entri|tambah\s+bukti|"
+    r"pilih\s+claims\.json|pilih\s+dossier\s+pdf|tempel\s+isi|kirim\s+submission|kirim\s+update|"
+    r"dossier|claims\.json|category_claim|kategori|found_at|waktu\s+temuan)\b",
     re.IGNORECASE,
 )
+
+_PORTAL_COOLDOWN_MMSS_RE = re.compile(
+    r"(?:bisa\s+dikirim\s+dalam|submit\s+berikutnya[^\n]{0,60}?dalam|"
+    r"jeda[^\n]{0,40}?dalam|tunggu[^\n]{0,40}?dalam)\s*(\d{1,2})\s*:\s*(\d{2})",
+    re.IGNORECASE,
+)
+_PORTAL_COOLDOWN_SEC_RE = re.compile(
+    r"(?:bisa\s+dikirim\s+dalam|jeda|tunggu|cooldown)[^\n]{0,40}?(\d{1,3})\s*(?:detik|sec|s\b)",
+    re.IGNORECASE,
+)
+_PORTAL_COOLDOWN_LOCK_RE = re.compile(
+    r"(?:pilih\s+file\s+dan\s+tombol\s+kirim\s+dikunci\s+sampai\s+jeda\s+selesai|"
+    r"dikunci\s+sampai\s+jeda\s+selesai|hitung\s+mundur\s+jeda)",
+    re.IGNORECASE,
+)
+_PRE_OPEN_LOCK_RE = re.compile(r"\bsubmit\s+dibuka\s+dalam\b", re.IGNORECASE)
+_PREVIEW_IGNORED_RE = re.compile(
+    r"(?:\bdiabaikan\b|\bitem\s+diabaikan\b|\bignored\s+items?\b|\bskipped\s+items?\b)",
+    re.IGNORECASE,
+)
+_ACTIVE_SUBMIT_LABEL_RE = re.compile(
+    r"\bkirim\s+(?:submission\s+baru|update(?:\s+ke-\d+(?:\s+dari\s+\d+)?)?)\b",
+    re.IGNORECASE,
+)
+
+
+def detect_portal_cooldown(snapshot_text: str) -> dict[str, Any] | None:
+    """Detect the Playbook 5-minute yellow cooldown banner and parse remaining seconds if visible."""
+    if not snapshot_text:
+        return None
+    lines = [ln.strip() for ln in snapshot_text.splitlines() if ln.strip()]
+    for ln in lines:
+        m_mmss = _PORTAL_COOLDOWN_MMSS_RE.search(ln)
+        if m_mmss:
+            mins = int(m_mmss.group(1))
+            secs = int(m_mmss.group(2))
+            rem = max(1, (mins * 60) + secs)
+            return {
+                "cooldown_active": True,
+                "remaining_sec": rem,
+                "countdown_text": f"{mins:02d}:{secs:02d}",
+                "matched_line": ln.replace("\u2014", "-")[:240],
+                "reason": f"Portal 5-minute cooldown active ({mins:02d}:{secs:02d} remaining): {ln.replace(chr(0x2014), '-')[:160]}",
+            }
+        m_sec = _PORTAL_COOLDOWN_SEC_RE.search(ln)
+        if m_sec and ("jeda" in ln.lower() or "bisa dikirim" in ln.lower() or "cooldown" in ln.lower()):
+            rem = max(1, int(m_sec.group(1)))
+            return {
+                "cooldown_active": True,
+                "remaining_sec": rem,
+                "countdown_text": f"{rem}s",
+                "matched_line": ln.replace("\u2014", "-")[:240],
+                "reason": f"Portal cooldown active ({rem}s remaining): {ln.replace(chr(0x2014), '-')[:160]}",
+            }
+        if _PORTAL_COOLDOWN_LOCK_RE.search(ln):
+            return {
+                "cooldown_active": True,
+                "remaining_sec": None,
+                "countdown_text": "",
+                "matched_line": ln.replace("\u2014", "-")[:240],
+                "reason": f"Portal cooldown lock active: {ln.replace(chr(0x2014), '-')[:160]}",
+            }
+    return None
+
+
+def detect_preview_ignored_items(snapshot_text: str) -> dict[str, Any] | None:
+    """Detect a Playbook preview 'Diabaikan' warning box so malformed/zero-point claims are never submitted blindly."""
+    if not snapshot_text:
+        return None
+    raw_lines = [ln.rstrip() for ln in snapshot_text.splitlines() if ln.strip()]
+    matched_lines: list[str] = []
+    for idx, raw_ln in enumerate(raw_lines):
+        clean_ln = raw_ln.strip().replace("\u2014", "-")
+        if _PREVIEW_IGNORED_RE.search(clean_ln):
+            matched_lines.append(clean_ln[:240])
+            base_indent = len(raw_ln) - len(raw_ln.lstrip(" "))
+            for nxt in raw_lines[idx + 1 : idx + 6]:
+                nxt_indent = len(nxt) - len(nxt.lstrip(" "))
+                nxt_clean = nxt.strip().replace("\u2014", "-")
+                if nxt_indent > base_indent or re.match(r"^(?:[-*]|\w+_[A-Z0-9_]+)\b", nxt_clean):
+                    if re.search(r"\bkirim\s+(?:submission|update)\b", nxt_clean, re.IGNORECASE):
+                        break
+                    matched_lines.append(nxt_clean[:240])
+                else:
+                    break
+            break
+    if not matched_lines:
+        return None
+    deduped = list(dict.fromkeys(matched_lines))
+    return {
+        "has_ignored_items": True,
+        "matched_lines": deduped,
+        "summary": " | ".join(deduped)[:500],
+    }
 
 
 def detect_portal_blocker(snapshot_text: str) -> dict[str, Any] | None:
@@ -708,8 +950,11 @@ def detect_portal_blocker(snapshot_text: str) -> dict[str, Any] | None:
 
 
 _REF_AT_RE = re.compile(r"(@e\d+)\b")
-_REF_BRACKET_RE = re.compile(r"\[(?:ref=)?@?(e\d+)\]")
+_REF_BRACKET_RE = re.compile(r"\[[^\]]*?\b(?:ref=)?@?(e\d+)\b[^\]]*\]")
 _REF_LEADING_RE = re.compile(r"^(?:[-*]\s*)?@?(e\d+)\b[:\s]")
+_BRACKET_DISABLED_RE = re.compile(r"\[[^\]]*\bdisabled\b[^\]]*\]", re.IGNORECASE)
+_BRACKET_CHECKED_RE = re.compile(r"\[[^\]]*\bchecked\s*=\s*(true|false)\b[^\]]*\]", re.IGNORECASE)
+_BRACKET_EXPANDED_RE = re.compile(r"\[[^\]]*\bexpanded\s*=\s*(true|false)\b[^\]]*\]", re.IGNORECASE)
 _QUOTED_RE = re.compile(r'"([^"]+)"|\'([^\']+)\'')
 
 _KNOWN_ROLES = (
@@ -718,6 +963,7 @@ _KNOWN_ROLES = (
     "combobox",
     "listbox",
     "select",
+    "tab",
     "button",
     "file",
     "checkbox",
@@ -725,6 +971,19 @@ _KNOWN_ROLES = (
     "link",
     "input",
     "searchbox",
+    "radiogroup",
+    "navigation",
+    "heading",
+    "region",
+    "group",
+)
+
+_NON_INPUT_ROLES: tuple[str, ...] = (
+    "region",
+    "heading",
+    "navigation",
+    "group",
+    "radiogroup",
 )
 
 
@@ -783,11 +1042,20 @@ def parse_interactive_snapshot(snapshot_text: str) -> list[dict[str, Any]]:
             cleaned = re.sub(r"^[-*:\s\[\]]+", "", cleaned).strip()
             label = cleaned
 
+        disabled = bool(_BRACKET_DISABLED_RE.search(line))
+        m_chk = _BRACKET_CHECKED_RE.search(line)
+        checked = (m_chk.group(1).lower() == "true") if m_chk else None
+        m_exp = _BRACKET_EXPANDED_RE.search(line)
+        expanded = (m_exp.group(1).lower() == "true") if m_exp else None
+
         elements.append({
             "ref": ref,
             "role": role,
-            "label": label,
-            "raw_line": line,
+            "label": label.replace("\u2014", "-"),
+            "raw_line": line.replace("\u2014", "-"),
+            "disabled": disabled,
+            "checked": checked,
+            "expanded": expanded,
         })
 
     return elements
@@ -804,52 +1072,105 @@ class _FieldSpec:
 
 _FIELD_SPECS: tuple[_FieldSpec, ...] = (
     _FieldSpec(
+        name="mode_single",
+        keywords=("satu link", "single link", "single"),
+        preferred_roles=("radio",),
+        disallowed_roles=("textbox", "textarea", "combobox", "select", "file", "link", *_NON_INPUT_ROLES),
+        default_action="click",
+    ),
+    _FieldSpec(
+        name="mode_bulk",
+        keywords=("banyak sekaligus", "bulk", "batch"),
+        preferred_roles=("radio",),
+        disallowed_roles=("textbox", "textarea", "combobox", "select", "file", "link", *_NON_INPUT_ROLES),
+        default_action="click",
+    ),
+    _FieldSpec(
         name="seed_domain",
-        keywords=("seed_domain", "seed domain", "domain", "url"),
+        keywords=("seed_domain", "seed domain", "link atau domain", "domain", "url"),
         preferred_roles=("textbox", "input", "searchbox", "textarea"),
-        disallowed_roles=("button", "file", "link"),
+        disallowed_roles=("button", "file", "link", "radio", *_NON_INPUT_ROLES),
+        default_action="fill",
+    ),
+    _FieldSpec(
+        name="notes",
+        keywords=("catatan (opsional)", "catatan", "notes", "keterangan"),
+        preferred_roles=("textbox", "textarea", "input"),
+        disallowed_roles=("button", "file", "link", "radio", *_NON_INPUT_ROLES),
         default_action="fill",
     ),
     _FieldSpec(
         name="category_claim",
         keywords=("category_claim", "category", "kategori"),
         preferred_roles=("combobox", "select", "listbox", "textbox", "input"),
-        disallowed_roles=("button", "file", "link"),
+        disallowed_roles=("button", "file", "link", "radio", *_NON_INPUT_ROLES),
         default_action="select",
     ),
     _FieldSpec(
         name="found_at",
         keywords=("found_at", "found at", "waktu temuan", "timestamp"),
         preferred_roles=("textbox", "input", "textarea"),
-        disallowed_roles=("button", "file", "link"),
+        disallowed_roles=("button", "file", "link", "radio", *_NON_INPUT_ROLES),
         default_action="fill",
     ),
     _FieldSpec(
+        name="add_evidence_button",
+        keywords=("tambah bukti", "add evidence", "tambah lampiran"),
+        preferred_roles=("button",),
+        disallowed_roles=("file", "textbox", "textarea", "combobox", "select", "link", "radio", *_NON_INPUT_ROLES),
+        default_action="click",
+    ),
+    _FieldSpec(
+        name="claims_file_tab",
+        keywords=("pilih file",),
+        preferred_roles=("radio", "tab", "button"),
+        disallowed_roles=("textbox", "textarea", "combobox", "select", "file", "link", *_NON_INPUT_ROLES),
+        default_action="click",
+    ),
+    _FieldSpec(
+        name="claims_paste_tab",
+        keywords=("tempel isi", "paste json", "paste isi"),
+        preferred_roles=("radio", "tab", "button"),
+        disallowed_roles=("textbox", "textarea", "combobox", "select", "file", "link", *_NON_INPUT_ROLES),
+        default_action="click",
+    ),
+    _FieldSpec(
         name="claims_file",
-        keywords=("claims.json", "claims_file", "claims file", "file claims", "claims", "json"),
+        keywords=("pilih claims.json", "claims.json", "claims_file", "claims file", "file claims", "upload claims", "claims", "json"),
         preferred_roles=("file", "button", "input"),
-        disallowed_roles=("textbox", "textarea", "combobox", "select", "link"),
+        disallowed_roles=("textbox", "textarea", "combobox", "select", "link", "radio", "tab", *_NON_INPUT_ROLES),
         default_action="upload",
     ),
     _FieldSpec(
         name="claims_json_textarea",
-        keywords=("claims_json", "claims json", "claims", "json"),
+        keywords=("claims_json", "claims json", "tempel isi", "claims", "json"),
         preferred_roles=("textarea", "textbox", "input"),
-        disallowed_roles=("button", "file", "link"),
+        disallowed_roles=("button", "file", "link", "radio", "tab", *_NON_INPUT_ROLES),
         default_action="fill",
     ),
     _FieldSpec(
         name="dossier_pdf",
-        keywords=("dossier_pdf", "dossier.pdf", "dossier", "pdf", "bukti", "file"),
+        keywords=("pilih dossier pdf", "dossier_pdf", "dossier.pdf", "dossier pdf", "upload dossier", "dossier", "pdf", "bukti", "file"),
         preferred_roles=("file", "button", "input"),
-        disallowed_roles=("combobox", "select", "link"),
+        disallowed_roles=("combobox", "select", "link", "radio", "tab", *_NON_INPUT_ROLES),
         default_action="upload",
     ),
     _FieldSpec(
         name="submit_button",
-        keywords=("submit", "kirim", "unggah", "upload"),
+        keywords=(
+            "kirim submission baru",
+            "kirim update ke-",
+            "kirim update",
+            "kirim submission",
+            "submit entri",
+            "submit laporan",
+            "submit",
+            "kirim",
+            "unggah",
+            "upload",
+        ),
         preferred_roles=("button",),
-        disallowed_roles=("file", "textbox", "textarea", "combobox", "select"),
+        disallowed_roles=("file", "textbox", "textarea", "combobox", "select", "link", "radio", "tab", *_NON_INPUT_ROLES),
         default_action="click",
     ),
 )
@@ -884,15 +1205,39 @@ def _score_element_for_field(el: dict[str, Any], spec: _FieldSpec, custom_keywor
     else:
         role_bonus = 10
 
-    # Extra disambiguation: a button with "upload" and "dossier" belongs to dossier_pdf, not submit_button
-    if spec.name == "submit_button" and ("dossier" in hay or "pdf" in hay or "claims" in hay) and "submit" not in hay and "kirim" not in hay:
-        return 0
+    # Extra disambiguation for Playbook dual-upload UI, downloadable templates, and active submit buttons
+    if spec.name == "submit_button":
+        if (
+            "kirim submission lain" in hay
+            or "contoh-" in hay
+            or "unduh" in hay
+            or "download" in hay
+            or "pilih claims" in hay
+            or "pilih dossier" in hay
+            or "simpan salinan" in hay
+        ):
+            return 0
+        if ("dossier" in hay or "pdf" in hay or "claims" in hay) and "submit" not in hay and "kirim" not in hay:
+            return 0
+        if _ACTIVE_SUBMIT_LABEL_RE.search(hay):
+            role_bonus += 60
     if spec.name == "claims_file":
-        is_file_like = role == "file" or "file" in hay or "upload" in hay or "unggah" in hay or ".json" in hay
+        if "contoh-claims" in hay or "contoh claims" in hay or "unduh" in hay or "download" in hay or "hapus" in hay:
+            return 0
+        is_file_like = role == "file" or "pilih claims" in hay or "file" in hay or "upload" in hay or "unggah" in hay or ".json" in hay
         if not is_file_like:
             return 0
     if spec.name == "dossier_pdf":
-        is_file_or_pdf = role == "file" or "pdf" in hay or "dossier" in hay or "bukti" in hay
+        if (
+            "contoh-submission" in hay
+            or "contoh submission" in hay
+            or "unduh" in hay
+            or "download" in hay
+            or "simpan salinan" in hay
+            or "hapus" in hay
+        ):
+            return 0
+        is_file_or_pdf = role == "file" or "pilih dossier" in hay or "pdf" in hay or "dossier" in hay or "bukti" in hay
         if not is_file_or_pdf:
             return 0
 
@@ -905,7 +1250,14 @@ def _infer_action_for_field(field_name: str, role: str, default_action: str) -> 
         return "select" if r in ("combobox", "select", "listbox") else "fill"
     if field_name in ("claims_file", "dossier_pdf"):
         return "upload"
-    if field_name == "submit_button":
+    if field_name in (
+        "submit_button",
+        "add_evidence_button",
+        "mode_single",
+        "mode_bulk",
+        "claims_file_tab",
+        "claims_paste_tab",
+    ):
         return "click"
     return default_action
 
@@ -927,13 +1279,19 @@ def match_elements_to_fields(elements: list[dict[str, Any]]) -> dict[str, dict[s
                 best_el = el
         if best_el is not None and best_score > 0:
             used_refs.add(best_el["ref"])
-            mapped[spec.name] = {
+            entry: dict[str, Any] = {
                 "ref": best_el["ref"],
                 "role": best_el["role"],
                 "label": best_el["label"],
                 "keywords": list(spec.keywords),
                 "action": _infer_action_for_field(spec.name, best_el["role"], spec.default_action),
+                "disabled": bool(best_el.get("disabled")),
             }
+            if best_el.get("checked") is not None:
+                entry["checked"] = best_el["checked"]
+            if best_el.get("expanded") is not None:
+                entry["expanded"] = best_el["expanded"]
+            mapped[spec.name] = entry
 
     return mapped
 
@@ -964,12 +1322,60 @@ def inspect_submit_form(
 
     elements = parse_interactive_snapshot(snapshot_text)
     fields = match_elements_to_fields(elements)
+    portal_cooldown = detect_portal_cooldown(snapshot_text)
+    disabled_fields = sorted(fname for fname, cfg in fields.items() if cfg.get("disabled"))
+    dual_upload_ui = ("claims_file" in fields or "dossier_pdf" in fields) and "seed_domain" not in fields
+    pre_open_locked = bool(_PRE_OPEN_LOCK_RE.search(snapshot_text))
+    if portal_cooldown is not None:
+        form_locked = True
+    elif dual_upload_ui:
+        upload_keys = [k for k in ("claims_file", "dossier_pdf") if k in fields]
+        all_uploads_disabled = bool(upload_keys) and all(fields[k].get("disabled") for k in upload_keys)
+        form_locked = pre_open_locked or all_uploads_disabled
+    else:
+        form_locked = bool(
+            pre_open_locked
+            or (fields.get("submit_button") or {}).get("disabled")
+            or (fields.get("seed_domain") or {}).get("disabled")
+        )
+    resolved_portal_url = str(portal_url or "").strip()
+    if not resolved_portal_url:
+        # Try to pick URL from the leading snapshot header lines (e.g. "... - https://imphnen.dev/...")
+        for hdr_line in [ln.strip() for ln in snapshot_text.splitlines() if ln.strip()][:3]:
+            url_m = re.search(r"https?://[^\s]+", hdr_line)
+            if url_m:
+                resolved_portal_url = url_m.group(0).strip()
+                break
+
+    unlock_note = ""
+    if portal_cooldown is not None:
+        unlock_note = portal_cooldown["reason"]
+    elif form_locked:
+        unlock_note = (
+            "Form controls are currently disabled before the submission window opens (00:00 WIB). "
+            "Re-run 'r303 h303 orca-inspect' once unlocked at 00:00 WIB."
+        )
+    elif dual_upload_ui and (fields.get("submit_button") or {}).get("disabled"):
+        unlock_note = (
+            "Playbook dual-upload UI ready: submit button stays disabled until claims.json and dossier.pdf are selected."
+        )
+    elif "add_evidence_button" in fields and not fields.get("add_evidence_button", {}).get("expanded"):
+        unlock_note = (
+            "Expand 'Tambah bukti' in the portal and re-run 'r303 h303 orca-inspect' if evidence sub-controls should be mapped."
+        )
+
     profile = {
-        "version": 1,
+        "version": 2,
         "inspected_at_wib": now_wib_iso(),
         "page_id": str(page_id),
-        "portal_url": str(portal_url),
+        "portal_url": resolved_portal_url,
+        "ui_mode": "dual_upload" if dual_upload_ui else "legacy_form",
         "elements_count": len(elements),
+        "form_locked": form_locked,
+        "portal_cooldown": portal_cooldown,
+        "disabled_fields": disabled_fields,
+        "re_inspect_required_after_unlock": bool(form_locked or "add_evidence_button" in fields),
+        "unlock_note": unlock_note,
         "fields": fields,
         "raw_elements": elements,
     }
@@ -978,9 +1384,14 @@ def inspect_submit_form(
         "ok": True,
         "blocked": False,
         "page_id": str(page_id),
-        "portal_url": str(portal_url),
+        "portal_url": resolved_portal_url,
+        "ui_mode": profile["ui_mode"],
         "profile_path": str(saved_path),
         "elements_count": len(elements),
+        "form_locked": form_locked,
+        "portal_cooldown": portal_cooldown,
+        "disabled_fields": disabled_fields,
+        "unlock_note": unlock_note,
         "fields": fields,
         "profile": profile,
     }
@@ -1010,8 +1421,24 @@ def resolve_live_refs(profile: dict[str, Any], snapshot_text: str) -> dict[str, 
 
         matched: dict[str, Any] | None = None
 
+        # 0. For submit_button, prefer newly activated Playbook submit labels
+        #    ("Kirim submission baru" / "Kirim update ke-N dari 5") over a generic navbar/empty label.
+        if field_name == "submit_button" and spec is not None:
+            best_active: dict[str, Any] | None = None
+            best_active_sc = 0
+            for el in live_elements:
+                if el["ref"] in used_refs:
+                    continue
+                if _ACTIVE_SUBMIT_LABEL_RE.search(f"{el.get('label', '')} {el.get('raw_line', '')}"):
+                    sc = _score_element_for_field(el, spec)
+                    if sc > best_active_sc:
+                        best_active_sc = sc
+                        best_active = el
+            if best_active is not None:
+                matched = best_active
+
         # 1. Exact label + compatible role match (handles dynamic re-numbering cleanly!)
-        if target_label:
+        if matched is None and target_label:
             for el in live_elements:
                 if el["ref"] in used_refs:
                     continue
@@ -1042,14 +1469,42 @@ def resolve_live_refs(profile: dict[str, Any], snapshot_text: str) -> dict[str, 
         if matched is not None:
             used_refs.add(matched["ref"])
             default_action = str(cfg.get("action") or (spec.default_action if spec else "fill"))
-            resolved[field_name] = {
+            entry: dict[str, Any] = {
                 "ref": matched["ref"],
                 "role": matched["role"],
                 "label": matched["label"],
                 "action": _infer_action_for_field(field_name, matched["role"], default_action),
+                "disabled": bool(matched.get("disabled")),
             }
+            if matched.get("checked") is not None:
+                entry["checked"] = matched["checked"]
+            if matched.get("expanded") is not None:
+                entry["expanded"] = matched["expanded"]
+            resolved[field_name] = entry
+
+    # Merge any newly visible canonical fields (e.g. when portal transitions from countdown to dual-upload UI)
+    auto_matched = match_elements_to_fields(live_elements)
+    for fname, fcfg in auto_matched.items():
+        if fname not in resolved and fcfg["ref"] not in used_refs:
+            used_refs.add(fcfg["ref"])
+            resolved[fname] = fcfg
 
     return resolved
+
+
+def _build_portal_notes(sub_id: str, claims_obj: dict[str, Any], cluster_id: str) -> str:
+    """Build a compact <= 140 char factual note for portals with a Catatan (opsional) 0/140 field."""
+    cat = str(claims_obj.get("category_claim") or "judol").strip()
+    claim_codes = [
+        str(c.get("item_code") or "").strip()
+        for c in (claims_obj.get("claims") or [])
+        if isinstance(c, dict) and c.get("item_code")
+    ]
+    parts = [p for p in (sub_id, cat, cluster_id) if p]
+    if claim_codes:
+        parts.append(",".join(claim_codes[:6]))
+    note = " | ".join(parts).replace("\u2014", "-")
+    return note[:MAX_PORTAL_NOTES_CHARS]
 
 
 def _extract_portal_submission_id(payload: Any) -> str:
@@ -1155,6 +1610,7 @@ class OrcaQueueSubmitter:
         cooldown_sec: int | None = None,
         max_submissions: int | None = None,
         prefer_updates: bool = True,
+        allow_ignored: bool = False,
         submit_time: datetime | None = None,
     ) -> dict[str, Any]:
         """Validate and submit the next FIFO bundle from updates/ or pending/ via Orca Browser."""
@@ -1182,7 +1638,37 @@ class OrcaQueueSubmitter:
         eff_max_subs = int(max_submissions if max_submissions is not None else self.max_submissions)
         warnings: list[str] = []
 
-        # 1. Cooldown, Free-Update cap, 60-submission cap & duplicate-cluster guard
+        # 0. Both claims.json and dossier.pdf are mandatory for BOTH new submissions and updates (Playbook p.13)
+        missing_files: list[str] = []
+        if not claims_path.is_file():
+            missing_files.append("claims.json")
+        if not pdf_path.is_file():
+            missing_files.append("dossier.pdf")
+        if missing_files:
+            err_payload = {
+                "error_code": "MISSING_REQUIRED_FILES",
+                "error_message": f"Both claims.json and dossier.pdf are required for {mode} submission; missing: {', '.join(missing_files)}",
+                "missing_files": missing_files,
+                "failed_at_wib": now_wib_iso(),
+                "submission_id": sub_id,
+                "seed_domain": seed_domain,
+            }
+            failed_path = str(bundle_path)
+            if not dry_run:
+                failed_path = str(queue.move_to_failed(bundle_path, err_payload))
+            return {
+                "ok": False,
+                "status": "validation_failed",
+                "dry_run": dry_run,
+                "mode": mode,
+                "submission_id": sub_id,
+                "seed_domain": seed_domain,
+                "errors": [err_payload["error_message"]],
+                "failed_path": failed_path,
+            }
+
+        # 1. Free-Update cap (updates), 310s cooldown (BOTH v1 and updates per Playbook p.10 & p.13),
+        #    60-submission cap & duplicate-cluster guard (v1)
         if mode == "update":
             used_updates = self._submitted_updates_for_id(queue, state, sub_id)
             if used_updates >= MAX_FREE_UPDATES_PER_SUBMISSION:
@@ -1208,21 +1694,23 @@ class OrcaQueueSubmitter:
                     "failed_path": failed_path,
                     "reason": err_payload["error_message"],
                 }
-        else:
-            rem = self._cooldown_remaining(state, eff_cooldown)
-            if rem > 0.0:
-                return {
-                    "ok": False,
-                    "status": "cooldown_wait",
-                    "dry_run": dry_run,
-                    "mode": mode,
-                    "submission_id": sub_id,
-                    "seed_domain": seed_domain,
-                    "remaining_sec": rem,
-                    "cooldown_sec": eff_cooldown,
-                    "reason": f"Cooldown active: wait {rem:.1f}s before next new v1 submission",
-                }
 
+        rem = self._cooldown_remaining(state, eff_cooldown)
+        if rem > 0.0:
+            return {
+                "ok": False,
+                "status": "cooldown_wait",
+                "dry_run": dry_run,
+                "mode": mode,
+                "submission_id": sub_id,
+                "seed_domain": seed_domain,
+                "remaining_sec": rem,
+                "cooldown_sec": eff_cooldown,
+                "cooldown_source": "local_state",
+                "reason": f"Cooldown active: wait {rem:.1f}s before next {mode} submission (Playbook 5-minute rule applies to new and update)",
+            }
+
+        if mode != "update":
             submitted_count = int(state.data.get("submitted_count") or 0)
             if submitted_count >= eff_max_subs:
                 warnings.append(
@@ -1332,7 +1820,7 @@ class OrcaQueueSubmitter:
                     "failed_path": failed_path,
                 }
 
-        # 4. Live Orca Browser snapshot + Hard CAPTCHA/Auth Guard + fresh @eN ref resolution
+        # 4. Live Orca Browser snapshot + Hard CAPTCHA/Auth Guard + Portal Cooldown Banner + fresh @eN ref resolution
         snapshot_text = self.driver.snapshot_interactive(page_id)
         blocker = detect_portal_blocker(snapshot_text)
         if blocker is not None:
@@ -1346,6 +1834,29 @@ class OrcaQueueSubmitter:
                 "seed_domain": seed_domain,
                 "page_id": page_id,
                 "blocker": blocker,
+                "warnings": warnings,
+            }
+
+        portal_cd = detect_portal_cooldown(snapshot_text)
+        if portal_cd is not None:
+            rem_portal = (
+                float(portal_cd["remaining_sec"])
+                if portal_cd.get("remaining_sec") is not None
+                else float(eff_cooldown)
+            )
+            return {
+                "ok": False,
+                "status": "cooldown_wait",
+                "dry_run": dry_run,
+                "mode": mode,
+                "submission_id": sub_id,
+                "seed_domain": seed_domain,
+                "page_id": page_id,
+                "remaining_sec": rem_portal,
+                "cooldown_sec": eff_cooldown,
+                "cooldown_source": "portal_banner",
+                "portal_cooldown": portal_cd,
+                "reason": portal_cd["reason"],
                 "warnings": warnings,
             }
 
@@ -1367,10 +1878,75 @@ class OrcaQueueSubmitter:
                 "warnings": warnings,
             }
 
+        dual_upload_ui = ("claims_file" in live_refs or "dossier_pdf" in live_refs) and "seed_domain" not in live_refs
+        pre_open_locked = bool(_PRE_OPEN_LOCK_RE.search(snapshot_text))
+
+        # Guard against disabled/locked portal form before the submission window opens
+        if dual_upload_ui:
+            upload_keys = [fname for fname in ("claims_file", "dossier_pdf") if fname in live_refs]
+            locked_fields = [fname for fname in upload_keys if live_refs.get(fname, {}).get("disabled")]
+            is_form_locked = pre_open_locked or (bool(upload_keys) and len(locked_fields) == len(upload_keys))
+        else:
+            locked_fields = [
+                fname
+                for fname in ("submit_button", "seed_domain")
+                if live_refs.get(fname, {}).get("disabled")
+            ]
+            is_form_locked = pre_open_locked or bool(locked_fields)
+
+        if is_form_locked:
+            return {
+                "ok": False,
+                "status": "form_locked",
+                "dry_run": dry_run,
+                "mode": mode,
+                "submission_id": sub_id,
+                "seed_domain": seed_domain,
+                "page_id": page_id,
+                "locked_fields": locked_fields,
+                "reason": (
+                    f"Portal form controls are currently disabled ({', '.join(locked_fields) or 'pre-open countdown'}). "
+                    "Wait until the submission window opens (00:00 WIB), re-run 'r303 h303 orca-inspect', then retry."
+                ),
+                "warnings": warnings,
+            }
+
+        if dual_upload_ui:
+            has_claims_input = any(k in live_refs for k in ("claims_file", "claims_json_textarea"))
+            has_pdf_input = "dossier_pdf" in live_refs
+            if not has_claims_input or not has_pdf_input:
+                missing_ui = []
+                if not has_claims_input:
+                    missing_ui.append("claims_file")
+                if not has_pdf_input:
+                    missing_ui.append("dossier_pdf")
+                return {
+                    "ok": False,
+                    "status": "profile_mismatch",
+                    "dry_run": dry_run,
+                    "mode": mode,
+                    "submission_id": sub_id,
+                    "seed_domain": seed_domain,
+                    "page_id": page_id,
+                    "reason": (
+                        f"Dual-upload portal requires both claims.json and dossier.pdf inputs (missing: {', '.join(missing_ui)}). "
+                        "Re-run 'r303 h303 orca-inspect' on the unlocked submit page."
+                    ),
+                    "resolved_fields": sorted(live_refs.keys()),
+                    "warnings": warnings,
+                }
+
         # Build deterministic action plan
         claims_compact = json.dumps(claims_obj, ensure_ascii=False, separators=(",", ":"))
         planned_steps: list[dict[str, Any]] = []
 
+        if "mode_single" in live_refs and live_refs["mode_single"].get("checked") is False:
+            planned_steps.append({
+                "field": "mode_single",
+                "action": "click",
+                "ref": live_refs["mode_single"]["ref"],
+                "value": "",
+            })
         if "seed_domain" in live_refs:
             planned_steps.append({
                 "field": "seed_domain",
@@ -1378,6 +1954,15 @@ class OrcaQueueSubmitter:
                 "ref": live_refs["seed_domain"]["ref"],
                 "value": seed_domain,
             })
+        if "notes" in live_refs:
+            note_val = _build_portal_notes(sub_id, claims_obj, cluster_id)
+            if note_val:
+                planned_steps.append({
+                    "field": "notes",
+                    "action": live_refs["notes"]["action"],
+                    "ref": live_refs["notes"]["ref"],
+                    "value": note_val,
+                })
         if "category_claim" in live_refs:
             planned_steps.append({
                 "field": "category_claim",
@@ -1393,6 +1978,13 @@ class OrcaQueueSubmitter:
                 "value": str(claims_obj.get("found_at") or ""),
             })
         if "claims_file" in live_refs:
+            if "claims_file_tab" in live_refs and live_refs["claims_file_tab"].get("checked") is False:
+                planned_steps.append({
+                    "field": "claims_file_tab",
+                    "action": "click",
+                    "ref": live_refs["claims_file_tab"]["ref"],
+                    "value": "",
+                })
             planned_steps.append({
                 "field": "claims_file",
                 "action": "upload",
@@ -1413,15 +2005,22 @@ class OrcaQueueSubmitter:
                 "ref": live_refs["dossier_pdf"]["ref"],
                 "value": str(pdf_path.resolve()),
             })
+        elif "add_evidence_button" in live_refs and "claims_file" not in live_refs:
+            warnings.append(
+                "Portal shows expandable 'Tambah bukti' button without mapped file upload inputs yet; "
+                "re-run 'r303 h303 orca-inspect' after expanding 'Tambah bukti' at 00:00 WIB to verify evidence attachments."
+            )
 
-        submit_step = {
+        submit_step: dict[str, Any] = {
             "field": "submit_button",
             "action": "click",
             "ref": live_refs["submit_button"]["ref"],
+            "label": str(live_refs["submit_button"].get("label") or ""),
             "value": "",
         }
 
         executed_actions: list[dict[str, Any]] = []
+        uploaded_any_file = any(s["action"] == "upload" for s in planned_steps)
         try:
             for step in planned_steps:
                 resp, used_ref = self._execute_step_with_stale_retry(
@@ -1440,6 +2039,76 @@ class OrcaQueueSubmitter:
                     "response": resp,
                 })
 
+            # 4b. Pre-submit Playbook preview check: re-snapshot after file uploads to catch
+            #     'Diabaikan' warnings and refresh the active submit button ref
+            #     ("Kirim submission baru" / "Kirim update ke-N dari 5").
+            ignored_warning: dict[str, Any] | None = None
+            submit_disabled_in_preview = False
+            if uploaded_any_file:
+                preview_snap = self.driver.snapshot_interactive(page_id)
+                preview_blocker = detect_portal_blocker(preview_snap)
+                if preview_blocker is not None:
+                    return {
+                        "ok": False,
+                        "status": "human_action_required",
+                        "dry_run": dry_run,
+                        "clicked_submit": False,
+                        "mode": mode,
+                        "submission_id": sub_id,
+                        "seed_domain": seed_domain,
+                        "page_id": page_id,
+                        "blocker": preview_blocker,
+                        "warnings": warnings,
+                    }
+                preview_cd = detect_portal_cooldown(preview_snap)
+                if preview_cd is not None:
+                    rem_portal = (
+                        float(preview_cd["remaining_sec"])
+                        if preview_cd.get("remaining_sec") is not None
+                        else float(eff_cooldown)
+                    )
+                    return {
+                        "ok": False,
+                        "status": "cooldown_wait",
+                        "dry_run": dry_run,
+                        "clicked_submit": False,
+                        "mode": mode,
+                        "submission_id": sub_id,
+                        "seed_domain": seed_domain,
+                        "page_id": page_id,
+                        "remaining_sec": rem_portal,
+                        "cooldown_sec": eff_cooldown,
+                        "cooldown_source": "portal_banner",
+                        "portal_cooldown": preview_cd,
+                        "reason": preview_cd["reason"],
+                        "warnings": warnings,
+                    }
+                ignored_warning = detect_preview_ignored_items(preview_snap)
+                if ignored_warning is not None:
+                    if not allow_ignored:
+                        return {
+                            "ok": False,
+                            "status": "preview_has_ignored_items",
+                            "dry_run": dry_run,
+                            "clicked_submit": False,
+                            "mode": mode,
+                            "submission_id": sub_id,
+                            "seed_domain": seed_domain,
+                            "cluster_id": cluster_id,
+                            "page_id": page_id,
+                            "ignored_warning": ignored_warning,
+                            "reason": f"Portal preview flagged Diabaikan items (halted to protect score): {ignored_warning['summary']}",
+                            "planned_actions": executed_actions,
+                            "warnings": warnings,
+                        }
+                    warnings.append(f"Proceeding with --allow-ignored despite preview Diabaikan warning: {ignored_warning['summary']}")
+
+                preview_refs = resolve_live_refs(profile, preview_snap)
+                if "submit_button" in preview_refs:
+                    submit_step["ref"] = preview_refs["submit_button"]["ref"]
+                    submit_step["label"] = str(preview_refs["submit_button"].get("label") or submit_step["label"])
+                    submit_disabled_in_preview = bool(preview_refs["submit_button"].get("disabled"))
+
             if dry_run:
                 planned_trace = [
                     *executed_actions,
@@ -1447,6 +2116,7 @@ class OrcaQueueSubmitter:
                         "field": "submit_button",
                         "action": "click",
                         "ref": submit_step["ref"],
+                        "label": submit_step["label"],
                         "executed": False,
                         "skipped_dry_run": True,
                     },
@@ -1461,7 +2131,26 @@ class OrcaQueueSubmitter:
                     "seed_domain": seed_domain,
                     "cluster_id": cluster_id,
                     "page_id": page_id,
+                    "submit_button_label": submit_step["label"],
                     "planned_actions": planned_trace,
+                    "warnings": warnings,
+                }
+
+            if submit_disabled_in_preview:
+                return {
+                    "ok": False,
+                    "status": "form_locked",
+                    "dry_run": False,
+                    "clicked_submit": False,
+                    "mode": mode,
+                    "submission_id": sub_id,
+                    "seed_domain": seed_domain,
+                    "page_id": page_id,
+                    "locked_fields": ["submit_button"],
+                    "reason": (
+                        "Submit button remained disabled after uploading claims.json and dossier.pdf; "
+                        "check portal preview for rejected seed_domain or file errors."
+                    ),
                     "warnings": warnings,
                 }
 
@@ -1524,9 +2213,11 @@ class OrcaQueueSubmitter:
                 _atomic_write_json(submitted_dest / "receipt.json", receipt)
 
             # Update h303_autopilot_state.json atomically
+            # Playbook p.10 & p.13: 5-minute cooldown starts after EVERY submission (both v1 and update).
+            state.data["last_submit_at"] = ts_wib
+            state.data["last_submit_epoch"] = now_ep
+
             if mode == "v1":
-                state.data["last_submit_at"] = ts_wib
-                state.data["last_submit_epoch"] = now_ep
                 state.data["submitted_count"] = int(state.data.get("submitted_count") or 0) + 1
                 sub_doms = list(state.data.get("orca_submitted_domains") or [])
                 if seed_domain and seed_domain not in sub_doms:
@@ -1652,6 +2343,7 @@ class OrcaQueueSubmitter:
         max_submissions: int = MAX_FULL_WEIGHT_SUBMISSIONS,
         dry_run: bool = False,
         check_live_http: bool = True,
+        allow_ignored: bool = False,
         max_cycles: int = 0,
         poll_sec: float = 5.0,
         on_cycle: Callable[[int, dict[str, Any]], None] | None = None,
@@ -1692,6 +2384,7 @@ class OrcaQueueSubmitter:
                     check_live_http=check_live_http,
                     cooldown_sec=interval_sec,
                     max_submissions=max_submissions,
+                    allow_ignored=allow_ignored,
                 )
                 history.append(res)
                 if on_cycle is not None:
@@ -1708,6 +2401,12 @@ class OrcaQueueSubmitter:
                     break
                 elif st == "profile_mismatch":
                     stopped_reason = "profile_mismatch"
+                    break
+                elif st == "form_locked":
+                    stopped_reason = "form_locked"
+                    break
+                elif st == "preview_has_ignored_items":
+                    stopped_reason = "preview_has_ignored_items"
                     break
                 elif st == "dry_run_ready":
                     stopped_reason = "dry_run_preview_complete"
@@ -1727,7 +2426,12 @@ class OrcaQueueSubmitter:
             stopped_reason = "keyboard_interrupt"
 
         return {
-            "ok": stopped_reason not in ("human_action_required", "profile_mismatch"),
+            "ok": stopped_reason not in (
+                "human_action_required",
+                "profile_mismatch",
+                "form_locked",
+                "preview_has_ignored_items",
+            ),
             "stopped_reason": stopped_reason,
             "cycles_run": cycles,
             "submitted_v1": submitted_v1,
@@ -1748,6 +2452,7 @@ def submit_next(
     check_live_http: bool = True,
     cooldown_sec: int = DEFAULT_COOLDOWN_SEC,
     max_submissions: int = MAX_FULL_WEIGHT_SUBMISSIONS,
+    allow_ignored: bool = False,
     clock_fn: Callable[[], float] | None = None,
     live_check_fn: Callable[[str], tuple[bool, str]] | None = None,
     submit_time: datetime | None = None,
@@ -1769,6 +2474,7 @@ def submit_next(
         check_live_http=check_live_http,
         cooldown_sec=cooldown_sec,
         max_submissions=max_submissions,
+        allow_ignored=allow_ignored,
         submit_time=submit_time,
     )
 
@@ -1784,6 +2490,7 @@ def run_daemon(
     max_submissions: int = MAX_FULL_WEIGHT_SUBMISSIONS,
     dry_run: bool = False,
     check_live_http: bool = True,
+    allow_ignored: bool = False,
     max_cycles: int = 0,
     poll_sec: float = 5.0,
     clock_fn: Callable[[], float] | None = None,
@@ -1809,6 +2516,7 @@ def run_daemon(
         max_submissions=max_submissions,
         dry_run=dry_run,
         check_live_http=check_live_http,
+        allow_ignored=allow_ignored,
         max_cycles=max_cycles,
         poll_sec=poll_sec,
         on_cycle=on_cycle,

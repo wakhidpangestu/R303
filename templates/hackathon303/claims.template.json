@@ -39,7 +39,7 @@
     "urlscan.io"
   ],
   "ai_used": [
-    "deepseek/deepseek-v4.1-flash:uncensored via api.netra.sh"
+    "deepseek/deepseek-v4.1-flash:uncensored via Netra (api.netraruntime.com)"
   ],
   "contact": "ketua@tim-anda.example"
 }

@@ -1527,7 +1527,7 @@ def create_app(db: VaultDB | None = None) -> FastAPI:
             "status": str(autopilot_summary.get("status") or ("active" if autopilot_subs else ("ready" if has_any_data else "not_run"))),
             "team_name": settings.h303_team_name,
             "netra_configured": netra_configured,
-            "netra_model": "deepseek/deepseek-v4.1-flash:uncensored via api.netra.sh",
+            "netra_model": "deepseek/deepseek-v4.1-flash:uncensored via Netra (api.netraruntime.com)",
             "go_binaries": go_bins,
             "go_binaries_ready": go_ready,
             "go_binaries_total": len(go_bins),

@@ -21,16 +21,17 @@ from r303.ssrf import SSRFBlockedError, safe_sync_get, validate_target_url
 
 logger = logging.getLogger(__name__)
 
-NETRA_BASE_URL = "https://api.netra.sh/v1"
+NETRA_BASE_URL = "https://api.netraruntime.com/v1"
 NETRA_DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash:uncensored"
 ALLOWED_PROVIDER_HOSTS: frozenset[str] = frozenset({
     *ALLOWED_LLM_BASE_HOSTS,
+    "api.netraruntime.com",
     "api.netra.sh",
 })
 
 
 def is_allowed_ai_provider_url(url: str) -> bool:
-    """Allow only HTTPS endpoints on allowlisted LLM hosts, including api.netra.sh."""
+    """Allow only HTTPS endpoints on allowlisted LLM hosts, including api.netraruntime.com and api.netra.sh."""
     raw = (url or "").strip()
     if not raw:
         return False
@@ -50,8 +51,16 @@ def is_allowed_ai_provider_url(url: str) -> bool:
 
 def _resolve_netra_config() -> tuple[str, str, str]:
     api_key = os.getenv("NETRA_API_KEY", "").strip()
-    raw_base = os.getenv("NETRA_BASE_URL", NETRA_BASE_URL).strip() or NETRA_BASE_URL
-    base_url = raw_base if is_allowed_ai_provider_url(raw_base) else NETRA_BASE_URL
+    raw_base = os.getenv("NETRA_BASE_URL", NETRA_BASE_URL).strip().rstrip("/") or NETRA_BASE_URL
+    if is_allowed_ai_provider_url(raw_base):
+        parts = urlsplit(raw_base)
+        host = (parts.hostname or "").strip().lower().rstrip(".")
+        if host in ("api.netraruntime.com", "api.netra.sh") and (not parts.path or parts.path == "/"):
+            base_url = f"https://{host}/v1"
+        else:
+            base_url = raw_base
+    else:
+        base_url = NETRA_BASE_URL
     model = os.getenv("NETRA_MODEL", NETRA_DEFAULT_MODEL).strip() or NETRA_DEFAULT_MODEL
     return api_key, base_url, model
 
@@ -203,7 +212,7 @@ def classify_borderline(
             ds_base = env_base if is_allowed_ai_provider_url(env_base) else settings.deepseek_base_url
             ds_model = (
                 NETRA_DEFAULT_MODEL
-                if urlsplit(ds_base).hostname == "api.netra.sh" and settings.deepseek_model == "deepseek-chat"
+                if urlsplit(ds_base).hostname in ("api.netraruntime.com", "api.netra.sh") and settings.deepseek_model == "deepseek-chat"
                 else settings.deepseek_model
             )
             client = OpenAI(api_key=settings.deepseek_api_key, base_url=ds_base, timeout=10.0)

@@ -22,13 +22,15 @@ from bs4 import BeautifulSoup, Comment
 
 logger = logging.getLogger(__name__)
 
-NETRA_ENDPOINT = "https://api.netra.sh/v1"
-NETRA_HOST = "api.netra.sh"
+NETRA_ENDPOINT = "https://api.netraruntime.com/v1"
+NETRA_HOST = "api.netraruntime.com"
+NETRA_LEGACY_HOST = "api.netra.sh"
 NETRA_MODEL = "deepseek/deepseek-v4.1-flash:uncensored"
+NETRA_AI_USED_LABEL = f"{NETRA_MODEL} via Netra ({NETRA_HOST})"
 NETRA_TEMPERATURE = 0.0
 MAX_NETRA_RPM = 28.0
 DEFAULT_NETRA_RPM = 28.0
-ALLOWED_NETRA_HOSTS: frozenset[str] = frozenset({NETRA_HOST})
+ALLOWED_NETRA_HOSTS: frozenset[str] = frozenset({NETRA_HOST, NETRA_LEGACY_HOST})
 
 _ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff\u00ad\u202a-\u202e\u2066-\u2069]")
 _HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->", re.IGNORECASE)
@@ -46,7 +48,7 @@ def utc_now_iso() -> str:
 
 
 def is_allowed_netra_url(url: str) -> bool:
-    """Strictly allow only HTTPS endpoints on api.netra.sh (no non-Netra fallback)."""
+    """Strictly allow only HTTPS endpoints on official Netra hosts (no non-Netra fallback)."""
     raw = (url or "").strip()
     if not raw:
         return False
@@ -62,6 +64,21 @@ def is_allowed_netra_url(url: str) -> bool:
         return False
     host = (parts.hostname or "").strip().lower().rstrip(".")
     return host in ALLOWED_NETRA_HOSTS
+
+
+def normalize_netra_base_url(url: str) -> str:
+    """Normalize an allowlisted Netra base URL (https://<host> -> https://<host>/v1)."""
+    clean_base = (url or "").strip().rstrip("/")
+    if not is_allowed_netra_url(clean_base):
+        allowed = ", ".join(sorted(ALLOWED_NETRA_HOSTS))
+        raise ValueError(
+            f"Disallowed Netra endpoint {url!r}: Hackathon 303 is hard-locked to official Netra hosts ({allowed})"
+        )
+    parts = urlsplit(clean_base)
+    host = (parts.hostname or "").strip().lower().rstrip(".")
+    if not parts.path or parts.path == "/":
+        return f"https://{host}/v1"
+    return clean_base
 
 
 def sanitize_untrusted_html(raw_html: str, *, max_chars: int = 24000) -> str:
@@ -455,8 +472,8 @@ class NetraClient:
         self,
         *,
         api_key: str | None = None,
-        base_url: str = NETRA_ENDPOINT,
-        model: str = NETRA_MODEL,
+        base_url: str | None = None,
+        model: str | None = None,
         rpm_limit: float = DEFAULT_NETRA_RPM,
         burst_capacity: float = 5.0,
         max_retries: int = 4,
@@ -467,14 +484,13 @@ class NetraClient:
         rate_limiter: TokenBucketRateLimiter | None = None,
         sleep_fn: Callable[[float], None] | None = None,
     ) -> None:
-        clean_base = (base_url or "").strip().rstrip("/")
-        if not is_allowed_netra_url(clean_base):
+        raw_base = base_url if base_url is not None else os.getenv("NETRA_BASE_URL", NETRA_ENDPOINT)
+        clean_base = normalize_netra_base_url(raw_base)
+
+        raw_model = model if model is not None else (os.getenv("NETRA_MODEL", "").strip() or NETRA_MODEL)
+        if raw_model != NETRA_MODEL:
             raise ValueError(
-                f"Disallowed Netra endpoint {base_url!r}: Hackathon 303 is hard-locked to {NETRA_ENDPOINT}"
-            )
-        if model != NETRA_MODEL:
-            raise ValueError(
-                f"Disallowed model {model!r}: Hackathon 303 is hard-locked exclusively to {NETRA_MODEL}"
+                f"Disallowed model {raw_model!r}: Hackathon 303 is hard-locked exclusively to {NETRA_MODEL}"
             )
 
         env_key = os.getenv("NETRA_API_KEY", "").strip()
@@ -608,7 +624,7 @@ class NetraClient:
         last_exc: Exception | None = None
         last_status: int | None = None
 
-        client_kwargs: dict[str, Any] = {"timeout": self.timeout_sec, "follow_redirects": False}
+        client_kwargs: dict[str, Any] = {"timeout": self.timeout_sec, "follow_redirects": False, "verify": True}
         if self._transport is not None:
             client_kwargs["transport"] = self._transport
 
@@ -684,7 +700,7 @@ class NetraClient:
         last_exc: Exception | None = None
         last_status: int | None = None
 
-        client_kwargs: dict[str, Any] = {"timeout": self.timeout_sec, "follow_redirects": False}
+        client_kwargs: dict[str, Any] = {"timeout": self.timeout_sec, "follow_redirects": False, "verify": True}
         if self._async_transport is not None:
             client_kwargs["transport"] = self._async_transport
 
@@ -789,7 +805,7 @@ class NetraClient:
 
     def get_ai_used_entries(self) -> list[str]:
         """Return Hackathon 303 claims.json `ai_used` provenance strings (zero secrets)."""
-        return [f"{self.model} via {NETRA_HOST}"]
+        return [f"{self.model} via Netra ({NETRA_HOST})"]
 
     def get_audit_summary(self) -> dict[str, Any]:
         """Summarize Netra AI provenance for claims.json and dossier Metode section."""

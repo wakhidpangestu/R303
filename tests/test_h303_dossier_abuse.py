@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -19,7 +19,9 @@ from r303.hackathon303.abuse_kit import (
     generate_abuse_kit,
 )
 from r303.hackathon303.cli import app as h303_cli_app
+from r303.hackathon303.deepseek_skills import audit_three_zero_score_traps
 from r303.hackathon303.dossier_builder import (
+    MAX_CLUSTER_CLAIM_DOMAINS,
     add_provenance_banner,
     build_dossier,
     calculate_submission_score,
@@ -161,7 +163,6 @@ def _sample_evidence_bundle(seed: str = "contoh-slot123.xyz", image_path: Path |
             "LINK_ALT",
             "KLASTER_SIG2",
             "KLASTER_3",
-            "DEEP_SOURCEMAP",
             "PAY_BANK",
             "PAY_EWALLET",
             "PAY_QRIS",
@@ -276,7 +277,11 @@ def test_passive_collector_respects_robots_and_collects_sourcemap(monkeypatch: p
         archive_fn=lambda c, d: "https://urlscan.io/result/test-uuid/",
     )
     assert "/secret-admin/panel" not in requested_paths
-    assert "DEEP_SOURCEMAP" in bundle.suggested_claims
+    # Passive sourcemap is still collected as supplementary evidence, but DEEP_* is NEVER emitted (CONTEXT.md)
+    assert len(bundle.sourcemap_findings) == 1
+    assert "DEEP_SOURCEMAP" not in bundle.suggested_claims
+    assert not any(c.startswith("DEEP_") for c in bundle.suggested_claims)
+    assert "EVID_FINGERPRINT" in bundle.suggested_claims
     assert "LINK_ALT" in bundle.suggested_claims
     assert "PAY_BANK" in bundle.suggested_claims
     assert all(m["domain"] != "google.com" for m in bundle.link_alt_mirrors)
@@ -400,6 +405,46 @@ def test_validator_catches_lampiran_c_and_ciso_pii_secret_leaks(tmp_path: Path) 
     assert rep_pii.valid is False
     assert any("PII/secret" in e for e in rep_pii.errors)
 
+    # Playbook p.6 & p.14 schema guardrails: 8-key minimal schema passes, >64KB fails, >40 items fails, bool evidence_page fails
+    minimal_playbook = {
+        "seed_domain": "contoh-slot123.xyz",
+        "category_claim": "judol",
+        "found_at": now_wib_iso(),
+        "claims": [
+            {"item_code": "EVID_BASIC", "evidence_page": 3},
+            {"item_code": "ACT_TICKET", "evidence_page": 7, "ref_id": "HS-2291-XYZ"},
+        ],
+        "cluster_claim": ["slot123-login.com", "slot123-rtp.net"],
+        "tools_used": ["curl", "crt.sh", "urlscan.io"],
+        "ai_used": ["deepseek/deepseek-v4.1-flash:uncensored via Netra (api.netraruntime.com)"],
+        "contact": "wakhidpangestu1@gmail.com",
+    }
+    rep_min = validate_submission(minimal_playbook)
+    assert rep_min.valid is True, f"Minimal Playbook claims.json failed: {rep_min.errors}"
+
+    # > 40 items must fail
+    too_many = dict(minimal_playbook)
+    too_many["claims"] = [{"item_code": "EVID_BASIC", "evidence_page": 3} for _ in range(41)]
+    rep_many = validate_submission(too_many)
+    assert rep_many.valid is False
+    assert any("40-item" in e for e in rep_many.errors)
+
+    # > 64 KB must fail
+    oversized = dict(minimal_playbook)
+    oversized["tools_used"] = ["tool_" + ("x" * 2000) for _ in range(40)]
+    rep_big = validate_submission(oversized)
+    assert rep_big.valid is False
+    assert any("64 KB" in e for e in rep_big.errors)
+
+    # Non-list ai_used and boolean evidence_page must fail
+    bad_types = dict(minimal_playbook)
+    bad_types["ai_used"] = "deepseek/deepseek-v4.1-flash:uncensored via Netra (api.netraruntime.com)"
+    bad_types["claims"] = [{"item_code": "EVID_BASIC", "evidence_page": True}]
+    rep_types = validate_submission(bad_types)
+    assert rep_types.valid is False
+    assert any("non-empty array" in e for e in rep_types.errors)
+    assert any("invalid evidence_page" in e for e in rep_types.errors)
+
 
 def test_abuse_kit_submit_v1_first_5x_updates_and_effect_diff(tmp_path: Path) -> None:
     bundle = _sample_evidence_bundle()
@@ -478,7 +523,9 @@ def test_zero_em_dash_across_hackathon303_modules() -> None:
         assert "\u2014" not in content, f"Em-dash found in {fname}"
 
 
-def test_cli_smoke_workflow(tmp_path: Path) -> None:
+def test_cli_smoke_workflow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("NETRA_API_KEY", raising=False)
+    monkeypatch.setattr("r303.hackathon303.cli.settings.netra_api_key", "")
     runner = CliRunner()
     sub_dir = tmp_path / "cli_sub"
     ev_path = sub_dir / "evidence.json"
@@ -507,3 +554,136 @@ def test_cli_smoke_workflow(tmp_path: Path) -> None:
     )
     assert r4.exit_code == 0, r4.output
     assert "Free Update #1/5" in r4.output
+
+
+def test_context_md_official_constraints_and_examples(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    official_dir = repo_root / "docs" / "official"
+
+    # 1. Official files archived cleanly in docs/official/ (not repo root)
+    for fname in ("CONTEXT.md", "AGENTS.md", "CLAUDE.md", "contoh-claims.json", "contoh-submission.pdf"):
+        assert (official_dir / fname).is_file(), f"Missing archived official file: {fname}"
+    assert not (repo_root / "CLAUDE.md").exists()
+    assert not (repo_root / "AGENTS.md").exists()
+
+    # 2. DEEP_* exclusion across scoring, build_dossier, validate_submission, and DeepSeek self-audit
+    deep_score = calculate_submission_score([
+        {"item_code": "EVID_BASIC", "evidence_page": 3},
+        {"item_code": "DEEP_SOURCEMAP", "evidence_page": 8},
+        {"item_code": "DEEP_ENV", "evidence_page": 8},
+    ])
+    assert deep_score.raw_total == 1
+    assert any(r.item_code == "DEEP_SOURCEMAP" and r.status == "unsupported_deep" for r in deep_score.items)
+
+    bundle = _sample_evidence_bundle()
+    bundle.seed_domain = "WWW.Contoh-Slot123.xyz"
+    # Supply 215 cluster domains (with duplicates, www., and seed) to verify dedup & 200-domain cap
+    bundle.cluster_domains = (
+        [{"domain": "www.contoh-slot123.xyz"}, {"domain": "WWW.mirror-001.xyz"}]
+        + [{"domain": f"mirror-{i:03d}.xyz"} for i in range(1, 216)]
+    )
+    res = build_dossier(
+        bundle,
+        tmp_path / "deep_filtered",
+        submission_id="SUB-000500",
+        team="Garuda Null",
+        contact="ketua@example.com",
+        claim_codes=["EVID_BASIC", "EVID_ACTIVE", "DEEP_SOURCEMAP", "DEEP_ENV", "PAY_BANK"],
+        extra_claim_entries=[{"item_code": "DEEP_GIT", "evidence_page": 8}],
+    )
+    claims_out = res.claims_payload
+    assert claims_out["seed_domain"] == "contoh-slot123.xyz"
+    assert not any(c["item_code"].startswith("DEEP_") for c in claims_out["claims"])
+    assert len(claims_out["cluster_claim"]) == MAX_CLUSTER_CLAIM_DOMAINS == 200
+    assert "contoh-slot123.xyz" not in claims_out["cluster_claim"]
+    assert all(not d.startswith("www.") for d in claims_out["cluster_claim"])
+
+    # Generated PDF must contain explicit Metode & Integrity section mentioning DeepSeek and Netra (Page 1 & Section 10)
+    reader = PdfReader(res.pdf_path)
+    p1_text = reader.pages[0].extract_text() or ""
+    all_text = "\n".join((p.extract_text() or "") for p in reader.pages)
+    assert "deepseek/deepseek-v4.1-flash:uncensored" in p1_text and "Netra" in p1_text
+    assert "Metode AI & Integritas" in all_text
+    assert "10. Metode Penggunaan AI" in all_text
+    assert "\u2014" not in all_text
+    val_built = validate_submission(Path(res.claims_path), Path(res.pdf_path))
+    assert val_built.valid is True, val_built.errors
+
+    # 3. validate_submission rejects DEEP_*, duplicate item_code, cluster_claim > 200, www. seed_domain, missing ACT_ADUAN/ACT_ACK ref_id
+    base_valid = {
+        "submission_id": "SUB-000501",
+        "team": "Garuda Null",
+        "seed_domain": "contoh-slot123.xyz",
+        "category_claim": "judol",
+        "found_at": now_wib_iso(),
+        "claims": [{"item_code": "EVID_BASIC", "evidence_page": 3}],
+        "cluster_claim": ["slot123-login.com"],
+        "tools_used": ["curl"],
+        "ai_used": ["deepseek/deepseek-v4.1-flash:uncensored via Netra (api.netraruntime.com)"],
+        "contact": "ketua@example.com",
+    }
+
+    bad_deep = dict(base_valid, claims=[
+        {"item_code": "EVID_BASIC", "evidence_page": 3},
+        {"item_code": "DEEP_ENV", "evidence_page": 7},
+    ])
+    rep_deep = validate_submission(bad_deep)
+    assert rep_deep.valid is False
+    assert any("DEEP_ENV" in e for e in rep_deep.errors)
+    sa_deep = audit_three_zero_score_traps(bad_deep, pdf_page_count=8)
+    assert sa_deep.passed is False
+    assert any("UNSUPPORTED_DEEP_ITEM" in i for i in sa_deep.issues)
+
+    bad_dup = dict(base_valid, claims=[
+        {"item_code": "EVID_BASIC", "evidence_page": 3},
+        {"item_code": "EVID_BASIC", "evidence_page": 3},
+    ])
+    rep_dup = validate_submission(bad_dup)
+    assert rep_dup.valid is False
+    assert any("duplicate item_code" in e for e in rep_dup.errors)
+    sa_dup = audit_three_zero_score_traps(bad_dup, pdf_page_count=8)
+    assert sa_dup.passed is False
+    assert any("DUPLICATE_ITEM_CODE" in i for i in sa_dup.issues)
+
+    bad_cluster = dict(base_valid, cluster_claim=[f"dom-{i:03d}.xyz" for i in range(201)])
+    rep_cluster = validate_submission(bad_cluster)
+    assert rep_cluster.valid is False
+    assert any("200-domain" in e for e in rep_cluster.errors)
+    sa_cluster = audit_three_zero_score_traps(bad_cluster, pdf_page_count=8)
+    assert sa_cluster.passed is False
+    assert any("CLUSTER_CLAIM_OVER_LIMIT" in i for i in sa_cluster.issues)
+
+    bad_www = dict(base_valid, seed_domain="www.contoh-slot123.xyz")
+    rep_www = validate_submission(bad_www)
+    assert rep_www.valid is False
+    assert any("seed_domain" in e for e in rep_www.errors)
+    assert normalize_seed_domain("www.www.Contoh-Slot123.xyz/login") == "contoh-slot123.xyz"
+
+    bad_acts = dict(base_valid, claims=[
+        {"item_code": "EVID_BASIC", "evidence_page": 3},
+        {"item_code": "ACT_ADUAN", "evidence_page": 7},
+        {"item_code": "ACT_ACK", "evidence_page": 7, "ref_id": "NONE"},
+    ])
+    rep_acts = validate_submission(bad_acts)
+    assert rep_acts.valid is False
+    assert any("ACT_ADUAN requires real ref_id" in e for e in rep_acts.errors)
+    assert any("ACT_ACK has placeholder ref_id" in e for e in rep_acts.errors)
+
+    # found_at approaching 24h (22h old) emits warning while remaining valid
+    aging = dict(base_valid, found_at=(now_wib() - timedelta(hours=22)).replace(microsecond=0).isoformat())
+    rep_aging = validate_submission(aging)
+    assert rep_aging.valid is True
+    assert any("approaching 24h" in w for w in rep_aging.warnings)
+
+    # 4. Official archived contoh-claims.json + contoh-submission.pdf pass validate_submission cleanly
+    official_submit_time = datetime.fromisoformat("2026-12-05T15:02:00+07:00")
+    rep_official = validate_submission(
+        official_dir / "contoh-claims.json",
+        official_dir / "contoh-submission.pdf",
+        submit_time=official_submit_time,
+        require_item_code_marker=False,
+    )
+    assert rep_official.valid is True, f"Official example failed validation: {rep_official.errors}"
+    assert rep_official.score is not None
+    assert rep_official.score.raw_total == 29
+    assert rep_official.score.capped_total == 20

@@ -361,7 +361,12 @@ def test_auto_clustered_syndicate_graph_disjoint_islands_and_zero_leaks(tmp_path
     assert {r["canonical_key"] for r in c0_rows} == {"hub-neng4d.pages.dev", "mirror1.neng4d.vip", "mirror2.neng4d.vip"}
 
 
-def test_bounded_subprocess_and_local_deep_dom_second_opinion(tmp_path: Path) -> None:
+def test_bounded_subprocess_and_local_deep_dom_second_opinion(tmp_path: Path, monkeypatch) -> None:
+    for env_k in ("NETRA_API_KEY", "DEEPSEEK_API_KEY", "GEMINI_API_KEY"):
+        monkeypatch.delenv(env_k, raising=False)
+    monkeypatch.setattr("r303.ai_verifier.settings.netra_api_key", "")
+    monkeypatch.setattr("r303.ai_verifier.settings.deepseek_api_key", "")
+    monkeypatch.setattr("r303.ai_verifier.settings.gemini_api_key", "")
     # 1. Bounded subprocess UTF-8 + hard timeout check on Windows Python
     fast_proc = run_bounded_subprocess(
         [sys.executable, "-c", "print('🎰_UTF8_SAFE_LINE')"],

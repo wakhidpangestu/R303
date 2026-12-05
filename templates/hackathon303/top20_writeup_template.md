@@ -25,7 +25,7 @@
 ### 1.3 Cara Memverifikasi Klaim & Mencegah Halusinasi AI
 `<Jelaskan verifikasi deterministik lapis demi lapis:>`
 1. Validasi situs aktif (`HTTP 200 OK`) dan deteksi halaman parkir/blokir sebelum membangun dossier.
-2. Penggunaan wajib **`deepseek/deepseek-v4.1-flash:uncensored via api.netra.sh`** dengan sanitasi HTML anti prompt-injection, temperature `0.0`, serta verifikasi kutipan mentah (setiap nomor rekening, NMID QRIS, prefix VA, dan tracker ID harus muncul persis pada HTML/header mentah).
+2. Penggunaan wajib **`deepseek/deepseek-v4.1-flash:uncensored via Netra (api.netraruntime.com)`** dengan sanitasi HTML anti prompt-injection, temperature `0.0`, serta verifikasi kutipan mentah (setiap nomor rekening, NMID QRIS, prefix VA, dan tracker ID harus muncul persis pada HTML/header mentah).
 3. Verifikasi 2-pass PDF dengan `pypdf` agar setiap `evidence_page` pada `claims.json` sinkron 100% dengan halaman bukti di `dossier.pdf`, memiliki text layer di setiap halaman, bebas NIK/PII korban, dan berukuran di bawah 25 MB.
 4. Aturan *Submit-v1-First*: submit dossier v1 saat target masih aktif, lalu kirim laporan abuse multi-rail dan lampirkan `ref_id` resmi melalui fitur Free Update.
 
@@ -41,7 +41,7 @@
 
 | Tool / Model | Versi / Endpoint | Fungsi Spesifik dalam Pipeline | Catatan Kepatuhan / Verifikasi |
 | :--- | :--- | :--- | :--- |
-| **DeepSeek Uncensored (Wajib)** | `deepseek/deepseek-v4.1-flash:uncensored` via `https://api.netra.sh/v1` | Klasifikasi kategori, ekstraksi field `/deposit` kotor, ringkasan dossier | Zero data retention, `temperature=0.0`, output diverifikasi ulang terhadap HTML mentah |
+| **DeepSeek Uncensored (Wajib)** | `deepseek/deepseek-v4.1-flash:uncensored` via `https://api.netraruntime.com/v1` | Klasifikasi kategori, ekstraksi field `/deposit` kotor, ringkasan dossier | Zero data retention, `temperature=0.0`, output diverifikasi ulang terhadap HTML mentah |
 | **R303 OS** | `v3.2` (Python 3.11+ / FastAPI / ReportLab) | Audit Vault eTLD+1, korelasi klaster, bukti pasif, 2-pass PDF + Lampiran C validator | `r303/ssrf.py` guard, nol `DEEP_WRITE`, nol manipulasi DOM |
 | **dnsx** | ProjectDiscovery | Resolusi massal record A/AAAA/NS/MX | Query DNS publik pasif |
 | **pd-httpx** | ProjectDiscovery | Probe HTTP GET/HEAD status, title, header, tech stack | Read-only, batas timeout & rate terkontrol |

@@ -183,6 +183,7 @@ def test_end_to_end_vault_to_cluster_dossier_and_abuse_kit(tmp_path: Path, monke
 
     # Test prepare-dossier with NETRA_API_KEY unset (graceful deterministic fallback + reminder).
     monkeypatch.delenv("NETRA_API_KEY", raising=False)
+    monkeypatch.setattr("r303.hackathon303.cli.settings.netra_api_key", "")
     prep_res = runner.invoke(
         root_cli_app,
         [

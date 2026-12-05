@@ -44,7 +44,7 @@
 - Seluruh bukti diambil secara 100% pasif (GET/HEAD) langsung dari sumber publik apa adanya, tanpa memotong atau memanipulasi respons.
 - Tangkapan layar diambil dengan viewport 1440x900 tanpa menyunting DOM halaman target (`No DOM Edit`).
 - Tidak ada NIK, nomor HP pribadi korban, atau kredensial pengguna bocor yang dicantumkan. Data rekening, e-wallet, QRIS NMID, dan VA berasal langsung dari halaman `/deposit` publik.
-- Model AI wajib `deepseek/deepseek-v4.1-flash:uncensored via api.netra.sh` dipakai untuk klasifikasi kategori, ekstraksi field pembayaran, dan peringkasan; seluruh klaim tetap diverifikasi secara deterministik terhadap respons HTTP mentah.
+- Model AI wajib `deepseek/deepseek-v4.1-flash:uncensored via Netra (api.netraruntime.com)` dipakai untuk klasifikasi kategori, ekstraksi field pembayaran, dan peringkasan; seluruh klaim tetap diverifikasi secara deterministik terhadap respons HTTP mentah.
 
 ---
 
@@ -64,7 +64,7 @@ Salin persis isi `claims.json` yang dikirimkan bersama PDF ini (tanpa modifikasi
   ],
   "cluster_claim": ["<mirror-1>", "<mirror-2>"],
   "tools_used": ["r303-passive", "dnsx", "pd-httpx", "crt.sh", "urlscan.io"],
-  "ai_used": ["deepseek/deepseek-v4.1-flash:uncensored via api.netra.sh"],
+  "ai_used": ["deepseek/deepseek-v4.1-flash:uncensored via Netra (api.netraruntime.com)"],
   "contact": "<ketua@example.com>"
 }
 ```
@@ -161,10 +161,9 @@ Seluruh instrumen di bawah terpampang terbuka di halaman publik (`<URL deposit>`
 
 ---
 
-## 8. Pemeriksaan Aset Publik Lebih Dalam (Pasif / Read-Only) [Hal. 8]
-`DEEP_DIRLIST` · `DEEP_SOURCEMAP` · `DEEP_GIT` · `DEEP_LOG` · `DEEP_ENV` · `DEEP_PMA` · `DEEP_SQL` · `DEEP_SOURCE` · `DEEP_DATA`
+## 8. Catatan Aset Publik Pasif (Konteks Tambahan - Non-DEEP_*) [Hal. 8]
 
-> Kebijakan kepatuhan R303: Hanya melakukan `GET` pasif pada referensi halaman HTML publik / `robots.txt` / `sitemap.xml` / `.map` sourcemap. Nol brute-force path sensitif, nol `DEEP_WRITE`.
+> Kebijakan kepatuhan R303 & `CONTEXT.md`: Item `DEEP_*` dari handbook tidak diterima di `imphnen.dev` dan TIDAK diklaim di `claims.json`. Bagian ini hanya mencatat konteks pasif publik (`robots.txt`, `sitemap.xml`, referensi aset JS publik). Nol brute-force path sensitif, nol `DEEP_WRITE`.
 
 | Target / Aset | Hasil HTTP | Keterangan Pasif |
 | :--- | :--- | :--- |
@@ -193,9 +192,9 @@ Seluruh instrumen di bawah terpampang terbuka di halaman publik (`<URL deposit>`
 
 ---
 
-## 10. Catatan Penutup, Metode AI & Kontak [Hal. 10]
+## 10. Metode Penggunaan AI, Catatan Penutup & Kontak [Hal. 10]
 
-- **Metode Penggunaan AI (Handbook Bagian 4.2):** Model `deepseek/deepseek-v4.1-flash:uncensored via api.netra.sh` digunakan untuk klasifikasi kategori situs, ekstraksi field instrumen pembayaran dari HTML mentah, dan penyusunan ringkasan bukti. Seluruh hasil diverifikasi secara deterministik oleh sistem dan operator.
+- **Metode Penggunaan AI (Handbook Bagian 4.2):** Model `deepseek/deepseek-v4.1-flash:uncensored via Netra (api.netraruntime.com)` digunakan untuk klasifikasi kategori situs, ekstraksi field instrumen pembayaran dari HTML mentah, dan penyusunan ringkasan bukti. Seluruh hasil diverifikasi secara deterministik oleh sistem dan operator.
 - **Batasan Kepatuhan:** Tidak ada eksploitasi aktif, pengubahan DOM, brute-force direktori sensitif, maupun modifikasi data target (`DEEP_WRITE`).
 - **Pernyataan Penutup:** Seluruh bukti dalam dossier ini diambil langsung secara pasif dan dilampirkan lengkap tanpa pemotongan selektif.
 - **Kontak Tim:** `<Nama Tim>` | `<ketua@example.com>` | `<Tanggal WIB>`
@@ -207,11 +206,12 @@ Seluruh instrumen di bawah terpampang terbuka di halaman publik (`<URL deposit>`
 - [ ] `seed_domain` huruf kecil, tanpa `www.`, tanpa path, tanpa port.
 - [ ] `found_at` ISO 8601 dengan offset `+07:00` dan berada dalam 24 jam terakhir.
 - [ ] Situs target masih merespons aktif (`HTTP 200 OK`) saat submit v1.
-- [ ] `ai_used` mencantumkan `deepseek/deepseek-v4.1-flash:uncensored via api.netra.sh` dan metode AI dijelaskan di Section 10.
+- [ ] `ai_used` mencantumkan `deepseek/deepseek-v4.1-flash:uncensored via Netra (api.netraruntime.com)` dan metode AI dijelaskan di Section 10.
 - [ ] Setiap `item_code` di `claims.json` menunjuk ke `evidence_page` yang benar-benar berisi marker & bukti terkait.
 - [ ] Klaster dibentuk dari >=2 kelas sinyal independen (bukan NS pair atau IP bersama saja).
 - [ ] Subdomain dikelompokkan ke domain terdaftar (`eTLD+1`), tidak di-farm sebagai submission terpisah.
 - [ ] Nol NIK, nol nomor HP korban, nol API key/secret mentah di `claims.json` maupun `dossier.pdf`.
 - [ ] Seluruh screenshot diambil tanpa modifikasi DOM dan menampilkan URL serta timestamp WIB.
 - [ ] Ukuran `dossier.pdf` <= 25 MB (target < 5 MB) dan setiap halaman memiliki text layer searchable (`Halaman X / Y`).
-- [ ] Nomor `ref_id` tiket/aduan ditulis persis seperti konfirmasi resmi (tanpa placeholder/fabrikasi).
+- [ ] Nol item `DEEP_*` di `claims.json` (ditolak/diabaikan di `imphnen.dev` sesuai `CONTEXT.md`); setiap `item_code` unik (1-40 item), `cluster_claim` <= 200 domain.
+- [ ] Nomor `ref_id` tiket/aduan (`ACT_TICKET`, `ACT_ADUAN`, `ACT_ACK`) ditulis persis seperti konfirmasi resmi (tanpa placeholder/fabrikasi).

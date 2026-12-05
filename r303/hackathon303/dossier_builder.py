@@ -61,10 +61,16 @@ from r303.normalize import canonicalize_url
 from r303.ssrf import validate_target_url
 
 MAX_PDF_BYTES = 25 * 1024 * 1024  # 25 MB hard limit
-MAX_CLAIMS_BYTES = 64 * 1024  # 64 KB hard limit (Playbook p.6)
-MAX_CLAIMS_ITEMS = 40  # 40 items hard limit (Playbook p.6)
+MAX_CLAIMS_BYTES = 64 * 1024  # 64 KB hard limit (Playbook p.6 / CONTEXT.md)
+MAX_CLAIMS_ITEMS = 40  # 40 items hard limit (Playbook p.6 / CONTEXT.md)
+MAX_CLUSTER_CLAIM_DOMAINS = 200  # 200 cluster_claim domains hard limit (CONTEXT.md)
 CLUSTER_SCORE_CAP = 20
 DEFAULT_AI_USED_ENTRY = "deepseek/deepseek-v4.1-flash:uncensored via Netra (api.netraruntime.com)"
+
+
+def is_unsupported_deep_item(code: str) -> bool:
+    """Return True for handbook DEEP_* codes rejected/ignored on live imphnen.dev (CONTEXT.md)."""
+    return str(code or "").strip().upper().startswith("DEEP_")
 
 VALID_CATEGORIES: frozenset[str] = frozenset({
     "judol",
@@ -178,10 +184,15 @@ def calculate_submission_score(claims: list[dict[str, Any]]) -> ScoreBreakdown:
     unique_specs: list[ItemSpec] = []
     dup_codes: list[str] = []
     unknown_codes: list[str] = []
+    unsupported_deep_codes: list[str] = []
 
     for entry in claims or []:
         code = str(entry.get("item_code") or "").strip()
         if not code:
+            continue
+        if is_unsupported_deep_item(code):
+            unsupported_deep_codes.append(code)
+            warnings.append(f"Unsupported DEEP_* item_code ignored on imphnen.dev (CONTEXT.md): {code}")
             continue
         if code not in ITEM_CATALOG:
             unknown_codes.append(code)
@@ -223,6 +234,8 @@ def calculate_submission_score(claims: list[dict[str, Any]]) -> ScoreBreakdown:
 
     results: list[ScoreItemResult] = []
     raw_total = 0
+    for code in unsupported_deep_codes:
+        results.append(ScoreItemResult(code, 0, 0, "UNSUPPORTED", "unsupported_deep", "Item DEEP_* tidak diterima di imphnen.dev (CONTEXT.md)"))
     for code in unknown_codes:
         results.append(ScoreItemResult(code, 0, 0, "UNKNOWN", "unknown", "Kode tidak dikenali"))
 
@@ -842,10 +855,19 @@ def _build_story(
     story.append(Paragraph("1. Blok klaim terstruktur (claims.json)", st["h2"]))
     story.append(Paragraph(
         "Blok berikut disalin persis dari claims.json yang dikirim bersama dossier. "
-        "Setiap evidence_page disinkronkan otomatis pada Pass 2.",
+        "Setiap evidence_page disinkronkan otomatis pada Pass 2 dan cocok dengan halaman bukti di dokumen ini.",
         st["body"],
     ))
     story.append(Preformatted(_wrap_json_lines(claims_payload), st["mono"]))
+    story.append(Spacer(1, 2.5 * mm))
+    story.append(Paragraph(
+        _sanitize_pdf_text(
+            f"Metode AI & Integritas (Ringkasan Halaman 2): Seluruh bukti diambil 100% pasif dari halaman publik tanpa login "
+            f"dan tanpa item DEEP_*. Model {DEFAULT_AI_USED_ENTRY} digunakan untuk klasifikasi kategori, ekstraksi struktur "
+            "pembayaran, dan peringkasan; semua klaim diverifikasi deterministik terhadap respons HTTP mentah."
+        ),
+        st["note"],
+    ))
 
     # --- SECTION 3: BUKTI AKTIF (EVID_BASIC, EVID_ACTIVE, EVID_FINGERPRINT) ---
     story.append(PageBreak())
@@ -1110,16 +1132,16 @@ def _build_story(
     ]
     story.append(_swiss_table(legal_rows, [45 * mm, usable_w - 45 * mm], has_header=False))
 
-    # --- SECTION 8: PEMERIKSAAN ASET PUBLIK PASIF ---
+    # --- SECTION 8: CATATAN ASET PUBLIK PASIF (SUPPLEMENTARY, NON-DEEP_*) ---
     story.append(PageBreak())
     story.append(_SectionAnchor("sec_deep"))
     story.append(Paragraph(
-        "8. Pemeriksaan aset publik lebih dalam (Pasif / Read-Only) "
-        "[DEEP_DIRLIST | DEEP_SOURCEMAP | DEEP_GIT | DEEP_LOG | DEEP_ENV | DEEP_PMA | DEEP_SQL | DEEP_SOURCE | DEEP_DATA]",
+        "8. Catatan aset publik pasif (Konteks tambahan - non-DEEP_*)",
         st["h2"],
     ))
     story.append(Paragraph(
-        "Seluruh pemeriksaan bagian ini bersifat 100% pasif (GET terhadap referensi halaman HTML/robots.txt). Tidak ada brute-force path atau DEEP_WRITE.",
+        "Seluruh pemeriksaan bagian ini bersifat 100% pasif (GET terhadap referensi halaman HTML/robots.txt). "
+        "Sesuai CONTEXT.md imphnen.dev, item DEEP_* tidak diklaim di claims.json; temuan pasif dicatat hanya sebagai konteks pendukung.",
         st["body"],
     ))
     deep_rows: list[list[Any]] = [[
@@ -1249,13 +1271,13 @@ def _build_story(
                     ))
                     story.append(img_fl)
 
-    # --- SECTION 10: CATATAN PENUTUP, METODE AI & KONTAK ---
+    # --- SECTION 10: METODE PENGGUNAAN AI, CATATAN PENUTUP & KONTAK ---
     story.append(Spacer(1, 5 * mm))
     story.append(_SectionAnchor("sec_closing"))
-    story.append(Paragraph("10. Catatan penutup, metode penggunaan AI &amp; kontak", st["h2"]))
+    story.append(Paragraph("10. Metode Penggunaan AI, Catatan Penutup &amp; Kontak", st["h2"]))
     story.append(Paragraph(
         _sanitize_pdf_text(
-            f"Metode Penggunaan AI (Handbook 4.2): Model {DEFAULT_AI_USED_ENTRY} "
+            f"Metode Penggunaan AI (Handbook 4.2 & CONTEXT.md): Model {DEFAULT_AI_USED_ENTRY} "
             "digunakan untuk klasifikasi kategori halaman, ekstraksi struktur pembayaran kotor, serta perangkuman bukti. "
             + (bundle.ai_summary_notes or "Seluruh klaim dan angka tetap diverifikasi deterministik terhadap respons HTTP mentah.")
         ),
@@ -1348,7 +1370,12 @@ class DossierBuildResult:
     pypdf_errors: list[str] = field(default_factory=list)
 
 
-def verify_dossier_pdf(pdf_path: Path, claims_payload: dict[str, Any]) -> tuple[bool, list[str], int]:
+def verify_dossier_pdf(
+    pdf_path: Path,
+    claims_payload: dict[str, Any],
+    *,
+    require_item_code_marker: bool = True,
+) -> tuple[bool, list[str], int]:
     """Verify generated PDF via `pypdf`: <=25 MB, text layer on every page, zero em-dash, exact evidence_page."""
     errors: list[str] = []
     p = Path(pdf_path)
@@ -1382,7 +1409,7 @@ def verify_dossier_pdf(pdf_path: Path, claims_payload: dict[str, Any]) -> tuple[
         if len(page_texts[pg - 1].strip()) < 20:
             errors.append(f"Claim {code} points to page {pg}, which lacks selectable text (image-only PDF page)")
             continue
-        if code not in page_texts[pg - 1]:
+        if require_item_code_marker and code not in page_texts[pg - 1]:
             errors.append(f"Claim {code} points to page {pg}, but marker '{code}' not found in page {pg} text layer")
 
     return len(errors) == 0, errors, num_pages
@@ -1408,17 +1435,28 @@ def build_dossier(
     claims_path = out_dir / "claims.json"
     submit_ts = submit_time_wib or now_wib_iso()
 
+    # Normalize seed_domain cleanly (lowercase, no www., no path/port)
+    clean_seed = str(bundle.seed_domain or "").strip().lower()
+    norm_seed = canonicalize_url(clean_seed)
+    if norm_seed is not None:
+        clean_seed = norm_seed.host
+    while clean_seed.startswith("www."):
+        clean_seed = clean_seed[4:]
+    bundle.seed_domain = clean_seed
+
     chosen_codes = list(dict.fromkeys(claim_codes or bundle.suggested_claims or ["EVID_BASIC", "EVID_ACTIVE"]))
     claims_list: list[dict[str, Any]] = []
     seen_codes: set[str] = set()
     for code in chosen_codes:
+        if is_unsupported_deep_item(code):
+            continue
         if code in ITEM_CATALOG and code not in seen_codes:
             seen_codes.add(code)
             claims_list.append({"item_code": code, "evidence_page": 3})
 
     for extra in extra_claim_entries or []:
         code = str(extra.get("item_code") or "").strip()
-        if code not in ITEM_CATALOG:
+        if is_unsupported_deep_item(code) or code not in ITEM_CATALOG:
             continue
         existing = next((x for x in claims_list if x["item_code"] == code), None)
         if existing is not None:
@@ -1446,11 +1484,23 @@ def build_dossier(
             seen_codes.add(code)
             claims_list.append({"item_code": code, "evidence_page": 9, "ref_id": ref_id})
 
-    cluster_list = [
-        str(m.get("domain"))
-        for m in (bundle.cluster_domains or [])
-        if m.get("domain") and m.get("domain") != bundle.seed_domain
-    ][:20]
+    # Clean, deduplicate, and cap cluster_claim at MAX_CLUSTER_CLAIM_DOMAINS (200 per CONTEXT.md)
+    cluster_list: list[str] = []
+    seen_cluster_doms: set[str] = {clean_seed}
+    for m in bundle.cluster_domains or []:
+        raw_d = str(m.get("domain") or "").strip().lower() if isinstance(m, dict) else str(m or "").strip().lower()
+        if not raw_d:
+            continue
+        nd = canonicalize_url(raw_d)
+        dom = nd.host if nd is not None else raw_d
+        while dom.startswith("www."):
+            dom = dom[4:]
+        if not dom or dom in seen_cluster_doms or "/" in dom or ":" in dom:
+            continue
+        seen_cluster_doms.add(dom)
+        cluster_list.append(dom)
+        if len(cluster_list) >= MAX_CLUSTER_CLAIM_DOMAINS:
+            break
 
     ai_used = list(bundle.ai_used or [DEFAULT_AI_USED_ENTRY])
     tools_used = list(bundle.tools_used or ["r303-passive", "httpx", "dnspython", "crt.sh", "urlscan.io"])
@@ -1632,8 +1682,9 @@ def validate_submission(
     dossier_pdf_path: Path | None = None,
     *,
     submit_time: datetime | None = None,
+    require_item_code_marker: bool = True,
 ) -> ValidationReport:
-    """Enforce Lampiran A, Lampiran C, and CISO/CLO PII/Secret checks before submission."""
+    """Enforce Lampiran A, CONTEXT.md, Lampiran C, and CISO/CLO PII/Secret checks before submission."""
     errors: list[str] = []
     warnings: list[str] = []
 
@@ -1656,7 +1707,16 @@ def validate_submission(
     if not raw_seed:
         errors.append("Missing seed_domain")
     else:
-        if raw_seed != raw_seed.lower() or raw_seed.startswith("www.") or "/" in raw_seed or ":" in raw_seed or "://" in raw_seed:
+        if (
+            raw_seed != raw_seed.strip()
+            or raw_seed != raw_seed.lower()
+            or raw_seed.startswith("www.")
+            or "/" in raw_seed
+            or ":" in raw_seed
+            or "?" in raw_seed
+            or "#" in raw_seed
+            or "://" in raw_seed
+        ):
             errors.append(f"Invalid seed_domain format (must be lowercase, no www, no path, no port): {raw_seed!r}")
         else:
             norm = canonicalize_url(raw_seed)
@@ -1684,6 +1744,10 @@ def validate_submission(
                 age = ref_now - dt_found
                 if age > timedelta(hours=24):
                     errors.append(f"found_at is older than 24 hours ({age}) relative to submit time")
+                elif age > timedelta(hours=20):
+                    warnings.append(
+                        f"found_at is {age.total_seconds() / 3600:.1f}h old (approaching 24h CONTEXT.md submit limit)"
+                    )
                 if age < timedelta(minutes=-15):
                     errors.append(f"found_at is in the future ({found_at_raw})")
         except ValueError:
@@ -1698,7 +1762,7 @@ def validate_submission(
         if "deepseek" not in ai_joined or "netra" not in ai_joined:
             errors.append(f"ai_used must document DeepSeek Uncensored via Netra (e.g. {DEFAULT_AI_USED_ENTRY})")
 
-    # 5. claims list & Lampiran A / Playbook p.6 rules (<= 40 items, strict 1-indexed int evidence_page)
+    # 5. claims list & Lampiran A / CONTEXT.md rules (1-40 items, unique item_code, no DEEP_*, 1-indexed int evidence_page)
     claims_list = claims_obj.get("claims") or []
     if not isinstance(claims_list, list) or not claims_list:
         errors.append("claims list must be a non-empty array")
@@ -1706,13 +1770,24 @@ def validate_submission(
     elif len(claims_list) > MAX_CLAIMS_ITEMS:
         errors.append(f"claims exceeds 40-item Playbook limit ({len(claims_list)} > {MAX_CLAIMS_ITEMS})")
 
+    seen_item_codes: set[str] = set()
     for idx, c in enumerate(claims_list):
         if not isinstance(c, dict):
             errors.append(f"claims[{idx}] must be an object")
             continue
-        code = str(c.get("item_code") or "")
-        if code not in ITEM_CATALOG:
+        code = str(c.get("item_code") or "").strip()
+        if is_unsupported_deep_item(code):
+            errors.append(
+                f"claims[{idx}] unsupported item_code on imphnen.dev (CONTEXT.md): {code!r} "
+                "(DEEP_* items are rejected/ignored; only public-page evidence is accepted)"
+            )
+        elif code not in ITEM_CATALOG:
             errors.append(f"claims[{idx}] unknown item_code: {code!r}")
+        if code:
+            if code in seen_item_codes:
+                errors.append(f"claims[{idx}] duplicate item_code (each item_code allowed only once per CONTEXT.md): {code!r}")
+            else:
+                seen_item_codes.add(code)
         pg = c.get("evidence_page")
         if isinstance(pg, bool) or not isinstance(pg, int) or pg < 1:
             errors.append(f"claims[{idx}] ({code}) invalid evidence_page: {pg!r}")
@@ -1722,8 +1797,6 @@ def validate_submission(
                 errors.append(f"{code} requires real ref_id")
             elif ref_id.upper() in _PLACEHOLDER_REF_TOKENS:
                 errors.append(f"{code} has placeholder ref_id: {ref_id!r}")
-        if code == "DEEP_WRITE":
-            warnings.append("DEEP_WRITE claimed: ensure before-after rollback proof is documented (R303 passive policy prohibits DEEP_WRITE)")
 
     score = calculate_submission_score(claims_list)
     warnings.extend(score.warnings)
@@ -1732,16 +1805,29 @@ def validate_submission(
     if any(r.status == "gated_no_1_4" for r in score.items):
         errors.append("5-point item claimed without at least 1 valid 1-4pt item")
 
-    # 6. Cluster claim, tools_used & contact consistency (Playbook p.6)
+    # 6. Cluster claim (max 200 domains per CONTEXT.md), tools_used & contact consistency
     raw_cluster_claim = claims_obj.get("cluster_claim")
     if raw_cluster_claim is not None and not isinstance(raw_cluster_claim, list):
         errors.append("cluster_claim must be an array of domain strings")
         cluster_claim: list[Any] = []
     else:
         cluster_claim = list(raw_cluster_claim or [])
+        if len(cluster_claim) > MAX_CLUSTER_CLAIM_DOMAINS:
+            errors.append(
+                f"cluster_claim exceeds {MAX_CLUSTER_CLAIM_DOMAINS}-domain CONTEXT.md limit "
+                f"({len(cluster_claim)} > {MAX_CLUSTER_CLAIM_DOMAINS})"
+            )
         for c_idx, dom in enumerate(cluster_claim):
-            if not isinstance(dom, str) or not dom.strip() or "://" in dom or "/" in dom:
-                errors.append(f"cluster_claim[{c_idx}] must be a clean domain string: {dom!r}")
+            if (
+                not isinstance(dom, str)
+                or not dom.strip()
+                or dom != dom.strip()
+                or "://" in dom
+                or "/" in dom
+                or ":" in dom
+                or dom.lower().startswith("www.")
+            ):
+                errors.append(f"cluster_claim[{c_idx}] must be a clean domain string (no www/path/port): {dom!r}")
 
     raw_tools = claims_obj.get("tools_used")
     if raw_tools is not None and (not isinstance(raw_tools, list) or not all(isinstance(t, str) and t.strip() for t in raw_tools)):
@@ -1764,7 +1850,11 @@ def validate_submission(
     # 8. Optional PDF checks (text layer, <=25 MB, zero em-dash, exact evidence_page, PII/secret scan)
     if dossier_pdf_path is not None:
         pdf_p = Path(dossier_pdf_path)
-        pdf_ok, pdf_errs, _ = verify_dossier_pdf(pdf_p, claims_obj)
+        pdf_ok, pdf_errs, _ = verify_dossier_pdf(
+            pdf_p,
+            claims_obj,
+            require_item_code_marker=require_item_code_marker,
+        )
         if not pdf_ok:
             errors.extend(pdf_errs)
         if pdf_p.is_file():
@@ -1820,15 +1910,31 @@ def render_claims_template(
     raw = json.loads(load_official_template("claims.template.json"))
     norm = canonicalize_url(seed_domain)
     clean_seed = norm.host if norm else str(seed_domain).strip().lower()
+    while clean_seed.startswith("www."):
+        clean_seed = clean_seed[4:]
     raw["submission_id"] = _sanitize_plain(submission_id)
     raw["team"] = _sanitize_plain(team)
     raw["seed_domain"] = clean_seed
     raw["category_claim"] = category_claim if category_claim in VALID_CATEGORIES else "tidak_yakin"
     raw["found_at"] = found_at or now_wib_iso()
     if claims is not None:
-        raw["claims"] = list(claims)
+        raw["claims"] = [
+            c for c in claims
+            if not (isinstance(c, dict) and is_unsupported_deep_item(str(c.get("item_code") or "")))
+        ]
     if cluster_claim is not None:
-        raw["cluster_claim"] = [str(d).strip().lower() for d in cluster_claim if str(d).strip()]
+        cleaned_cluster: list[str] = []
+        seen_c: set[str] = {clean_seed}
+        for d in cluster_claim:
+            dom = str(d).strip().lower()
+            while dom.startswith("www."):
+                dom = dom[4:]
+            if dom and dom not in seen_c:
+                seen_c.add(dom)
+                cleaned_cluster.append(dom)
+            if len(cleaned_cluster) >= MAX_CLUSTER_CLAIM_DOMAINS:
+                break
+        raw["cluster_claim"] = cleaned_cluster
     if tools_used is not None:
         raw["tools_used"] = [str(t) for t in tools_used]
     raw["ai_used"] = [DEFAULT_AI_USED_ENTRY]

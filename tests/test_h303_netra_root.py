@@ -18,11 +18,13 @@ from r303.hackathon303.cluster_correlator import (
     is_cdn_or_shared_ip,
 )
 from r303.hackathon303.netra_client import (
+    NETRA_AI_USED_LABEL,
     NETRA_ENDPOINT,
     NETRA_MODEL,
     NetraClient,
     TokenBucketRateLimiter,
     is_allowed_netra_url,
+    normalize_netra_base_url,
     sanitize_untrusted_html,
     verify_quotes_in_raw,
     wrap_with_nonce_tag,
@@ -38,33 +40,53 @@ from r303.hackathon303.root_verifier import (
 
 
 def test_ai_verifier_netra_allowlist_and_rejection(monkeypatch: Any) -> None:
+    assert NETRA_ENDPOINT == "https://api.netraruntime.com/v1"
+    assert NETRA_AI_USED_LABEL == "deepseek/deepseek-v4.1-flash:uncensored via Netra (api.netraruntime.com)"
+
+    assert av.is_allowed_ai_provider_url("https://api.netraruntime.com/v1") is True
     assert av.is_allowed_ai_provider_url("https://api.netra.sh/v1") is True
     assert av.is_allowed_ai_provider_url("https://api.deepseek.com/v1") is True
+    assert av.is_allowed_ai_provider_url("http://api.netraruntime.com/v1") is False
     assert av.is_allowed_ai_provider_url("http://api.netra.sh/v1") is False
     assert av.is_allowed_ai_provider_url("https://evil.example.com/v1") is False
-    assert av.is_allowed_ai_provider_url("https://user:pass@api.netra.sh/v1") is False
-    assert av.is_allowed_ai_provider_url("https://api.netra.sh:8443/v1") is False
+    assert av.is_allowed_ai_provider_url("https://user:pass@api.netraruntime.com/v1") is False
+    assert av.is_allowed_ai_provider_url("https://api.netraruntime.com:8443/v1") is False
 
+    assert is_allowed_netra_url("https://api.netraruntime.com/v1") is True
     assert is_allowed_netra_url("https://api.netra.sh/v1") is True
     assert is_allowed_netra_url("https://api.deepseek.com/v1") is False
     assert is_allowed_netra_url("https://api.openai.com/v1") is False
+    assert is_allowed_netra_url("http://api.netraruntime.com/v1") is False
     assert is_allowed_netra_url("http://api.netra.sh/v1") is False
+
+    # Normalization of bare hosts for both official Netra domains
+    assert normalize_netra_base_url("https://api.netraruntime.com") == "https://api.netraruntime.com/v1"
+    assert normalize_netra_base_url("https://api.netraruntime.com/") == "https://api.netraruntime.com/v1"
+    assert normalize_netra_base_url("https://api.netra.sh") == "https://api.netra.sh/v1"
+    assert normalize_netra_base_url("https://api.netra.sh/") == "https://api.netra.sh/v1"
 
     with pytest.raises(ValueError):
         NetraClient(base_url="https://api.openai.com/v1")
+    with pytest.raises(ValueError):
+        NetraClient(base_url="https://api.deepseek.com/v1")
     with pytest.raises(ValueError):
         NetraClient(model="gpt-4o")
 
     # Offline dry-run works gracefully when NETRA_API_KEY is unset.
     monkeypatch.delenv("NETRA_API_KEY", raising=False)
+    monkeypatch.delenv("NETRA_BASE_URL", raising=False)
     dry_client = NetraClient()
+    assert dry_client.base_url == "https://api.netraruntime.com/v1"
+    assert dry_client.chat_completions_url == "https://api.netraruntime.com/v1/chat/completions"
     assert dry_client.is_configured is False
     assert dry_client.temperature == 0.0
     dry_res = dry_client.extract_verified_evidence("<html><body>slot gacor</body></html>", url="https://contoh88.xyz/")
     assert dry_res["offline_dry_run"] is True
     assert dry_res["used_live_api"] is False
     summary = dry_client.get_audit_summary()
-    assert summary["ai_used"] == [f"{NETRA_MODEL} via api.netra.sh"]
+    assert summary["ai_used"] == [NETRA_AI_USED_LABEL]
+    assert "deepseek" in summary["ai_used"][0].lower()
+    assert "api.netraruntime.com" in summary["ai_used"][0]
     assert summary["total_calls"] == 1
 
 
