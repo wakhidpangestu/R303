@@ -729,6 +729,11 @@ def cmd_autopilot(
         "--exclude-admin-traps/--no-exclude-admin-traps",
         help="Exclude the 33 admin-broadcasted trap brands automatically (default True)",
     ),
+    max_submissions: int = typer.Option(
+        MAX_FULL_WEIGHT_SUBMISSIONS,
+        "--max-submissions",
+        help="Max v1 submissions (default 60 full-weight; >60 enables 0.5x overflow, 0 = unlimited)",
+    ),
     continuous: bool = typer.Option(
         False,
         "--continuous",
@@ -747,6 +752,7 @@ def cmd_autopilot(
             headless=(not headed) if headed is not None else None,
             dry_run=dry_run,
             exclude_admin_traps=exclude_admin_traps,
+            max_submissions=max_submissions,
         )
         console.print(Panel.fit(
             f"Mode: autopilot --continuous (run-24h) | Dry-Run: {res['dry_run']}\n"
@@ -793,6 +799,7 @@ def cmd_autopilot(
             enqueue=enqueue,
             outbox_root=outbox,
             exclude_admin_traps=exclude_admin_traps,
+            max_submissions=max_submissions,
         )
         for w in res.get("warnings") or []:
             console.print(f"[yellow]WARN:[/yellow] {w}")
@@ -1005,7 +1012,11 @@ def cmd_orca_submit_next(
     dry_run: bool = typer.Option(False, "--dry-run", help="Fill/validate and print planned trace without clicking Submit"),
     check_live: bool = typer.Option(True, "--check-live/--no-check-live", help="Run passive HTTP 200 OK liveness check on seed_domain"),
     interval: int = typer.Option(DEFAULT_COOLDOWN_SEC, "--interval", help="Cooldown seconds between submissions (new or update, default 310s)"),
-    max_submissions: int = typer.Option(MAX_FULL_WEIGHT_SUBMISSIONS, "--max-submissions", help="Submission cap warning threshold"),
+    max_submissions: int = typer.Option(
+        MAX_FULL_WEIGHT_SUBMISSIONS,
+        "--max-submissions",
+        help="Submission cap warning threshold (default 60 full-weight; >60 enables 0.5x overflow, 0 = unlimited)",
+    ),
     allow_ignored: bool = typer.Option(
         False,
         "--allow-ignored",
@@ -1095,7 +1106,11 @@ def cmd_orca_daemon(
     state_file: Path = typer.Option(DEFAULT_AUTOPILOT_STATE_PATH, "--state-file", help="Autopilot state JSON path"),
     interval: int = typer.Option(DEFAULT_COOLDOWN_SEC, "--interval", help="Cooldown seconds between submissions (new or update, default 310s)"),
     poll_sec: float = typer.Option(20.0, "--poll-sec", help="Seconds to sleep between retries on empty queue or transient portal errors (default 20s)"),
-    max_submissions: int = typer.Option(MAX_FULL_WEIGHT_SUBMISSIONS, "--max-submissions", help="Max v1 submissions before daemon stops cleanly"),
+    max_submissions: int = typer.Option(
+        MAX_FULL_WEIGHT_SUBMISSIONS,
+        "--max-submissions",
+        help="Max v1 submissions before daemon stops cleanly (default 60 full-weight; >60 enables 0.5x overflow, 0 = unlimited)",
+    ),
     dry_run: bool = typer.Option(False, "--dry-run", help="Run dry-run preview without clicking Submit"),
     check_live: bool = typer.Option(True, "--check-live/--no-check-live", help="Run passive HTTP 200 OK liveness check on seed_domain"),
     allow_ignored: bool = typer.Option(
@@ -1374,7 +1389,11 @@ def cmd_run_24h(
         "--post-v1-abuse/--no-post-v1-abuse",
         help="Generate legal multi-rail abuse kit drafts automatically ONLY after v1_submitted=True",
     ),
-    max_submissions: int = typer.Option(MAX_FULL_WEIGHT_SUBMISSIONS, "--max-submissions", help="Submission cap (max 60)"),
+    max_submissions: int = typer.Option(
+        MAX_FULL_WEIGHT_SUBMISSIONS,
+        "--max-submissions",
+        help="Max v1 submissions (default 60 full-weight; >60 enables 0.5x overflow, 0 = unlimited)",
+    ),
     category: str = typer.Option(settings.h303_scope, "--category", help="Target category claim (default judol)"),
     screenshots: bool = typer.Option(True, "--screenshots/--no-screenshots", help="Capture BEFORE Playwright screenshots"),
     headed: Optional[bool] = typer.Option(None, "--headed/--headless", help="Playwright visible window toggle"),
@@ -1422,12 +1441,14 @@ def cmd_run_24h(
     tc = res.get("tier_counts") or {}
     if res.get("dry_run"):
         sv = res.get("sample_dry_run_validation") or {}
+        max_subs_disp = "UNLIMITED (0)" if int(res.get("max_submissions") or 0) == 0 else str(res.get("max_submissions"))
         console.print(Panel.fit(
             f"Mode: [bold cyan]run-24h DRY-RUN[/bold cyan] | Stopped: {res['stopped_reason']}\n"
             f"Max Hours: {res['max_hours']}h | Cooldown: {res['interval_sec']}s | DeepSeek RPM Cap: {res['rpm_limit']}\n"
+            f"Max Submissions: {max_subs_disp} | Submit-v1-First: ENFORCED\n"
             f"Quality-First Queue: Top-4={tc.get('top_4_full_weight', 0)} | Slots #5-#60={tc.get('slots_5_to_60_half_weight', 0)} | "
             f"Overflow={tc.get('vault_overflow', 0)} | Total Clean={res.get('total_clean_candidates', 0)}\n"
-            f"Excluded 33-Brand Admin Traps: {res.get('excluded_admin_traps_count', 0)} | Submit-v1-First: ENFORCED\n"
+            f"Excluded 33-Brand Admin Traps: {res.get('excluded_admin_traps_count', 0)}\n"
             f"Sample Bundle Dry-Run: seed={sv.get('seed_domain', '-')} | valid={sv.get('lampiran_c_valid')} | "
             f"3-Trap Self-Audit={sv.get('self_audit_passed')} | enqueued={sv.get('enqueued')}",
             title="Hackathon 303 24-Hour Orchestrator Plan (Dry-Run)",

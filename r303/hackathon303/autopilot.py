@@ -6,7 +6,8 @@ Safety & Compliance Rules:
   and BOUNTY_LOCKED_3X immutability.
 - Enforces Submit-v1-First timing rule: multi-rail abuse packages (ACT_TICKET, ACT_ADUAN,
   ACT_MULTIRAIL) are ONLY unlocked for dispatch after v1_submitted=True is recorded.
-- Enforces exact 300-second (5-minute) cooldown between new submissions, 60-submission cap,
+- Enforces exact 300-second (5-minute) cooldown between new submissions, configurable submission cap
+  (first 60 full-weight 1.0x; #61+ overflow at 0.5x per official rules),
   1-submission-per-operator-cluster anti-0.1x collision guard, and 5x Free Update cap.
 - Never fabricates ticket/aduan ref_id values and never leaks API keys.
 - Zero em-dash characters anywhere in code, comments, docstrings, or CLI outputs.
@@ -77,7 +78,8 @@ from r303.hackathon303.vault_pipeline import DEFAULT_EXPANDED_CLUSTERS_PATH
 logger = logging.getLogger(__name__)
 
 SUBMISSION_COOLDOWN_SEC = 300
-MAX_SUBMISSIONS_CAP = 60
+MAX_FULL_WEIGHT_SUBMISSIONS = 60
+MAX_SUBMISSIONS_CAP = MAX_FULL_WEIGHT_SUBMISSIONS  # Backward-compatible alias (60 full-weight 1.0x threshold; #61+ earn 0.5x)
 
 DEFAULT_AUTOPILOT_STATE_PATH = settings.data_dir / "h303_autopilot_state.json"
 DEFAULT_SUBMISSIONS_DIR = settings.data_dir / "h303_submissions"
@@ -361,16 +363,18 @@ def run_preflight_checks(
 
 
 class AutopilotState:
-    """Persistent state enforcing 300s cooldown, 60-submission cap, cluster dedup, and 5x updates."""
+    """Persistent state enforcing 300s cooldown, configurable submission cap (60 full-weight 1.0x; #61+ at 0.5x), cluster dedup, and 5x updates."""
 
     def __init__(
         self,
         state_path: Path | str = DEFAULT_AUTOPILOT_STATE_PATH,
         *,
         clock_fn: Callable[[], float] | None = None,
+        max_submissions: int | None = None,
     ) -> None:
         self.state_path = Path(state_path)
         self._clock = clock_fn or time.time
+        self._max_submissions_override = max(0, int(max_submissions)) if max_submissions is not None else None
         self.data: dict[str, Any] = self._load()
 
     def _load(self) -> dict[str, Any]:
@@ -422,10 +426,18 @@ class AutopilotState:
         *,
         now_epoch: float | None = None,
         ignore_cooldown: bool = False,
+        max_submissions: int | None = None,
     ) -> tuple[bool, str]:
         subs: dict[str, Any] = self.data.get("submissions") or {}
-        if len(subs) >= MAX_SUBMISSIONS_CAP:
-            return False, f"SUBMISSION_CAP_REACHED:{len(subs)}/{MAX_SUBMISSIONS_CAP}"
+        if max_submissions is not None:
+            eff_cap = max(0, int(max_submissions))
+        elif self._max_submissions_override is not None:
+            eff_cap = self._max_submissions_override
+        else:
+            raw_cap = self.data.get("max_submissions_cap", MAX_SUBMISSIONS_CAP)
+            eff_cap = MAX_SUBMISSIONS_CAP if raw_cap is None else max(0, int(raw_cap))
+        if eff_cap > 0 and len(subs) >= eff_cap:
+            return False, f"SUBMISSION_CAP_REACHED:{len(subs)}/{eff_cap}"
 
         cid = str(cluster.get("cluster_id") or "").strip()
         seed = normalize_root_domain(str(cluster.get("seed_domain") or ""))
@@ -714,6 +726,7 @@ def run_lock_first(
     outbox_root: Path | str | None = None,
     exclude_admin_traps: bool | None = None,
     trap_blocklist_path: Path | str | None = None,
+    max_submissions: int | None = None,
     rpm_limit: float = DEEPSEEK_SKILL_RPM_CAP,
     clock_fn: Callable[[], float] | None = None,
     sleep_fn: Callable[[float], None] | None = None,
@@ -778,8 +791,13 @@ def run_lock_first(
             "NETRA_API_KEY is unset; running deterministic local extraction (set NETRA_API_KEY before real competition submissions)."
         )
 
+    eff_max_subs = max(0, int(max_submissions)) if max_submissions is not None else None
     for cl in selected:
-        ok, reason = state.can_submit_cluster(cl, ignore_cooldown=wait_cooldown)
+        ok, reason = state.can_submit_cluster(
+            cl,
+            ignore_cooldown=wait_cooldown,
+            max_submissions=eff_max_subs,
+        )
         if not ok:
             skipped.append({
                 "cluster_id": cl.get("cluster_id"),
@@ -1328,7 +1346,7 @@ def run_24h_orchestrator(
     eff_rpm = min(DEEPSEEK_SKILL_RPM_CAP, max(1.0, float(rpm_limit)))
     eff_interval = max(SUBMISSION_COOLDOWN_SEC, int(interval_sec))
     eff_max_hours = max(0.01, float(max_hours))
-    eff_max_subs = min(MAX_SUBMISSIONS_CAP, max(1, int(max_submissions)))
+    eff_max_subs = max(0, int(max_submissions))
     subs_root = Path(submissions_dir)
     resolved_outbox = Path(outbox_root) if outbox_root is not None else DEFAULT_OUTBOX_ROOT
     resolved_profile = Path(profile_path) if profile_path is not None else DEFAULT_SUBMIT_PROFILE_PATH
@@ -1375,6 +1393,7 @@ def run_24h_orchestrator(
                     outbox_root=tmp_root / "outbox",
                     exclude_admin_traps=exclude_admin_traps,
                     trap_blocklist_path=trap_blocklist_path,
+                    max_submissions=eff_max_subs,
                     rpm_limit=eff_rpm,
                 )
                 first_prep = (sample_res.get("results") or [{}])[0]
@@ -1446,11 +1465,11 @@ def run_24h_orchestrator(
             stopped_reason = "max_cycles_reached"
             break
 
-        state = AutopilotState(state_path, clock_fn=clock)
+        state = AutopilotState(state_path, clock_fn=clock, max_submissions=eff_max_subs)
         submitted_v1_count = sum(
             1 for entry in (state.data.get("submissions") or {}).values() if entry.get("v1_submitted")
         )
-        if submitted_v1_count >= eff_max_subs:
+        if eff_max_subs > 0 and submitted_v1_count >= eff_max_subs:
             stopped_reason = "max_submissions_reached"
             break
 
@@ -1461,7 +1480,11 @@ def run_24h_orchestrator(
             while queue_cursor < len(queue):
                 cand = queue[queue_cursor]
                 queue_cursor += 1
-                can_sub, _reason = state.can_submit_cluster(cand, ignore_cooldown=True)
+                can_sub, _reason = state.can_submit_cluster(
+                    cand,
+                    ignore_cooldown=True,
+                    max_submissions=eff_max_subs,
+                )
                 if not can_sub:
                     continue
                 prep = run_lock_first(
@@ -1479,6 +1502,7 @@ def run_24h_orchestrator(
                     outbox_root=resolved_outbox,
                     exclude_admin_traps=exclude_admin_traps,
                     trap_blocklist_path=trap_blocklist_path,
+                    max_submissions=eff_max_subs,
                     rpm_limit=eff_rpm,
                 )
                 prepared_total += int(prep.get("prepared_count") or 0)
@@ -1567,6 +1591,7 @@ def run_24h_orchestrator(
         "excluded_admin_traps_count": plan["excluded_admin_traps_count"],
         "interval_sec": eff_interval,
         "rpm_limit": eff_rpm,
+        "max_submissions": eff_max_subs,
         "outbox_root": str(resolved_outbox),
         "state_path": str(state_path),
     }

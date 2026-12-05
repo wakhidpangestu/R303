@@ -2364,6 +2364,161 @@ def test_disabled_upload_inputs_after_open_returns_cooldown_wait_while_pre_open_
     assert sleeps == [60.0]
 
 
+def test_orca_submitter_overflow_beyond_60_and_unlimited_zero(tmp_path: Path, monkeypatch: Any) -> None:
+    """Verify >60 (0.5x overflow) and max_submissions=0 (unlimited) work without clamping, while default 60 stays intact."""
+    rec = _MockOrcaRecorder(snapshot_text=SAMPLE_SUBMIT_SNAPSHOT)
+    driver = OrcaBrowserDriver(orca_bin="orca", runner=rec)
+
+    # 1. OrcaQueueSubmitter preserves 0 (unlimited) and 220 without clamping 0 to 1 or 220 to 60
+    sub_unlim = OrcaQueueSubmitter(driver, max_submissions=0, live_check_fn=lambda d: (True, f"LIVE_200:{d}"))
+    assert sub_unlim.max_submissions == 0
+    sub_220 = OrcaQueueSubmitter(driver, max_submissions=220, live_check_fn=lambda d: (True, f"LIVE_200:{d}"))
+    assert sub_220.max_submissions == 220
+
+    # 2. submit_next with max_submissions=0 at submitted_count=0 produces NO spurious cap warning
+    outbox_zero = tmp_path / "outbox_zero"
+    profile_path = tmp_path / "profile.json"
+    state_zero = tmp_path / "state_zero.json"
+    inspect_submit_form(driver, "page-ovf", profile_path=profile_path)
+    b0 = _make_valid_bundle(tmp_path / "src0", seed_domain="zero-first.xyz", submission_id="SUB-000001", cluster_id="CL-Z1")
+    enqueue_bundle(b0, outbox_root=outbox_zero, mode="v1")
+
+    res_z0 = sub_unlim.submit_next(
+        "page-ovf",
+        outbox_root=outbox_zero,
+        profile_path=profile_path,
+        state_path=state_zero,
+        dry_run=True,
+    )
+    assert res_z0["ok"] is True
+    assert not any("SUBMISSION_CAP_WARNING" in w for w in (res_z0.get("warnings") or []))
+    assert not any("OVERFLOW_HALF_WEIGHT_INFO" in w for w in (res_z0.get("warnings") or []))
+
+    # 3. At submitted_count=60:
+    #    - default run_daemon (max_submissions=60) stops cleanly with max_submissions_reached:60/60
+    #    - max_submissions=220 submits #61 cleanly with OVERFLOW_HALF_WEIGHT_INFO (no SUBMISSION_CAP_WARNING)
+    #    - max_submissions=0 (unlimited) submits #62 cleanly without stopping at 60
+    outbox = tmp_path / "outbox_60"
+    state_path = tmp_path / "state_60.json"
+    st_init = AutopilotState(state_path)
+    st_init.data["submitted_count"] = 60
+    st_init.save()
+
+    b61 = _make_valid_bundle(tmp_path / "src61", seed_domain="overflow-61.xyz", submission_id="SUB-000061", cluster_id="CL-OVF-61")
+    b62 = _make_valid_bundle(tmp_path / "src62", seed_domain="overflow-62.xyz", submission_id="SUB-000062", cluster_id="CL-OVF-62")
+    enqueue_bundle(b61, outbox_root=outbox, mode="v1")
+    enqueue_bundle(b62, outbox_root=outbox, mode="v1")
+
+    # Backward-compatible default cap=60 stops daemon before submitting #61
+    summary_60 = run_daemon(
+        "page-ovf",
+        outbox_root=outbox,
+        profile_path=profile_path,
+        state_path=state_path,
+        driver=driver,
+        interval_sec=310,
+        max_cycles=3,
+        clock_fn=lambda: 1_780_000_000.0,
+        sleep_fn=lambda _s: None,
+        live_check_fn=lambda d: (True, f"LIVE_200:{d}"),
+    )
+    assert summary_60["ok"] is True
+    assert summary_60["stopped_reason"] == "max_submissions_reached:60/60"
+    assert summary_60["submitted_v1"] == 0
+
+    # OrcaQueueSubmitter(max_submissions=220).run_daemon() without explicit arg honors self.max_submissions=220
+    fake_now = [1_780_000_000.0]
+
+    def _sleep_adv(sec: float) -> None:
+        fake_now[0] += sec
+
+    submitter_220 = OrcaQueueSubmitter(
+        driver,
+        max_submissions=220,
+        clock_fn=lambda: fake_now[0],
+        sleep_fn=_sleep_adv,
+        live_check_fn=lambda d: (True, f"LIVE_200:{d}"),
+    )
+    summary_220 = submitter_220.run_daemon(
+        "page-ovf",
+        outbox_root=outbox,
+        profile_path=profile_path,
+        state_path=state_path,
+        interval_sec=310,
+        max_cycles=1,
+    )
+    assert summary_220["ok"] is True
+    assert summary_220["submitted_v1"] == 1
+    first_hist = summary_220["history"][0]
+    assert first_hist["status"] == "submitted"
+    assert first_hist["seed_domain"] == "overflow-61.xyz"
+    assert any("OVERFLOW_HALF_WEIGHT_INFO" in w for w in (first_hist.get("warnings") or []))
+    assert not any("SUBMISSION_CAP_WARNING" in w for w in (first_hist.get("warnings") or []))
+
+    # Advance past cooldown and submit #62 with max_submissions=0 (unlimited)
+    fake_now[0] += 320.0
+    summary_unlim = run_daemon(
+        "page-ovf",
+        outbox_root=outbox,
+        profile_path=profile_path,
+        state_path=state_path,
+        driver=driver,
+        interval_sec=310,
+        max_submissions=0,
+        max_cycles=1,
+        clock_fn=lambda: fake_now[0],
+        sleep_fn=_sleep_adv,
+        live_check_fn=lambda d: (True, f"LIVE_200:{d}"),
+    )
+    assert summary_unlim["ok"] is True
+    assert summary_unlim["submitted_v1"] == 1
+    assert summary_unlim["history"][0]["seed_domain"] == "overflow-62.xyz"
+    assert AutopilotState(state_path).data["submitted_count"] == 62
+
+    # 4. CLI orca-daemon passes --max-submissions 220 and 0 without clamping
+    captured_caps: list[int] = []
+
+    def _fake_ensure_portal_page(*_args: Any, **_kwargs: Any) -> tuple[str, str]:
+        return "page-cli-ovf", "mock"
+
+    def _fake_run_daemon(*_args: Any, **kwargs: Any) -> dict[str, Any]:
+        captured_caps.append(int(kwargs["max_submissions"]))
+        return {
+            "ok": True,
+            "stopped_reason": "max_cycles_reached",
+            "cycles_run": 0,
+            "submitted_v1": 0,
+            "submitted_updates": 0,
+        }
+
+    import r303.hackathon303.cli as h303_cli_mod
+
+    monkeypatch.setattr(h303_cli_mod, "ensure_portal_page", _fake_ensure_portal_page)
+    monkeypatch.setattr(h303_cli_mod, "run_daemon", _fake_run_daemon)
+
+    runner = CliRunner()
+    for cap_arg in ("220", "0"):
+        cli_r = runner.invoke(
+            root_cli_app,
+            [
+                "h303",
+                "orca-daemon",
+                "--outbox",
+                str(outbox),
+                "--profile",
+                str(profile_path),
+                "--state-file",
+                str(state_path),
+                "--max-submissions",
+                cap_arg,
+                "--max-cycles",
+                "1",
+            ],
+        )
+        assert cli_r.exit_code == 0, cli_r.output
+    assert captured_caps == [220, 0]
+
+
 
 
 

@@ -1898,7 +1898,7 @@ class OrcaQueueSubmitter:
         self._sleep = sleep_fn or time.sleep
         self._live_check = live_check_fn or check_seed_domain_live
         self.cooldown_sec = max(1, int(cooldown_sec))
-        self.max_submissions = max(1, int(max_submissions))
+        self.max_submissions = max(0, int(max_submissions))
         self.max_preview_polls = max(1, int(max_preview_polls))
         self.preview_poll_sec = max(0.0, float(preview_poll_sec))
         self.post_submit_confirm_polls = max(1, int(post_submit_confirm_polls))
@@ -2096,7 +2096,7 @@ class OrcaQueueSubmitter:
 
         state = AutopilotState(state_path, clock_fn=self._clock)
         eff_cooldown = int(cooldown_sec if cooldown_sec is not None else self.cooldown_sec)
-        eff_max_subs = int(max_submissions if max_submissions is not None else self.max_submissions)
+        eff_max_subs = max(0, int(max_submissions if max_submissions is not None else self.max_submissions))
         warnings: list[str] = []
 
         # 0. Both claims.json and dossier.pdf are mandatory for BOTH new submissions and updates (Playbook p.13)
@@ -2129,7 +2129,7 @@ class OrcaQueueSubmitter:
             }
 
         # 1. Free-Update cap (updates), 310s cooldown (BOTH v1 and updates per Playbook p.10 & p.13),
-        #    60-submission cap & duplicate-cluster guard (v1)
+        #    configurable submission cap (60 full-weight 1.0x; #61+ at 0.5x) & duplicate-cluster guard (v1)
         if mode == "update":
             used_updates = self._submitted_updates_for_id(queue, state, sub_id)
             if used_updates >= MAX_FREE_UPDATES_PER_SUBMISSION:
@@ -2173,10 +2173,15 @@ class OrcaQueueSubmitter:
 
         if mode != "update":
             submitted_count = int(state.data.get("submitted_count") or 0)
-            if submitted_count >= eff_max_subs:
+            if eff_max_subs > 0 and submitted_count >= eff_max_subs:
                 warnings.append(
                     f"SUBMISSION_CAP_WARNING: submitted_count={submitted_count} >= {eff_max_subs}; "
-                    "submissions beyond 60 drop multiplier / exceed configured cap."
+                    "configured submission cap reached."
+                )
+            elif submitted_count >= MAX_FULL_WEIGHT_SUBMISSIONS:
+                warnings.append(
+                    f"OVERFLOW_HALF_WEIGHT_INFO: submitted_count={submitted_count} >= {MAX_FULL_WEIGHT_SUBMISSIONS}; "
+                    f"submission #{submitted_count + 1} scores at 0.5x weight (no hard maximum cap)."
                 )
 
             submitted_domains = set(state.data.get("orca_submitted_domains") or [])
@@ -3131,7 +3136,7 @@ class OrcaQueueSubmitter:
         state_path: Path | str = DEFAULT_AUTOPILOT_STATE_PATH,
         *,
         interval_sec: int = DEFAULT_COOLDOWN_SEC,
-        max_submissions: int = MAX_FULL_WEIGHT_SUBMISSIONS,
+        max_submissions: int | None = None,
         dry_run: bool = False,
         check_live_http: bool = True,
         allow_ignored: bool = False,
@@ -3140,6 +3145,7 @@ class OrcaQueueSubmitter:
         on_cycle: Callable[[int, dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         """Continuously watch outbox pending/ & updates/ and submit 1 validated bundle per cooldown."""
+        eff_max_subs = max(0, int(max_submissions if max_submissions is not None else self.max_submissions))
         cycles = 0
         submitted_v1 = 0
         submitted_updates = 0
@@ -3159,10 +3165,10 @@ class OrcaQueueSubmitter:
                 if (
                     next_q is not None
                     and next_q.get("mode", "v1") == "v1"
-                    and max_submissions > 0
-                    and current_v1_count >= max_submissions
+                    and eff_max_subs > 0
+                    and current_v1_count >= eff_max_subs
                 ):
-                    stopped_reason = f"max_submissions_reached:{current_v1_count}/{max_submissions}"
+                    stopped_reason = f"max_submissions_reached:{current_v1_count}/{eff_max_subs}"
                     break
 
                 cycles += 1
@@ -3175,7 +3181,7 @@ class OrcaQueueSubmitter:
                         dry_run=dry_run,
                         check_live_http=check_live_http,
                         cooldown_sec=interval_sec,
-                        max_submissions=max_submissions,
+                        max_submissions=eff_max_subs,
                         allow_ignored=allow_ignored,
                     )
                 except (OrcaBrowserError, subprocess.TimeoutExpired) as exc:

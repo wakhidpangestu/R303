@@ -14,8 +14,11 @@ from r303.cli import app as root_cli_app
 from r303.db import VaultDB
 from r303.hackathon303.autopilot import (
     MAX_FREE_UPDATES,
+    MAX_FULL_WEIGHT_SUBMISSIONS,
+    MAX_SUBMISSIONS_CAP,
     SUBMISSION_COOLDOWN_SEC,
     AutopilotState,
+    run_24h_orchestrator,
     run_deepen,
     run_lock_first,
     run_monitor_effects,
@@ -489,6 +492,230 @@ def test_preflight_cli_and_no_secret_leak(tmp_path: Path, monkeypatch: Any) -> N
     assert "Hackathon 303 Pre-Flight Go/No-Go Checklist" in res.output
     assert "Go Binary Readiness (12 Tools)" in res.output
     assert secret_val not in res.output
+
+
+def test_autopilot_overflow_beyond_60_unlimited_and_backward_compat(tmp_path: Path, monkeypatch: Any) -> None:
+    monkeypatch.delenv("NETRA_API_KEY", raising=False)
+    assert MAX_FULL_WEIGHT_SUBMISSIONS == 60
+    assert MAX_SUBMISSIONS_CAP == 60
+
+    state_path = tmp_path / "overflow_state.json"
+    existing_subs = {
+        f"SUB-{idx:06d}": {
+            "submission_id": f"SUB-{idx:06d}",
+            "seed_domain": f"prior{idx:03d}.xyz",
+            "cluster_id": f"CL-PRIOR-{idx:03d}",
+            "v1_submitted": True,
+        }
+        for idx in range(1, 61)
+    }
+    state_payload = {
+        "cooldown_sec": SUBMISSION_COOLDOWN_SEC,
+        "max_submissions_cap": 60,
+        "last_submission_epoch": None,
+        "last_submission_at_wib": "",
+        "next_seq": 61,
+        "submitted_domains": [f"prior{idx:03d}.xyz" for idx in range(1, 61)],
+        "submitted_clusters": [f"CL-PRIOR-{idx:03d}" for idx in range(1, 61)],
+        "submissions": existing_subs,
+    }
+    state_path.write_text(json.dumps(state_payload), encoding="utf-8")
+
+    cand_61 = {
+        "cluster_id": "CL-OVERFLOW-061",
+        "seed_domain": "overflow61-slot.xyz",
+        "submission_eligible": True,
+        "cluster_claim": ["overflow61-slot.xyz", "overflow61-mirror.net"],
+        "strong_signal_classes": ["content_tracker", "certificate"],
+        "eligible_klaster_items": ["KLASTER_SIG2"],
+        "slot_tier": "VAULT_OVERFLOW",
+    }
+
+    # 1. Backward-compatible default: 60/60 blocks when no override is passed
+    st = AutopilotState(state_path)
+    ok_default, reason_default = st.can_submit_cluster(cand_61, ignore_cooldown=True)
+    assert ok_default is False
+    assert reason_default == "SUBMISSION_CAP_REACHED:60/60"
+
+    # 2. Explicit max_submissions=220 (0.5x overflow) and max_submissions=0 (unlimited) unlock #61+
+    ok_220, reason_220 = st.can_submit_cluster(cand_61, ignore_cooldown=True, max_submissions=220)
+    assert ok_220 is True
+    assert reason_220 == "ELIGIBLE"
+
+    ok_unlim, reason_unlim = st.can_submit_cluster(cand_61, ignore_cooldown=True, max_submissions=0)
+    assert ok_unlim is True
+    assert reason_unlim == "ELIGIBLE"
+
+    # Constructor override also works and still enforces cap at 220
+    st_220 = AutopilotState(state_path, max_submissions=220)
+    assert st_220.can_submit_cluster(cand_61, ignore_cooldown=True) == (True, "ELIGIBLE")
+    assert st_220.can_submit_cluster(cand_61, ignore_cooldown=True, max_submissions=60) == (
+        False,
+        "SUBMISSION_CAP_REACHED:60/60",
+    )
+
+    # 3. run_lock_first respects default cap=60, unlocks with max_submissions=220 and max_submissions=0
+    clusters_path = tmp_path / "overflow_clusters.json"
+    clusters_path.write_text(
+        json.dumps({
+            "clusters": [
+                cand_61,
+                {
+                    "cluster_id": "CL-OVERFLOW-062",
+                    "seed_domain": "overflow62-slot.xyz",
+                    "submission_eligible": True,
+                    "cluster_claim": ["overflow62-slot.xyz"],
+                    "strong_signal_classes": ["content_tracker", "certificate"],
+                    "eligible_klaster_items": ["KLASTER_SIG2"],
+                    "slot_tier": "VAULT_OVERFLOW",
+                },
+            ]
+        }),
+        encoding="utf-8",
+    )
+    subs_dir = tmp_path / "overflow_subs"
+    outbox_dir = tmp_path / "overflow_outbox"
+
+    res_default = run_lock_first(
+        clusters_json_path=clusters_path,
+        submissions_dir=subs_dir,
+        state_path=state_path,
+        top=1,
+        dry_run=True,
+        wait_cooldown=False,
+        enqueue=False,
+    )
+    assert res_default["prepared_count"] == 0
+    assert res_default["skipped"][0]["reason"] == "SUBMISSION_CAP_REACHED:60/60"
+
+    res_220 = run_lock_first(
+        clusters_json_path=clusters_path,
+        submissions_dir=subs_dir,
+        state_path=state_path,
+        top=1,
+        dry_run=True,
+        wait_cooldown=False,
+        enqueue=True,
+        outbox_root=outbox_dir,
+        max_submissions=220,
+    )
+    assert res_220["prepared_count"] == 1
+    assert res_220["results"][0]["submission_id"] == "SUB-000061"
+    assert res_220["results"][0]["seed_domain"] == "overflow61-slot.xyz"
+
+    res_unlim = run_lock_first(
+        clusters_json_path=clusters_path,
+        submissions_dir=subs_dir,
+        state_path=state_path,
+        top=2,
+        dry_run=True,
+        wait_cooldown=True,
+        enqueue=True,
+        outbox_root=outbox_dir,
+        max_submissions=0,
+    )
+    assert res_unlim["prepared_count"] == 1
+    assert res_unlim["results"][0]["submission_id"] == "SUB-000062"
+
+    # 4. run_24h_orchestrator preserves max_submissions=220 and 0 (no clamp to 60)
+    plan_220 = run_24h_orchestrator(
+        priority_targets_path=tmp_path / "no_priority.json",
+        expanded_clusters_path=clusters_path,
+        submissions_dir=subs_dir,
+        outbox_root=outbox_dir,
+        state_path=state_path,
+        max_submissions=220,
+        dry_run=True,
+    )
+    assert plan_220["ok"] is True
+    assert plan_220["max_submissions"] == 220
+
+    plan_unlim = run_24h_orchestrator(
+        priority_targets_path=tmp_path / "no_priority.json",
+        expanded_clusters_path=clusters_path,
+        submissions_dir=subs_dir,
+        outbox_root=outbox_dir,
+        state_path=state_path,
+        max_submissions=0,
+        dry_run=True,
+    )
+    assert plan_unlim["ok"] is True
+    assert plan_unlim["max_submissions"] == 0
+
+    # 5. CLI smoke tests for run-24h and autopilot --max-submissions 220 / 0
+    runner = CliRunner()
+    r_24h_220 = runner.invoke(
+        root_cli_app,
+        [
+            "h303",
+            "run-24h",
+            "--dry-run",
+            "--priority-json",
+            str(tmp_path / "no_priority.json"),
+            "--clusters-json",
+            str(clusters_path),
+            "--submissions-dir",
+            str(tmp_path / "cli_24h_subs"),
+            "--outbox",
+            str(tmp_path / "cli_24h_outbox"),
+            "--state-file",
+            str(state_path),
+            "--max-submissions",
+            "220",
+        ],
+    )
+    assert r_24h_220.exit_code == 0, r_24h_220.output
+    assert "Max Submissions: 220" in r_24h_220.output
+
+    r_24h_0 = runner.invoke(
+        root_cli_app,
+        [
+            "h303",
+            "run-24h",
+            "--dry-run",
+            "--priority-json",
+            str(tmp_path / "no_priority.json"),
+            "--clusters-json",
+            str(clusters_path),
+            "--submissions-dir",
+            str(tmp_path / "cli_24h_subs_0"),
+            "--outbox",
+            str(tmp_path / "cli_24h_outbox_0"),
+            "--state-file",
+            str(state_path),
+            "--max-submissions",
+            "0",
+        ],
+    )
+    assert r_24h_0.exit_code == 0, r_24h_0.output
+    assert "Max Submissions: UNLIMITED (0)" in r_24h_0.output
+
+    cli_state_60 = tmp_path / "cli_overflow_state.json"
+    cli_state_60.write_text(json.dumps(state_payload), encoding="utf-8")
+    r_ap_220 = runner.invoke(
+        root_cli_app,
+        [
+            "h303",
+            "autopilot",
+            "--mode",
+            "lock-first",
+            "--clusters-json",
+            str(clusters_path),
+            "--submissions-dir",
+            str(tmp_path / "cli_ap_subs"),
+            "--state-file",
+            str(cli_state_60),
+            "--top",
+            "1",
+            "--dry-run",
+            "--no-screenshots",
+            "--no-enqueue",
+            "--max-submissions",
+            "220",
+        ],
+    )
+    assert r_ap_220.exit_code == 0, r_ap_220.output
+    assert "Prepared: 1" in r_ap_220.output
 
 
 def test_zero_em_dash_in_track_a_files() -> None:
