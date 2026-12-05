@@ -1533,6 +1533,19 @@ def _infer_action_for_field(field_name: str, role: str, default_action: str) -> 
     return default_action
 
 
+def _find_submit_another_button(snapshot_text: str) -> dict[str, Any] | None:
+    """Return parsed button element for 'Kirim submission lain' if present and enabled."""
+    for el in parse_interactive_snapshot(snapshot_text):
+        if str(el.get("role") or "").lower() != "button":
+            continue
+        if el.get("disabled"):
+            continue
+        hay = f"{el.get('label', '')} {el.get('raw_line', '')}".lower()
+        if "kirim submission lain" in hay:
+            return el
+    return None
+
+
 def match_elements_to_fields(elements: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     """Heuristically map parsed interactive snapshot elements to canonical H303 portal fields."""
     mapped: dict[str, dict[str, Any]] = {}
@@ -2143,6 +2156,53 @@ class OrcaQueueSubmitter:
                 "reason": portal_cd["reason"],
                 "warnings": warnings,
             }
+
+        # 4a. Post-submit transition: after a prior submission finishes and cooldown expires,
+        #     imphnen.dev shows button "Kirim submission lain" without claims_file until clicked.
+        submit_another_btn = _find_submit_another_button(snapshot_text)
+        if submit_another_btn is not None:
+            initial_fields = match_elements_to_fields(parse_interactive_snapshot(snapshot_text))
+            if "claims_file" not in initial_fields:
+                self.driver.click(page_id, str(submit_another_btn["ref"]))
+                snapshot_text = self.driver.snapshot_interactive(page_id)
+                refreshed_team_count = _extract_team_submission_count(snapshot_text)
+                if refreshed_team_count is not None:
+                    prev_submission_count = refreshed_team_count
+                blocker = detect_portal_blocker(snapshot_text)
+                if blocker is not None:
+                    return {
+                        "ok": False,
+                        "status": "human_action_required",
+                        "dry_run": dry_run,
+                        "mode": mode,
+                        "submission_id": sub_id,
+                        "seed_domain": seed_domain,
+                        "page_id": page_id,
+                        "blocker": blocker,
+                        "warnings": warnings,
+                    }
+                portal_cd = detect_portal_cooldown(snapshot_text)
+                if portal_cd is not None:
+                    rem_portal = (
+                        float(portal_cd["remaining_sec"])
+                        if portal_cd.get("remaining_sec") is not None
+                        else float(eff_cooldown)
+                    )
+                    return {
+                        "ok": False,
+                        "status": "cooldown_wait",
+                        "dry_run": dry_run,
+                        "mode": mode,
+                        "submission_id": sub_id,
+                        "seed_domain": seed_domain,
+                        "page_id": page_id,
+                        "remaining_sec": rem_portal,
+                        "cooldown_sec": eff_cooldown,
+                        "cooldown_source": "portal_banner",
+                        "portal_cooldown": portal_cd,
+                        "reason": portal_cd["reason"],
+                        "warnings": warnings,
+                    }
 
         profile_p = Path(profile_path)
         profile = _read_json_file(profile_p) if profile_p.is_file() else {}

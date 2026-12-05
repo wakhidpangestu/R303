@@ -1732,4 +1732,99 @@ def test_outbox_move_to_submitted_and_failed_windows_permission_error_fallback(
     assert [x["seed_domain"] for x in q_final["failed"]] == ["locked-win2.xyz"]
 
 
+POST_SUBMIT_READY_FOR_ANOTHER_SNAPSHOT = """
+page: 819b4074-ac49-4c85-88ae-810fa6d8d247
+Submit: 1 seed domain, claims.json, dan PDF dossier - https://imphnen.dev/hackaton-anti-judol/submit
+- link "Tim saya" [ref=e2]
+- region "Submission bioterres.com masuk: 0 poin sementara" [ref=e940]
+- button "Kirim submission lain" [ref=e950]
+- region "Submission tim: 2, skor sementara 20" [ref=e960]
+  - link "bioterres.com" [ref=e961]
+  - link "okebet99apk.com" [ref=e962]
+"""
+
+
+def test_submit_next_clicks_kirim_submission_lain_when_cooldown_expired_and_reloads_form(tmp_path: Path) -> None:
+    outbox = tmp_path / "h303_outbox"
+    profile_path = tmp_path / "h303_submit_profile.json"
+    state_path = tmp_path / "h303_autopilot_state.json"
+
+    b = _make_valid_bundle(
+        tmp_path / "src",
+        seed_domain="hickoryridgegrill.com",
+        submission_id="SUB-000003",
+        cluster_id="CL-HICKORY",
+    )
+    enqueue_bundle(b, outbox_root=outbox, mode="v1")
+
+    rec_insp = _MockOrcaRecorder(snapshot_text=LIVE_UNLOCKED_RADIO_DUAL_UPLOAD_SNAPSHOT)
+    inspect_submit_form(
+        OrcaBrowserDriver(orca_bin="orca", runner=rec_insp),
+        "819b4074-ac49-4c85-88ae-810fa6d8d247",
+        profile_path=profile_path,
+    )
+
+    # 1. If cooldown banner is STILL active alongside "Kirim submission lain", MUST halt with cooldown_wait and NOT click
+    rec_cd = _MockOrcaRecorder(snapshot_text=PLAYBOOK_POST_SUBMIT_CONFIRMED_SNAPSHOT)
+    cd_res = submit_next(
+        "819b4074-ac49-4c85-88ae-810fa6d8d247",
+        outbox_root=outbox,
+        profile_path=profile_path,
+        state_path=state_path,
+        driver=OrcaBrowserDriver(orca_bin="orca", runner=rec_cd),
+        dry_run=True,
+        live_check_fn=lambda d: (True, f"LIVE_200:{d}"),
+    )
+    assert cd_res["ok"] is False
+    assert cd_res["status"] == "cooldown_wait"
+    assert not any(c[1] == "click" for c in rec_cd.commands)
+
+    # 2. Once cooldown expires and only "Kirim submission lain" (@e950) is shown without claims_file,
+    #    submit_next clicks @e950, re-snapshots fresh dual-upload form, uploads files, and clicks Submit!
+    snaps_interactive = [
+        POST_SUBMIT_READY_FOR_ANOTHER_SNAPSHOT,  # initial receipt screen after prior submit
+        LIVE_UNLOCKED_RADIO_DUAL_UPLOAD_SNAPSHOT,  # fresh dual-upload form after clicking "Kirim submission lain"
+        PLAYBOOK_PREVIEW_NEW_SNAPSHOT,  # preview ready after uploads
+        PLAYBOOK_POST_SUBMIT_CONFIRMED_SNAPSHOT,  # confirmed after clicking submit
+    ]
+    cmds: list[list[str]] = []
+
+    def _runner_transition(cmd: list[str]) -> tuple[int, str, str]:
+        cmds.append(list(cmd))
+        if cmd[1] == "snapshot":
+            if "--interactive" in cmd:
+                return 0, snaps_interactive.pop(0) if snaps_interactive else PLAYBOOK_POST_SUBMIT_CONFIRMED_SNAPSHOT, ""
+            return 0, PLAYBOOK_PREVIEW_NEW_SNAPSHOT, ""
+        if cmd[1] == "click":
+            return 0, json.dumps({"id": "rpc-click", "ok": True, "result": {"clicked": True}}), ""
+        if cmd[1] == "screenshot":
+            return 0, "", ""
+        return 0, json.dumps({"ok": True}), ""
+
+    submitter = OrcaQueueSubmitter(
+        OrcaBrowserDriver(orca_bin="orca", runner=_runner_transition),
+        clock_fn=lambda: 1_797_000_000.0,
+        sleep_fn=lambda _: None,
+        live_check_fn=lambda d: (True, f"LIVE_200:{d}"),
+    )
+    res = submitter.submit_next(
+        "819b4074-ac49-4c85-88ae-810fa6d8d247",
+        outbox_root=outbox,
+        profile_path=profile_path,
+        state_path=state_path,
+        dry_run=False,
+    )
+    assert res["ok"] is True
+    assert res["status"] == "submitted"
+    assert res["confirmed"] is True
+
+    click_cmds = [c for c in cmds if c[1] == "click"]
+    assert len(click_cmds) == 2
+    assert "@e950" in click_cmds[0]  # First click: "Kirim submission lain"
+    assert "@e25" in click_cmds[1]  # Second click: "Kirim submission baru"
+    upload_cmds = [c for c in cmds if c[1] == "upload"]
+    assert len(upload_cmds) == 2
+
+
+
 
