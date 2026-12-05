@@ -2162,7 +2162,7 @@ class OrcaQueueSubmitter:
         submit_another_btn = _find_submit_another_button(snapshot_text)
         if submit_another_btn is not None:
             initial_fields = match_elements_to_fields(parse_interactive_snapshot(snapshot_text))
-            if "claims_file" not in initial_fields:
+            if "claims_file" not in initial_fields and "dossier_pdf" not in initial_fields:
                 self.driver.click(page_id, str(submit_another_btn["ref"]))
                 snapshot_text = self.driver.snapshot_interactive(page_id)
                 refreshed_team_count = _extract_team_submission_count(snapshot_text)
