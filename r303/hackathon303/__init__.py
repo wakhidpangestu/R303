@@ -62,6 +62,7 @@ from r303.hackathon303.dossier_builder import (
     build_dossier,
     calculate_submission_score,
     capture_evidence_screenshot,
+    capture_homepage_screenshots,
     resolve_playwright_headless,
     validate_submission,
 )
@@ -170,6 +171,7 @@ __all__ = [
     "build_post_takedown_report",
     "calculate_submission_score",
     "capture_evidence_screenshot",
+    "capture_homepage_screenshots",
     "check_cluster_for_admin_traps",
     "check_takedown_effect",
     "classify_root_eligibility",

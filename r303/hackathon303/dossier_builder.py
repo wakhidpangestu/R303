@@ -425,6 +425,131 @@ def capture_evidence_screenshot(
     )
 
 
+def capture_homepage_screenshots(
+    url: str,
+    out_dir: Path,
+    *,
+    filename_stem: str = "before_live",
+    label: str = "BEFORE | Screenshot 01 | Halaman Utama (HTTP 200 OK)",
+    footer_filename_stem: str = "shot_04_footer_ads",
+    footer_label: str = "Screenshot 04 | Footer, Iklan & Klaim Legal",
+    timeout_ms: int = 20000,
+    full_page: bool = True,
+    headless: bool | None = None,
+    proxy: str | None = None,
+) -> tuple[CaptureResult, CaptureResult | None]:
+    """Capture homepage full screenshot AND scrolled bottom/footer/ads screenshot in one navigation.
+
+    Zero extra navigation and zero DOM edits: scrolls the already-loaded viewport to the bottom
+    footer/ads region and captures `shot_04_footer_ads.png` (+ bannered JPEG) if not yet captured.
+    """
+    safe_url = validate_target_url(url)
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    raw_path = out_dir / f"{filename_stem}_raw.png"
+    bannered_path = out_dir / f"{filename_stem}.jpg"
+    footer_raw_path = out_dir / f"{footer_filename_stem}.png"
+    footer_bannered_path = out_dir / f"{footer_filename_stem}.jpg"
+    ts_wib = now_wib_iso()
+    http_status: int | None = None
+    use_headless = resolve_playwright_headless(headless)
+    proxy_cfg = resolve_h303_playwright_proxy(proxy)
+    footer_captured = False
+
+    from playwright.sync_api import sync_playwright
+
+    launch_kwargs: dict[str, Any] = {"headless": use_headless}
+    if proxy_cfg:
+        launch_kwargs["proxy"] = proxy_cfg
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(**launch_kwargs)
+        try:
+            context = browser.new_context(
+                viewport={"width": 1440, "height": 900},
+                ignore_https_errors=False,
+                locale="id-ID",
+            )
+            page = context.new_page()
+            response = page.goto(safe_url, wait_until="domcontentloaded", timeout=timeout_ms)
+            if response is not None:
+                http_status = response.status
+            try:
+                page.wait_for_load_state("networkidle", timeout=5000)
+            except Exception:
+                pass
+            page.screenshot(path=str(raw_path), full_page=full_page)
+
+            # Scroll already-loaded page to bottom/footer/ads region (read-only, zero DOM mutation)
+            if not footer_raw_path.is_file():
+                try:
+                    page.evaluate(
+                        "() => window.scrollTo(0, Math.max(0, (document.body ? document.body.scrollHeight : 0) - window.innerHeight))"
+                    )
+                    page.wait_for_timeout(350)
+                    page.screenshot(path=str(footer_raw_path), full_page=False)
+                    footer_captured = footer_raw_path.is_file()
+                except Exception:
+                    footer_captured = False
+            else:
+                footer_captured = True
+        finally:
+            browser.close()
+
+    raw_bytes = raw_path.read_bytes()
+    raw_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    if filename_stem in ("before_live", "after_takedown"):
+        canonical_png = out_dir / f"{filename_stem}.png"
+        canonical_png.write_bytes(raw_bytes)
+    width, height = add_provenance_banner(
+        raw_path,
+        bannered_path,
+        url=safe_url,
+        http_status=http_status,
+        captured_at_wib=ts_wib,
+        raw_sha256=raw_sha256,
+        label=label,
+    )
+    main_cap = CaptureResult(
+        url=safe_url,
+        label=label,
+        raw_path=str(raw_path),
+        bannered_path=str(bannered_path),
+        raw_sha256=raw_sha256,
+        http_status=http_status,
+        captured_at_wib=ts_wib,
+        width=width,
+        height=height,
+    )
+
+    footer_cap: CaptureResult | None = None
+    if footer_captured and footer_raw_path.is_file():
+        f_bytes = footer_raw_path.read_bytes()
+        f_sha256 = hashlib.sha256(f_bytes).hexdigest()
+        fw, fh = add_provenance_banner(
+            footer_raw_path,
+            footer_bannered_path,
+            url=safe_url,
+            http_status=http_status,
+            captured_at_wib=ts_wib,
+            raw_sha256=f_sha256,
+            label=footer_label,
+        )
+        footer_cap = CaptureResult(
+            url=safe_url,
+            label=footer_label,
+            raw_path=str(footer_raw_path),
+            bannered_path=str(footer_bannered_path),
+            raw_sha256=f_sha256,
+            http_status=http_status,
+            captured_at_wib=ts_wib,
+            width=fw,
+            height=fh,
+        )
+
+    return main_cap, footer_cap
+
+
 def prepare_evidence_image_from_file(
     source_image_path: Path | str,
     out_dir: Path,
@@ -705,6 +830,147 @@ def _image_flowable(img_path: str, max_width: float, max_height: float) -> RLIma
         return None
 
 
+def _valid_screenshot_path(entry: dict[str, Any] | None) -> str:
+    """Return an existing bannered or raw image path from a screenshot metadata dict."""
+    if not isinstance(entry, dict):
+        return ""
+    for key in ("bannered_path", "raw_path"):
+        cand = str(entry.get(key) or "").strip()
+        if cand and Path(cand).is_file():
+            return cand
+    return ""
+
+
+def _resolve_bundle_screenshots(bundle: EvidenceBundle) -> dict[str, dict[str, Any] | None]:
+    """Resolve categorized live screenshots (shot_01..shot_05) with existing files on disk."""
+    shots = [s for s in (bundle.screenshots or []) if _valid_screenshot_path(s)]
+
+    def _find_by_tokens(*tokens: str) -> dict[str, Any] | None:
+        for s in shots:
+            lbl = str(s.get("label") or "").lower()
+            path_l = _valid_screenshot_path(s).lower()
+            if any(tok in lbl or tok in path_l for tok in tokens):
+                return s
+        return None
+
+    before_ev = bundle.before_evidence if _valid_screenshot_path(bundle.before_evidence) else None
+    after_ev = bundle.after_evidence if _valid_screenshot_path(bundle.after_evidence) else None
+
+    shot_01 = _find_by_tokens("01", "utama", "before_live") or before_ev or (shots[0] if shots else None)
+    shot_02 = _find_by_tokens("02", "alternatif", "mirror")
+    shot_03 = _find_by_tokens("03", "deposit", "payment")
+    shot_04 = _find_by_tokens("04", "footer", "shot_04", "iklan", "ads")
+    shot_05 = after_ev or _find_by_tokens("05", "takedown", "ticket", "aduan", "after_takedown")
+
+    return {
+        "shot_01": shot_01,
+        "shot_02": shot_02,
+        "shot_03": shot_03,
+        "shot_04": shot_04,
+        "shot_05": shot_05,
+    }
+
+
+def _render_fallback_evidence_card(bundle: EvidenceBundle, out_dir: Path) -> Path:
+    """Render a clean compact Pillow fallback evidence card PNG when live screenshots are unavailable."""
+    card_dir = Path(out_dir) / "screenshots"
+    card_dir.mkdir(parents=True, exist_ok=True)
+    card_path = card_dir / "evidence_card_fallback.png"
+
+    w, h = 960, 320
+    img = Image.new("RGB", (w, h), color=(248, 250, 252))
+    draw = ImageDraw.Draw(img)
+    font = ImageFont.load_default()
+
+    # Header bar
+    draw.rectangle([(0, 0), (w, 54)], fill=(15, 23, 42))
+    draw.text((18, 12), "Fallback Evidence Card (Offline / Dry-Run | No Live Playwright Screenshot)", fill=(248, 250, 252), font=font)
+    draw.text(
+        (18, 32),
+        _sanitize_plain(f"Target: {bundle.seed_domain} | HTTP {bundle.http_status or 'N/A'} | {format_wib_human(bundle.captured_at_wib)}"),
+        fill=(148, 163, 184),
+        font=font,
+    )
+    draw.rectangle([(12, 66), (w - 12, h - 12)], outline=(203, 213, 225), width=2)
+
+    dns_a = ", ".join((bundle.dns_records or {}).get("A") or ["-"])
+    dns_ns = ", ".join((bundle.dns_records or {}).get("NS") or ["-"])
+    asn_txt = f"{(bundle.asn_info or {}).get('asn', '-')} {(bundle.asn_info or {}).get('org', '')}".strip()
+    lines = [
+        f"Seed Domain  : {bundle.seed_domain}",
+        f"Final URL    : {bundle.final_url or f'https://{bundle.seed_domain}/'}",
+        f"Page Title   : {(bundle.page_title or '-')[:85]}",
+        f"DNS A / NS   : A={dns_a[:40]} | NS={dns_ns[:40]}",
+        f"ASN / Edge   : {asn_txt[:80]}",
+        f"HTML SHA-256 : {(bundle.raw_html_sha256 or '-')[:64]}",
+        f"Cluster Size : {len(bundle.cluster_domains or []) + 1} domain(s) | Category: {bundle.category_claim}",
+        "Note         : Rendered offline when live browser screenshot is absent (dry-run / --no-screenshots).",
+    ]
+    y = 84
+    for ln in lines:
+        draw.text((26, y), _sanitize_plain(ln)[:115], fill=(30, 41, 59), font=font)
+        y += 26
+
+    img.save(card_path, format="PNG", optimize=True)
+    return card_path
+
+
+def _append_section_evidence_image(
+    story: list[Flowable],
+    st: dict[str, ParagraphStyle],
+    *,
+    preferred: dict[str, Any] | None,
+    fallback_primary: dict[str, Any] | None,
+    fallback_card_path: Path | None,
+    section_caption: str,
+    usable_w: float,
+    preferred_max_h: float,
+    fallback_max_h: float = 58 * mm,
+) -> str:
+    """Embed a guaranteed evidence image for a cited section and return the embedded path."""
+    chosen_path = _valid_screenshot_path(preferred)
+    chosen_meta = preferred if chosen_path else None
+    max_h = preferred_max_h
+    is_fallback_card = False
+
+    if not chosen_path:
+        chosen_path = _valid_screenshot_path(fallback_primary)
+        chosen_meta = fallback_primary if chosen_path else None
+        max_h = fallback_max_h
+
+    if not chosen_path and fallback_card_path is not None and Path(fallback_card_path).is_file():
+        chosen_path = str(fallback_card_path)
+        chosen_meta = None
+        max_h = min(fallback_max_h, 52 * mm)
+        is_fallback_card = True
+
+    if not chosen_path:
+        return ""
+
+    img_fl = _image_flowable(chosen_path, usable_w, max_h)
+    if img_fl is None:
+        return ""
+
+    story.append(Spacer(1, 2 * mm))
+    story.append(img_fl)
+    if is_fallback_card:
+        cap_txt = f"{section_caption} | Fallback Evidence Card (mode offline / tanpa screenshot live)"
+    else:
+        meta_url = str((chosen_meta or {}).get("url") or "")
+        meta_sha = str((chosen_meta or {}).get("raw_sha256") or "")[:24]
+        meta_lbl = str((chosen_meta or {}).get("label") or "")
+        parts = [section_caption]
+        if meta_lbl:
+            parts.append(meta_lbl)
+        if meta_url:
+            parts.append(meta_url)
+        if meta_sha:
+            parts.append(f"SHA-256 raw: {meta_sha}...")
+        cap_txt = " | ".join(parts)
+    story.append(Paragraph(_sanitize_pdf_text(cap_txt), st["note"]))
+    return chosen_path
+
+
 def _wrap_json_lines(payload: dict[str, Any], max_cols: int = 88) -> str:
     """Format JSON cleanly without horizontal overflow in Courier block."""
     raw = json.dumps(payload, indent=2, ensure_ascii=False)
@@ -733,10 +999,18 @@ def _build_story(
     summary_text: str,
     submit_time_wib: str,
     team_size_label: str = "",
+    fallback_card_path: Path | None = None,
+    separate_legal_image: bool = False,
 ) -> list[Flowable]:
     st = _styles()
     usable_w = A4[0] - 36 * mm
     story: list[Flowable] = []
+    resolved_shots = _resolve_bundle_screenshots(bundle)
+    shot_01 = resolved_shots["shot_01"]
+    shot_02 = resolved_shots["shot_02"]
+    shot_03 = resolved_shots["shot_03"]
+    shot_04 = resolved_shots["shot_04"]
+    shot_05 = resolved_shots["shot_05"]
 
     cat_map = {
         "judol": "Judi daring",
@@ -914,19 +1188,19 @@ def _build_story(
         [Paragraph("<b>Permalink arsip</b>", st["cell"]), Paragraph(_sanitize_pdf_text(bundle.archive_permalink or "Belum tersedia di urlscan/Wayback"), st["cell"])],
     ]
     story.append(_swiss_table(evid_rows, [38 * mm, usable_w - 38 * mm], has_header=False))
-    story.append(Spacer(1, 3 * mm))
+    story.append(Spacer(1, 2 * mm))
 
-    shot_01 = next((s for s in bundle.screenshots if "01" in str(s.get("label", "")) or "utama" in str(s.get("label", "")).lower()), None)
-    if shot_01 and shot_01.get("bannered_path"):
-        rl_img = _image_flowable(str(shot_01["bannered_path"]), usable_w, 95 * mm)
-        if rl_img:
-            story.append(rl_img)
-            story.append(Paragraph(
-                _sanitize_pdf_text(f"Screenshot 01 | {shot_01.get('url', '')} | SHA-256 raw: {str(shot_01.get('raw_sha256', ''))[:24]}..."),
-                st["note"],
-            ))
-    else:
-        story.append(Paragraph("[Screenshot 01 belum dilampirkan pada mode dry-run / offline]", st["note"]))
+    _append_section_evidence_image(
+        story,
+        st,
+        preferred=shot_01,
+        fallback_primary=shot_01,
+        fallback_card_path=fallback_card_path,
+        section_caption="Screenshot 01 | Bukti Aktif Halaman Utama",
+        usable_w=usable_w,
+        preferred_max_h=88 * mm,
+        fallback_max_h=58 * mm,
+    )
 
     # --- SECTION 4: ELEMEN JUDI DARING & LINK ALTERNATIF ---
     story.append(PageBreak())
@@ -944,7 +1218,18 @@ def _build_story(
         [Paragraph("<b>Minimal transaksi</b>", st["cell"]), Paragraph(_sanitize_pdf_text(", ".join(kw.get("min_amounts") or ["-"])), st["cell"])],
     ]
     story.append(_swiss_table(kw_rows, [40 * mm, usable_w - 40 * mm], has_header=False))
-    story.append(Spacer(1, 3 * mm))
+    _append_section_evidence_image(
+        story,
+        st,
+        preferred=shot_02,
+        fallback_primary=shot_01,
+        fallback_card_path=fallback_card_path,
+        section_caption="Screenshot 02 | Elemen Judol & Link Alternatif",
+        usable_w=usable_w,
+        preferred_max_h=68 * mm,
+        fallback_max_h=58 * mm,
+    )
+    story.append(Spacer(1, 2 * mm))
 
     story.append(Paragraph(
         _sanitize_pdf_text(f"Halaman link alternatif: {bundle.link_alt_page or 'Diekstrak dari halaman utama'} ({len(bundle.link_alt_mirrors)} mirror)"),
@@ -966,14 +1251,6 @@ def _build_story(
             ])
         story.append(_swiss_table(m_rows, [42 * mm, usable_w - 82 * mm, 16 * mm, 24 * mm], has_header=True))
 
-    shot_02 = next((s for s in bundle.screenshots if "02" in str(s.get("label", "")) or "alternatif" in str(s.get("label", "")).lower()), None)
-    if shot_02 and shot_02.get("bannered_path"):
-        story.append(Spacer(1, 3 * mm))
-        rl_img2 = _image_flowable(str(shot_02["bannered_path"]), usable_w, 85 * mm)
-        if rl_img2:
-            story.append(rl_img2)
-            story.append(Paragraph(_sanitize_pdf_text(f"Screenshot 02 | {shot_02.get('url', '')}"), st["note"]))
-
     # --- SECTION 5: KLASTER OPERATOR ---
     story.append(PageBreak())
     story.append(_SectionAnchor("sec_klaster"))
@@ -983,6 +1260,27 @@ def _build_story(
         _sanitize_pdf_text(f"Kelas sinyal independen terpakai: {sig_classes_txt}. Tidak ada klaster yang dibentuk dari satu sinyal lemah tunggal."),
         st["body"],
     ))
+    _append_section_evidence_image(
+        story,
+        st,
+        preferred=shot_02,
+        fallback_primary=shot_01,
+        fallback_card_path=fallback_card_path,
+        section_caption="Bukti Visual Klaster & Mirror Operator",
+        usable_w=usable_w,
+        preferred_max_h=60 * mm,
+        fallback_max_h=56 * mm,
+    )
+    story.append(Spacer(1, 2 * mm))
+
+    kl_meta_rows = [
+        [Paragraph("<b>SAN sertifikat (crt.sh)</b>", st["cell"]), Paragraph(_sanitize_pdf_text(", ".join(bundle.cluster_san_domains[:10]) or "-"), st["cell"])],
+        [Paragraph("<b>NS pair</b>", st["cell"]), Paragraph(_sanitize_pdf_text(", ".join((bundle.dns_records or {}).get("NS") or ["-"])), st["cell"])],
+        [Paragraph("<b>Origin IP</b>", st["cell"]), Paragraph(_sanitize_pdf_text((bundle.origin_attribution or {}).get("primary_origin_ip") or "-"), st["cell"])],
+        [Paragraph("<b>APK / Play Store</b>", st["cell"]), Paragraph(_sanitize_pdf_text(", ".join((bundle.ads_trackers or {}).get("play_store_ids") or (bundle.ads_trackers or {}).get("apk_links") or ["-"])), st["cell"])],
+    ]
+    story.append(_swiss_table(kl_meta_rows, [40 * mm, usable_w - 40 * mm], has_header=False))
+    story.append(Spacer(1, 2 * mm))
 
     kl_rows: list[list[Any]] = [[
         Paragraph("<b>Domain</b>", st["cell_bold"]),
@@ -1005,15 +1303,6 @@ def _build_story(
             Paragraph(_sanitize_pdf_text(", ".join(member.get("signal_classes") or ["-"])), st["cell"]),
         ])
     story.append(_swiss_table(kl_rows, [48 * mm, 28 * mm, 42 * mm, usable_w - 118 * mm], has_header=True))
-    story.append(Spacer(1, 3 * mm))
-
-    kl_meta_rows = [
-        [Paragraph("<b>SAN sertifikat (crt.sh)</b>", st["cell"]), Paragraph(_sanitize_pdf_text(", ".join(bundle.cluster_san_domains[:10]) or "-"), st["cell"])],
-        [Paragraph("<b>NS pair</b>", st["cell"]), Paragraph(_sanitize_pdf_text(", ".join((bundle.dns_records or {}).get("NS") or ["-"])), st["cell"])],
-        [Paragraph("<b>Origin IP</b>", st["cell"]), Paragraph(_sanitize_pdf_text((bundle.origin_attribution or {}).get("primary_origin_ip") or "-"), st["cell"])],
-        [Paragraph("<b>APK / Play Store</b>", st["cell"]), Paragraph(_sanitize_pdf_text(", ".join((bundle.ads_trackers or {}).get("play_store_ids") or (bundle.ads_trackers or {}).get("apk_links") or ["-"])), st["cell"])],
-    ]
-    story.append(_swiss_table(kl_meta_rows, [40 * mm, usable_w - 40 * mm], has_header=False))
     story.append(Spacer(1, 2 * mm))
     story.append(Paragraph(
         "Peringatan metodologis: NS pair dan IP bersama hanya diperlakukan sebagai sinyal kelas lemah, bukan bukti tunggal klaster.",
@@ -1031,6 +1320,18 @@ def _build_story(
         else f"Seluruh data di bawah terpampang terbuka pada halaman publik ({bundle.deposit_page_url or '-'}). Tidak diperlukan login."
     )
     story.append(Paragraph(_sanitize_pdf_text(dep_status), st["body"]))
+    _append_section_evidence_image(
+        story,
+        st,
+        preferred=shot_03,
+        fallback_primary=shot_01,
+        fallback_card_path=fallback_card_path,
+        section_caption="Screenshot 03 | Bukti Visual Halaman Deposit / Pembayaran",
+        usable_w=usable_w,
+        preferred_max_h=66 * mm,
+        fallback_max_h=56 * mm,
+    )
+    story.append(Spacer(1, 2 * mm))
 
     pay_rows: list[list[Any]] = [[
         Paragraph("<b>Metode</b>", st["cell_bold"]),
@@ -1082,14 +1383,6 @@ def _build_story(
     ]
     story.append(_swiss_table(pay_meta, [40 * mm, usable_w - 40 * mm], has_header=False))
 
-    shot_03 = next((s for s in bundle.screenshots if "03" in str(s.get("label", "")) or "deposit" in str(s.get("label", "")).lower()), None)
-    if shot_03 and shot_03.get("bannered_path"):
-        story.append(Spacer(1, 3 * mm))
-        rl_img3 = _image_flowable(str(shot_03["bannered_path"]), usable_w, 85 * mm)
-        if rl_img3:
-            story.append(rl_img3)
-            story.append(Paragraph(_sanitize_pdf_text(f"Screenshot 03 | {shot_03.get('url', '')}"), st["note"]))
-
     story.append(Paragraph(
         "Catatan privasi (Handbook Bagian 12): Nama pemilik rekening dan nomor tujuan deposit adalah data publik halaman /deposit. NIK dan nomor HP pribadi korban tidak dicantumkan di mana pun.",
         st["note"],
@@ -1099,6 +1392,17 @@ def _build_story(
     story.append(PageBreak())
     story.append(_SectionAnchor("sec_ads"))
     story.append(Paragraph("6. Jaringan iklan, pelacak &amp; rantai redirect [ADS_NETWORK | ADS_AUDIT | ADS_REDIRECT | ADS_STORE]", st["h2"]))
+    _append_section_evidence_image(
+        story,
+        st,
+        preferred=shot_04,
+        fallback_primary=shot_01,
+        fallback_card_path=fallback_card_path,
+        section_caption="Screenshot 04 | Footer, Iklan, Pelacak & Klaim Legal",
+        usable_w=usable_w,
+        preferred_max_h=58 * mm,
+        fallback_max_h=54 * mm,
+    )
     ads = bundle.ads_trackers or {}
     ads_rows = [
         [Paragraph("<b>Google Analytics</b>", st["cell"]), Paragraph(_sanitize_pdf_text(", ".join(ads.get("ga_ids") or ["-"])), st["cell"])],
@@ -1110,7 +1414,7 @@ def _build_story(
         [Paragraph("<b>APK / Play Store</b>", st["cell"]), Paragraph(_sanitize_pdf_text(", ".join((ads.get("play_store_ids") or []) + (ads.get("apk_links") or [])) or "-"), st["cell"])],
     ]
     story.append(_swiss_table(ads_rows, [45 * mm, usable_w - 45 * mm], has_header=False))
-    story.append(Spacer(1, 3 * mm))
+    story.append(Spacer(1, 2.5 * mm))
 
     if bundle.redirect_chain:
         chain_lines = [
@@ -1120,9 +1424,21 @@ def _build_story(
         story.append(Paragraph("Rantai pengalihan (redirect chain):", st["body"]))
         story.append(Preformatted(_sanitize_plain("\n".join(chain_lines)), st["mono"]))
 
-    story.append(Spacer(1, 3 * mm))
+    story.append(Spacer(1, 2.5 * mm))
     story.append(_SectionAnchor("sec_legal"))
     story.append(Paragraph("7. Klaim legal yang tercantum [LEGAL_CLAIM | LEGAL_INCONSISTENT]", st["h2"]))
+    if separate_legal_image:
+        _append_section_evidence_image(
+            story,
+            st,
+            preferred=shot_04,
+            fallback_primary=shot_01,
+            fallback_card_path=fallback_card_path,
+            section_caption="Bukti Visual Klaim Legal, Lisensi & Footer",
+            usable_w=usable_w,
+            preferred_max_h=56 * mm,
+            fallback_max_h=52 * mm,
+        )
     legal = bundle.legal_claims or {}
     legal_rows = [
         [Paragraph("<b>Klaim lisensi</b>", st["cell"]), Paragraph(_sanitize_pdf_text(", ".join(legal.get("claimed_licenses") or ["-"])), st["cell"])],
@@ -1183,6 +1499,17 @@ def _build_story(
         "[ACT_TICKET | ACT_ADUAN | ACT_ACK | ACT_AD | ACT_NXDOMAIN | ACT_BLOCK | ACT_MULTIRAIL | ACT_FULL]",
         st["h2"],
     ))
+    act_primary_img = _append_section_evidence_image(
+        story,
+        st,
+        preferred=shot_05 or (bundle.before_evidence if _valid_screenshot_path(bundle.before_evidence) else None),
+        fallback_primary=shot_01,
+        fallback_card_path=fallback_card_path,
+        section_caption="Screenshot 05 | Bukti Visual Tindakan Abuse & Status Baseline",
+        usable_w=usable_w,
+        preferred_max_h=60 * mm,
+        fallback_max_h=54 * mm,
+    )
     act_rows: list[list[Any]] = [[
         Paragraph("<b>Jalur</b>", st["cell_bold"]),
         Paragraph("<b>Tujuan</b>", st["cell_bold"]),
@@ -1257,8 +1584,8 @@ def _build_story(
 
         for phase_label, ev_obj in (("BEFORE (Live HTTP 200 OK)", before_ev), ("AFTER (Post-Takedown)", after_ev)):
             img_candidate = str(ev_obj.get("bannered_path") or ev_obj.get("raw_path") or "").strip()
-            if img_candidate:
-                img_fl = _image_flowable(img_candidate, usable_w, 95 * mm)
+            if img_candidate and img_candidate != act_primary_img:
+                img_fl = _image_flowable(img_candidate, usable_w, 85 * mm)
                 if img_fl is not None:
                     story.append(Spacer(1, 3 * mm))
                     story.append(Paragraph(
@@ -1309,6 +1636,8 @@ def _render_pdf_pass(
     summary_text: str,
     submit_time_wib: str,
     team_size_label: str = "",
+    fallback_card_path: Path | None = None,
+    separate_legal_image: bool = False,
 ) -> dict[str, int]:
     """Run one ReportLab render pass and return exact `anchor_id -> 1-indexed page` mapping."""
     scrub = is_metadata_scrubbing_enabled()
@@ -1333,6 +1662,8 @@ def _render_pdf_pass(
         summary_text=summary_text,
         submit_time_wib=submit_time_wib,
         team_size_label=team_size_label,
+        fallback_card_path=fallback_card_path,
+        separate_legal_image=separate_legal_image,
     )
     hdr_left = _sanitize_plain(f"{submission_id} | {bundle.seed_domain}")
     hdr_right = _sanitize_plain(f"Tim {team}")
@@ -1375,8 +1706,9 @@ def verify_dossier_pdf(
     claims_payload: dict[str, Any],
     *,
     require_item_code_marker: bool = True,
+    require_evidence_images: bool = True,
 ) -> tuple[bool, list[str], int]:
-    """Verify generated PDF via `pypdf`: <=25 MB, text layer on every page, zero em-dash, exact evidence_page."""
+    """Verify generated PDF via `pypdf`: <=25 MB, text layer, >=1 image per cited evidence_page, zero em-dash."""
     errors: list[str] = []
     p = Path(pdf_path)
     if not p.is_file():
@@ -1400,6 +1732,7 @@ def verify_dossier_pdf(
             errors.append(f"Page {idx} contains forbidden em-dash character")
         page_texts.append(txt)
 
+    checked_image_pages: set[int] = set()
     for c in claims_payload.get("claims") or []:
         code = str(c.get("item_code") or "")
         pg = c.get("evidence_page")
@@ -1411,6 +1744,13 @@ def verify_dossier_pdf(
             continue
         if require_item_code_marker and code not in page_texts[pg - 1]:
             errors.append(f"Claim {code} points to page {pg}, but marker '{code}' not found in page {pg} text layer")
+        if require_evidence_images and pg not in checked_image_pages:
+            checked_image_pages.add(pg)
+            page_images = list(getattr(reader.pages[pg - 1], "images", []) or [])
+            if len(page_images) < 1:
+                errors.append(
+                    f"evidence_page {pg} has 0 embedded images; portal requires >=1 screenshot/image per cited evidence page"
+                )
 
     return len(errors) == 0, errors, num_pages
 
@@ -1527,11 +1867,18 @@ def build_dossier(
             f"dan instrumen pembayaran publik pada halaman /deposit."
         )
 
-    # Pass 1 (in-memory) -> extract exact rendered section pages -> converge in Pass 2 (up to 3 passes)
+    # Generate compact offline fallback card only if no live screenshot exists on disk
+    resolved_shots = _resolve_bundle_screenshots(bundle)
+    fallback_card_path: Path | None = None
+    if not any(resolved_shots.values()):
+        fallback_card_path = _render_fallback_evidence_card(bundle, out_dir)
+
+    # Pass 1 (in-memory) -> extract exact rendered section pages -> converge in Pass 2+ (up to 4 passes)
     passes_run = 0
     anchor_pages: dict[str, int] = {}
     final_bytes = b""
-    for pass_idx in range(1, 4):
+    separate_legal_image = False
+    for pass_idx in range(1, 5):
         passes_run = pass_idx
         buf = io.BytesIO()
         anchor_pages = _render_pdf_pass(
@@ -1545,10 +1892,20 @@ def build_dossier(
             summary_text=summary_text,
             submit_time_wib=submit_ts,
             team_size_label=team_size_label,
+            fallback_card_path=fallback_card_path,
+            separate_legal_image=separate_legal_image,
         )
         final_bytes = buf.getvalue()
         changed = _sync_claim_pages(claims_payload["claims"], anchor_pages)
-        if pass_idx >= 2 and not changed:
+        needs_sep_legal = (
+            anchor_pages.get("sec_legal") is not None
+            and anchor_pages.get("sec_ads") is not None
+            and anchor_pages.get("sec_legal") != anchor_pages.get("sec_ads")
+        )
+        legal_flag_changed = needs_sep_legal and not separate_legal_image
+        if legal_flag_changed:
+            separate_legal_image = True
+        if pass_idx >= 2 and not changed and not legal_flag_changed:
             break
 
     # Atomic writes for dossier.pdf and claims.json
@@ -1683,6 +2040,7 @@ def validate_submission(
     *,
     submit_time: datetime | None = None,
     require_item_code_marker: bool = True,
+    require_evidence_images: bool = True,
 ) -> ValidationReport:
     """Enforce Lampiran A, CONTEXT.md, Lampiran C, and CISO/CLO PII/Secret checks before submission."""
     errors: list[str] = []
@@ -1847,20 +2205,33 @@ def validate_submission(
     for pii_hit in scan_text_for_pii_and_secrets(json.dumps(claims_obj, ensure_ascii=False)):
         errors.append(f"claims.json PII/secret check failed: {pii_hit}")
 
-    # 8. Optional PDF checks (text layer, <=25 MB, zero em-dash, exact evidence_page, PII/secret scan)
+    # 8. Optional PDF checks (text layer, <=25 MB, >=1 image per evidence_page, zero em-dash, PII/secret scan)
     if dossier_pdf_path is not None:
         pdf_p = Path(dossier_pdf_path)
         pdf_ok, pdf_errs, _ = verify_dossier_pdf(
             pdf_p,
             claims_obj,
             require_item_code_marker=require_item_code_marker,
+            require_evidence_images=require_evidence_images,
         )
         if not pdf_ok:
             errors.extend(pdf_errs)
         if pdf_p.is_file():
             reader = PdfReader(str(pdf_p))
+            cited_pages = {
+                int(c["evidence_page"])
+                for c in claims_list
+                if isinstance(c, dict)
+                and isinstance(c.get("evidence_page"), int)
+                and not isinstance(c.get("evidence_page"), bool)
+                and 1 <= int(c["evidence_page"]) <= len(reader.pages)
+            }
             for pg_idx, page in enumerate(reader.pages, start=1):
                 txt = page.extract_text() or ""
+                if pg_idx in cited_pages and "Fallback Evidence Card" in txt:
+                    warnings.append(
+                        f"evidence_page {pg_idx} uses offline fallback card instead of live Playwright screenshot"
+                    )
                 for pii_hit in scan_text_for_pii_and_secrets(txt):
                     errors.append(f"dossier.pdf page {pg_idx} PII/secret check failed: {pii_hit}")
 

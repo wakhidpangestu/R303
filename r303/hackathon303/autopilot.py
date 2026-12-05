@@ -60,6 +60,7 @@ from r303.hackathon303.deepseek_skills import (
 from r303.hackathon303.dossier_builder import (
     build_dossier,
     capture_evidence_screenshot,
+    capture_homepage_screenshots,
     is_unsupported_deep_item,
     validate_submission,
 )
@@ -627,6 +628,28 @@ def _build_dry_run_bundle(
     )
 
 
+def _capture_homepage_with_footer_fallback(
+    url: str,
+    shot_dir: Path,
+    *,
+    stem: str,
+    label: str,
+    headless: bool | None = None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    try:
+        cap_main, cap_footer = capture_homepage_screenshots(
+            url,
+            shot_dir,
+            filename_stem=stem,
+            label=label,
+            headless=headless,
+        )
+        return cap_main.to_dict(), (cap_footer.to_dict() if cap_footer is not None else None)
+    except Exception as exc:
+        logger.debug("Playwright homepage+footer screenshot failed for %s (%s); trying fallback", url, exc)
+        return _capture_screenshot_with_fallback(url, shot_dir, stem=stem, label=label, headless=headless), None
+
+
 def _capture_screenshot_with_fallback(
     url: str,
     shot_dir: Path,
@@ -826,7 +849,7 @@ def run_lock_first(
             if screenshots:
                 shot_dir = out_dir / "screenshots"
                 target_main = bundle.final_url or f"https://{seed}/"
-                cap1 = _capture_screenshot_with_fallback(
+                cap1, cap4 = _capture_homepage_with_footer_fallback(
                     target_main,
                     shot_dir,
                     stem="before_live",
@@ -840,6 +863,32 @@ def run_lock_first(
                         "http_status": cap1.get("http_status") or bundle.http_status or 200,
                         "note": "BEFORE live HTTP 200 OK evidence captured prior to v1 submission.",
                     }
+                if cap4:
+                    bundle.screenshots.append(cap4)
+                if bundle.link_alt_page and bundle.link_alt_page != target_main:
+                    cap2 = _capture_screenshot_with_fallback(
+                        bundle.link_alt_page,
+                        shot_dir,
+                        stem="screenshot_02",
+                        label="Screenshot 02 | Link Alternatif",
+                        headless=headless,
+                    )
+                    if cap2:
+                        bundle.screenshots.append(cap2)
+                if (
+                    bundle.deposit_page_url
+                    and not bundle.deposit_login_required
+                    and bundle.deposit_page_url != target_main
+                ):
+                    cap3 = _capture_screenshot_with_fallback(
+                        bundle.deposit_page_url,
+                        shot_dir,
+                        stem="screenshot_03",
+                        label="Screenshot 03 | Halaman Deposit",
+                        headless=headless,
+                    )
+                    if cap3:
+                        bundle.screenshots.append(cap3)
 
         ev_path = out_dir / "evidence.json"
         _atomic_write_json(ev_path, bundle.to_dict())

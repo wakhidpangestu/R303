@@ -675,15 +675,114 @@ def test_context_md_official_constraints_and_examples(tmp_path: Path) -> None:
     assert rep_aging.valid is True
     assert any("approaching 24h" in w for w in rep_aging.warnings)
 
-    # 4. Official archived contoh-claims.json + contoh-submission.pdf pass validate_submission cleanly
+    # 4. Official archived contoh-claims.json + contoh-submission.pdf (text-only template) pass when require_evidence_images=False,
+    #    and strictly fail default require_evidence_images=True because its pages have 0 embedded images.
     official_submit_time = datetime.fromisoformat("2026-12-05T15:02:00+07:00")
     rep_official = validate_submission(
         official_dir / "contoh-claims.json",
         official_dir / "contoh-submission.pdf",
         submit_time=official_submit_time,
         require_item_code_marker=False,
+        require_evidence_images=False,
     )
     assert rep_official.valid is True, f"Official example failed validation: {rep_official.errors}"
     assert rep_official.score is not None
     assert rep_official.score.raw_total == 29
     assert rep_official.score.capped_total == 20
+
+    rep_official_strict = validate_submission(
+        official_dir / "contoh-claims.json",
+        official_dir / "contoh-submission.pdf",
+        submit_time=official_submit_time,
+        require_item_code_marker=False,
+    )
+    assert rep_official_strict.valid is False
+    assert any("has 0 embedded images; portal requires >=1 screenshot/image per cited evidence page" in e for e in rep_official_strict.errors)
+
+
+def test_every_cited_evidence_page_has_embedded_image_and_offline_fallback(tmp_path: Path) -> None:
+    # 1. With only shot_01 and shot_04_footer_ads, EVERY cited section (basic, keyword, klaster, pay, ads, legal, act)
+    #    must embed >=1 image on its exact cited evidence_page!
+    shot01 = tmp_path / "before_live.jpg"
+    shot04 = tmp_path / "shot_04_footer_ads.jpg"
+    Image.new("RGB", (960, 540), color=(20, 40, 90)).save(shot01, format="JPEG", quality=80)
+    Image.new("RGB", (960, 540), color=(40, 20, 90)).save(shot04, format="JPEG", quality=80)
+
+    bundle = _sample_evidence_bundle(image_path=shot01)
+    bundle.screenshots.append({
+        "url": f"https://{bundle.seed_domain}/",
+        "label": "Screenshot 04 | Footer, Iklan & Klaim Legal",
+        "raw_path": str(shot04),
+        "bannered_path": str(shot04),
+        "raw_sha256": "c" * 64,
+        "http_status": 200,
+        "captured_at_wib": now_wib_iso(),
+        "width": 960,
+        "height": 540,
+    })
+    bundle.cluster_domains = [
+        {"domain": f"cluster-member-{i:02d}.xyz", "favicon_mmh3": "-1288473911", "tracker_id": "G-7XK9QW2LMP", "signal_classes": ["konten", "sertifikat"]}
+        for i in range(1, 14)
+    ]
+    bundle.abuse_actions = [
+        {"rail": "origin_hosting", "target": "IDCloudHost", "ref_id": "HS-8899-LIVE", "status": "sent"},
+    ]
+    all_codes = list(dict.fromkeys([
+        *bundle.suggested_claims,
+        "KLASTER_SIG1",
+        "KLASTER_10",
+        "ACT_TICKET",
+    ]))
+
+    res = build_dossier(
+        bundle,
+        tmp_path / "with_live_shots",
+        submission_id="SUB-000777",
+        team="Garuda Null",
+        contact="ketua@example.com",
+        claim_codes=all_codes,
+    )
+    assert res.pypdf_verified is True, f"pypdf errors: {res.pypdf_errors}"
+    val = validate_submission(Path(res.claims_path), Path(res.pdf_path))
+    assert val.valid is True, f"Validation errors: {val.errors}"
+    assert not any("offline fallback card" in w for w in val.warnings)
+
+    reader = PdfReader(res.pdf_path)
+    cited_pages = sorted({int(c["evidence_page"]) for c in res.claims_payload["claims"]})
+    assert len(cited_pages) >= 5
+    for pg in cited_pages:
+        assert len(reader.pages[pg - 1].images) >= 1, f"Cited page {pg} missing embedded image"
+
+    # 2. When sec_legal overflows onto a separate page from sec_ads, BOTH pages must still have >=1 embedded image
+    bundle_overflow = _sample_evidence_bundle(image_path=shot01)
+    bundle_overflow.redirect_chain = [
+        {"hop": i, "url": f"https://hop-{i}.example.net/redirect/path/segment?clickid=abc{i}", "status": 302, "location": f"https://hop-{i+1}.example.net/next"}
+        for i in range(1, 18)
+    ]
+    res_ov = build_dossier(
+        bundle_overflow,
+        tmp_path / "legal_overflow",
+        submission_id="SUB-000778",
+        team="Garuda Null",
+        contact="ketua@example.com",
+        claim_codes=["EVID_BASIC", "ADS_NETWORK", "LEGAL_CLAIM", "LEGAL_INCONSISTENT"],
+    )
+    assert res_ov.pypdf_verified is True, f"Overflow pypdf errors: {res_ov.pypdf_errors}"
+    reader_ov = PdfReader(res_ov.pdf_path)
+    for c in res_ov.claims_payload["claims"]:
+        pg = int(c["evidence_page"])
+        assert len(reader_ov.pages[pg - 1].images) >= 1, f"Overflow claim {c['item_code']} page {pg} missing image"
+
+    # 3. Offline / --no-screenshots bundle renders compact Pillow fallback card and emits warning while passing image check
+    bundle_no_shot = _sample_evidence_bundle(image_path=None)
+    res_off = build_dossier(
+        bundle_no_shot,
+        tmp_path / "offline_card",
+        submission_id="SUB-000779",
+        team="Garuda Null",
+        contact="ketua@example.com",
+    )
+    assert res_off.pypdf_verified is True, f"Offline card pypdf errors: {res_off.pypdf_errors}"
+    val_off = validate_submission(Path(res_off.claims_path), Path(res_off.pdf_path))
+    assert val_off.valid is True, f"Offline card validation failed: {val_off.errors}"
+    assert any("offline fallback card" in w for w in val_off.warnings)

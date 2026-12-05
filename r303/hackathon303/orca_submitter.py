@@ -754,6 +754,10 @@ class OrcaBrowserDriver:
         out = self._run(["snapshot", "--page", str(page_id), "--interactive"], expect_json=False)
         return str(out)
 
+    def snapshot_full(self, page_id: str) -> str:
+        out = self._run(["snapshot", "--page", str(page_id)], expect_json=False)
+        return str(out)
+
     def fill(self, page_id: str, ref: str, value: str) -> dict[str, Any]:
         data = self._run(
             ["fill", "--page", str(page_id), "--element", str(ref), "--value", str(value), "--json"],
@@ -840,7 +844,8 @@ _PORTAL_COOLDOWN_LOCK_RE = re.compile(
 )
 _PRE_OPEN_LOCK_RE = re.compile(r"\bsubmit\s+dibuka\s+dalam\b", re.IGNORECASE)
 _PREVIEW_IGNORED_RE = re.compile(
-    r"(?:\bdiabaikan\b|\bitem\s+diabaikan\b|\bignored\s+items?\b|\bskipped\s+items?\b)",
+    r"(?:\bdiabaikan\b|\bitem\s+diabaikan\b|\bignored\s+items?\b|\bskipped\s+items?\b|"
+    r"tidak\s+memuat\s+screenshot\s+atau\s+gambar|dapat\s+0\s+poin|bukti\s+wajib\s+bergambar)",
     re.IGNORECASE,
 )
 _ACTIVE_SUBMIT_LABEL_RE = re.compile(
@@ -968,7 +973,27 @@ _BRACKET_CHECKED_RE = re.compile(r"\[[^\]]*\bchecked\s*=\s*(true|false)\b[^\]]*\
 _BRACKET_EXPANDED_RE = re.compile(r"\[[^\]]*\bexpanded\s*=\s*(true|false)\b[^\]]*\]", re.IGNORECASE)
 _QUOTED_RE = re.compile(r'"([^"]+)"|\'([^\']+)\'')
 
-_KNOWN_ROLES = (
+_NON_INPUT_ROLES: tuple[str, ...] = (
+    "region",
+    "heading",
+    "navigation",
+    "group",
+    "radiogroup",
+    "cell",
+    "row",
+    "columnheader",
+    "rowheader",
+    "term",
+    "definition",
+    "table",
+    "rowgroup",
+    "descriptionlist",
+    "paragraph",
+    "statictext",
+    "generic",
+)
+
+_KNOWN_ROLES: tuple[str, ...] = (
     "textbox",
     "textarea",
     "combobox",
@@ -982,19 +1007,7 @@ _KNOWN_ROLES = (
     "link",
     "input",
     "searchbox",
-    "radiogroup",
-    "navigation",
-    "heading",
-    "region",
-    "group",
-)
-
-_NON_INPUT_ROLES: tuple[str, ...] = (
-    "region",
-    "heading",
-    "navigation",
-    "group",
-    "radiogroup",
+    *_NON_INPUT_ROLES,
 )
 
 
@@ -1099,8 +1112,20 @@ _FIELD_SPECS: tuple[_FieldSpec, ...] = (
     _FieldSpec(
         name="seed_domain",
         keywords=("seed_domain", "seed domain", "link atau domain", "domain", "url"),
-        preferred_roles=("textbox", "input", "searchbox", "textarea"),
-        disallowed_roles=("button", "file", "link", "radio", *_NON_INPUT_ROLES),
+        preferred_roles=("textbox", "input", "searchbox"),
+        disallowed_roles=(
+            "unknown",
+            "button",
+            "file",
+            "link",
+            "radio",
+            "tab",
+            "checkbox",
+            "combobox",
+            "select",
+            "listbox",
+            *_NON_INPUT_ROLES,
+        ),
         default_action="fill",
     ),
     _FieldSpec(
@@ -1147,7 +1172,17 @@ _FIELD_SPECS: tuple[_FieldSpec, ...] = (
     ),
     _FieldSpec(
         name="claims_file",
-        keywords=("pilih claims.json", "claims.json", "claims_file", "claims file", "file claims", "upload claims", "claims", "json"),
+        keywords=(
+            "pilih claims.json",
+            "ganti claims.json",
+            "claims.json",
+            "claims_file",
+            "claims file",
+            "file claims",
+            "upload claims",
+            "claims",
+            "json",
+        ),
         preferred_roles=("file", "button", "input"),
         disallowed_roles=("textbox", "textarea", "combobox", "select", "link", "radio", "tab", *_NON_INPUT_ROLES),
         default_action="upload",
@@ -1161,7 +1196,19 @@ _FIELD_SPECS: tuple[_FieldSpec, ...] = (
     ),
     _FieldSpec(
         name="dossier_pdf",
-        keywords=("pilih dossier pdf", "dossier_pdf", "dossier.pdf", "dossier pdf", "upload dossier", "dossier", "pdf", "bukti", "file"),
+        keywords=(
+            "pilih dossier pdf",
+            "ganti dossier.pdf",
+            "ganti dossier pdf",
+            "dossier_pdf",
+            "dossier.pdf",
+            "dossier pdf",
+            "upload dossier",
+            "dossier",
+            "pdf",
+            "bukti",
+            "file",
+        ),
         preferred_roles=("file", "button", "input"),
         disallowed_roles=("combobox", "select", "link", "radio", "tab", *_NON_INPUT_ROLES),
         default_action="upload",
@@ -1224,7 +1271,11 @@ def _score_element_for_field(el: dict[str, Any], spec: _FieldSpec, custom_keywor
             or "unduh" in hay
             or "download" in hay
             or "pilih claims" in hay
+            or "ganti claims" in hay
+            or "hapus claims" in hay
             or "pilih dossier" in hay
+            or "ganti dossier" in hay
+            or "hapus dossier" in hay
             or "simpan salinan" in hay
         ):
             return 0
@@ -1235,7 +1286,15 @@ def _score_element_for_field(el: dict[str, Any], spec: _FieldSpec, custom_keywor
     if spec.name == "claims_file":
         if "contoh-claims" in hay or "contoh claims" in hay or "unduh" in hay or "download" in hay or "hapus" in hay:
             return 0
-        is_file_like = role == "file" or "pilih claims" in hay or "file" in hay or "upload" in hay or "unggah" in hay or ".json" in hay
+        is_file_like = (
+            role == "file"
+            or "pilih claims" in hay
+            or "ganti claims" in hay
+            or "file" in hay
+            or "upload" in hay
+            or "unggah" in hay
+            or ".json" in hay
+        )
         if not is_file_like:
             return 0
     if spec.name == "dossier_pdf":
@@ -1248,7 +1307,14 @@ def _score_element_for_field(el: dict[str, Any], spec: _FieldSpec, custom_keywor
             or "hapus" in hay
         ):
             return 0
-        is_file_or_pdf = role == "file" or "pilih dossier" in hay or "pdf" in hay or "dossier" in hay or "bukti" in hay
+        is_file_or_pdf = (
+            role == "file"
+            or "pilih dossier" in hay
+            or "ganti dossier" in hay
+            or "pdf" in hay
+            or "dossier" in hay
+            or "bukti" in hay
+        )
         if not is_file_or_pdf:
             return 0
 
@@ -1453,29 +1519,35 @@ def resolve_live_refs(profile: dict[str, Any], snapshot_text: str) -> dict[str, 
             for el in live_elements:
                 if el["ref"] in used_refs:
                     continue
+                if spec is not None and el["role"] in spec.disallowed_roles:
+                    continue
                 if el["label"].strip().lower() == target_label:
                     if not target_role or target_role == "unknown" or el["role"] == target_role:
                         matched = el
                         break
 
-        # 2. Substring / keyword match via field spec
+        # 2. Substring / keyword match via field spec (merge canonical spec keywords with saved custom keywords)
         if matched is None and spec is not None:
+            merged_kws = list(dict.fromkeys([*spec.keywords, *custom_kws]))
             best_sc = 0
             for el in live_elements:
                 if el["ref"] in used_refs:
                     continue
-                sc = _score_element_for_field(el, spec, custom_keywords=custom_kws or None)
-                if target_label and target_label in el["label"].strip().lower():
+                if el["role"] in spec.disallowed_roles:
+                    continue
+                sc = _score_element_for_field(el, spec, custom_keywords=merged_kws)
+                if sc > 0 and target_label and target_label in el["label"].strip().lower():
                     sc += 50
                 if sc > best_sc:
                     best_sc = sc
                     matched = el
 
-        # 3. Fallback to saved ref only if still present in live snapshot with compatible role
+        # 3. Fallback to saved ref only if still present in live snapshot with compatible allowed role
         if matched is None and saved_ref and saved_ref in by_ref and saved_ref not in used_refs:
             cand = by_ref[saved_ref]
-            if not target_role or target_role == "unknown" or cand["role"] == target_role:
-                matched = cand
+            if spec is None or cand["role"] not in spec.disallowed_roles:
+                if not target_role or target_role == "unknown" or cand["role"] == target_role:
+                    matched = cand
 
         if matched is not None:
             used_refs.add(matched["ref"])
@@ -2051,50 +2123,113 @@ class OrcaQueueSubmitter:
                 })
 
             # 4b. Pre-submit Playbook preview check: re-snapshot after file uploads to catch
-            #     'Diabaikan' warnings and refresh the active submit button ref
-            #     ("Kirim submission baru" / "Kirim update ke-N dari 5").
+            #     'Diabaikan' / 0-point missing-screenshot warnings (including StaticText in full snapshot)
+            #     and refresh the active submit button ref ("Kirim submission baru" / "Kirim update ke-N dari 5").
             ignored_warning: dict[str, Any] | None = None
             submit_disabled_in_preview = False
             if uploaded_any_file:
-                preview_snap = self.driver.snapshot_interactive(page_id)
-                preview_blocker = detect_portal_blocker(preview_snap)
-                if preview_blocker is not None:
-                    return {
-                        "ok": False,
-                        "status": "human_action_required",
-                        "dry_run": dry_run,
-                        "clicked_submit": False,
-                        "mode": mode,
-                        "submission_id": sub_id,
-                        "seed_domain": seed_domain,
-                        "page_id": page_id,
-                        "blocker": preview_blocker,
-                        "warnings": warnings,
-                    }
-                preview_cd = detect_portal_cooldown(preview_snap)
-                if preview_cd is not None:
-                    rem_portal = (
-                        float(preview_cd["remaining_sec"])
-                        if preview_cd.get("remaining_sec") is not None
-                        else float(eff_cooldown)
-                    )
-                    return {
-                        "ok": False,
-                        "status": "cooldown_wait",
-                        "dry_run": dry_run,
-                        "clicked_submit": False,
-                        "mode": mode,
-                        "submission_id": sub_id,
-                        "seed_domain": seed_domain,
-                        "page_id": page_id,
-                        "remaining_sec": rem_portal,
-                        "cooldown_sec": eff_cooldown,
-                        "cooldown_source": "portal_banner",
-                        "portal_cooldown": preview_cd,
-                        "reason": preview_cd["reason"],
-                        "warnings": warnings,
-                    }
-                ignored_warning = detect_preview_ignored_items(preview_snap)
+                preview_snap = ""
+                preview_refs: dict[str, dict[str, Any]] = {}
+                max_preview_polls = 5
+                for poll_idx in range(max_preview_polls):
+                    preview_snap = self.driver.snapshot_interactive(page_id)
+                    preview_blocker = detect_portal_blocker(preview_snap)
+                    if preview_blocker is not None:
+                        return {
+                            "ok": False,
+                            "status": "human_action_required",
+                            "dry_run": dry_run,
+                            "clicked_submit": False,
+                            "mode": mode,
+                            "submission_id": sub_id,
+                            "seed_domain": seed_domain,
+                            "page_id": page_id,
+                            "blocker": preview_blocker,
+                            "warnings": warnings,
+                        }
+                    preview_cd = detect_portal_cooldown(preview_snap)
+                    if preview_cd is not None:
+                        rem_portal = (
+                            float(preview_cd["remaining_sec"])
+                            if preview_cd.get("remaining_sec") is not None
+                            else float(eff_cooldown)
+                        )
+                        return {
+                            "ok": False,
+                            "status": "cooldown_wait",
+                            "dry_run": dry_run,
+                            "clicked_submit": False,
+                            "mode": mode,
+                            "submission_id": sub_id,
+                            "seed_domain": seed_domain,
+                            "page_id": page_id,
+                            "remaining_sec": rem_portal,
+                            "cooldown_sec": eff_cooldown,
+                            "cooldown_source": "portal_banner",
+                            "portal_cooldown": preview_cd,
+                            "reason": preview_cd["reason"],
+                            "warnings": warnings,
+                        }
+                    ignored_warning = detect_preview_ignored_items(preview_snap)
+                    preview_refs = resolve_live_refs(profile, preview_snap)
+                    if "submit_button" in preview_refs:
+                        submit_step["ref"] = preview_refs["submit_button"]["ref"]
+                        submit_step["label"] = str(preview_refs["submit_button"].get("label") or submit_step["label"])
+                        submit_disabled_in_preview = bool(preview_refs["submit_button"].get("disabled"))
+
+                    if ignored_warning is not None or not submit_disabled_in_preview:
+                        break
+                    if poll_idx + 1 < max_preview_polls:
+                        self._sleep(1.0)
+
+                # Inspect full accessibility snapshot too so non-interactive StaticText warnings
+                # (e.g. "Catatan: Halaman 7, 9 tidak memuat screenshot atau gambar ... dapat 0 poin")
+                # are always caught before clicking Submit!
+                if ignored_warning is None and hasattr(self.driver, "snapshot_full"):
+                    try:
+                        full_preview_snap = self.driver.snapshot_full(page_id)
+                    except Exception:
+                        full_preview_snap = ""
+                    if full_preview_snap:
+                        full_blocker = detect_portal_blocker(full_preview_snap)
+                        if full_blocker is not None:
+                            return {
+                                "ok": False,
+                                "status": "human_action_required",
+                                "dry_run": dry_run,
+                                "clicked_submit": False,
+                                "mode": mode,
+                                "submission_id": sub_id,
+                                "seed_domain": seed_domain,
+                                "page_id": page_id,
+                                "blocker": full_blocker,
+                                "warnings": warnings,
+                            }
+                        full_cd = detect_portal_cooldown(full_preview_snap)
+                        if full_cd is not None:
+                            rem_portal = (
+                                float(full_cd["remaining_sec"])
+                                if full_cd.get("remaining_sec") is not None
+                                else float(eff_cooldown)
+                            )
+                            return {
+                                "ok": False,
+                                "status": "cooldown_wait",
+                                "dry_run": dry_run,
+                                "clicked_submit": False,
+                                "mode": mode,
+                                "submission_id": sub_id,
+                                "seed_domain": seed_domain,
+                                "page_id": page_id,
+                                "remaining_sec": rem_portal,
+                                "cooldown_sec": eff_cooldown,
+                                "cooldown_source": "portal_banner",
+                                "portal_cooldown": full_cd,
+                                "reason": full_cd["reason"],
+                                "warnings": warnings,
+                            }
+                        ignored_warning = detect_preview_ignored_items(full_preview_snap)
+
                 if ignored_warning is not None:
                     if not allow_ignored:
                         return {
@@ -2108,17 +2243,11 @@ class OrcaQueueSubmitter:
                             "cluster_id": cluster_id,
                             "page_id": page_id,
                             "ignored_warning": ignored_warning,
-                            "reason": f"Portal preview flagged Diabaikan items (halted to protect score): {ignored_warning['summary']}",
+                            "reason": f"Portal preview flagged Diabaikan / 0-point items (halted to protect score): {ignored_warning['summary']}",
                             "planned_actions": executed_actions,
                             "warnings": warnings,
                         }
-                    warnings.append(f"Proceeding with --allow-ignored despite preview Diabaikan warning: {ignored_warning['summary']}")
-
-                preview_refs = resolve_live_refs(profile, preview_snap)
-                if "submit_button" in preview_refs:
-                    submit_step["ref"] = preview_refs["submit_button"]["ref"]
-                    submit_step["label"] = str(preview_refs["submit_button"].get("label") or submit_step["label"])
-                    submit_disabled_in_preview = bool(preview_refs["submit_button"].get("disabled"))
+                    warnings.append(f"Proceeding with --allow-ignored despite preview warning: {ignored_warning['summary']}")
 
             if dry_run:
                 planned_trace = [

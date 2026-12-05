@@ -44,6 +44,7 @@ from r303.hackathon303.cluster_correlator import correlate_clusters, export_clus
 from r303.hackathon303.dossier_builder import (
     build_dossier,
     capture_evidence_screenshot,
+    capture_homepage_screenshots,
     validate_submission,
 )
 from r303.hackathon303.evidence_collector import (
@@ -316,7 +317,7 @@ def cmd_prepare_dossier(
         shot_dir = out_dir / "screenshots"
         target_main = bundle.final_url or f"https://{bundle.seed_domain}/"
         eff_headless = (not headed) if headed is not None else None
-        cap1 = capture_evidence_screenshot(
+        cap1, cap4 = capture_homepage_screenshots(
             target_main,
             shot_dir,
             filename_stem="before_live",
@@ -330,6 +331,8 @@ def cmd_prepare_dossier(
             "http_status": cap1.http_status or bundle.http_status or 200,
             "note": "BEFORE live HTTP 200 OK evidence captured prior to v1 submission.",
         }
+        if cap4 is not None:
+            bundle.screenshots.append(cap4.to_dict())
         if bundle.link_alt_page:
             cap2 = capture_evidence_screenshot(
                 bundle.link_alt_page,

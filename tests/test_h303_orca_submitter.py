@@ -1131,3 +1131,186 @@ def test_check_seed_domain_live_handles_str_none_and_tuple_detect_block_or_parke
     assert ok4 is False
     assert msg4 == "PARKED_OR_BLOCKED:tuple_parked"
 
+
+LIVE_ALREADY_UPLOADED_INTERACTIVE_SNAPSHOT = """
+page: 819b4074-ac49-4c85-88ae-810fa6d8d247
+Submit: 1 seed domain, claims.json, dan PDF dossier - https://imphnen.dev/hackaton-anti-judol/submit
+- region "Submit: 1 seed domain, claims.json, dan PDF dossier" [ref=e7]
+  - heading "Submit: 1 seed domain, claims.json, dan PDF dossier" [level=1, ref=e14]
+  - link "contoh-claims.json" [ref=e18]
+  - link "contoh-submission.pdf" [ref=e19]
+  - radio "Pilih file" [checked=true, ref=e38]
+  - radio "Tempel isi" [checked=false, ref=e39]
+  - button "Ganti claims.json" [ref=e33]
+  - button "Hapus claims.json" [ref=e34]
+  - button "Ganti dossier.pdf" [ref=e35]
+  - button "Hapus dossier.pdf" [ref=e36]
+  - region "Submission baru: okebet99apk.com, 12 item, perkiraan 24 poin sementara" [ref=e41]
+    - heading "Submission baru: okebet99apk.com, 12 item, perkiraan 24 poin sementara" [level=2, ref=e43]
+    - columnheader "ITEM" [ref=e92]
+    - columnheader "POIN" [ref=e93]
+    - cell "EVID_BASIC Domain aktif, screenshot ber-timestamp, ringkasan" [ref=e44]
+    - cell "1" [ref=e45]
+    - cell "AUTO" [ref=e46]
+    - cell "5" [ref=e47]
+  - button "Kirim submission baru" [ref=e42]
+"""
+
+LIVE_FULL_SNAPSHOT_MISSING_SCREENSHOTS = """
+page: 819b4074-ac49-4c85-88ae-810fa6d8d247
+Submit: 1 seed domain, claims.json, dan PDF dossier - https://imphnen.dev/hackaton-anti-judol/submit
+- region "Submission baru: okebet99apk.com, 12 item, perkiraan 24 poin sementara" [ref=e41]
+  - DescriptionList
+    - term "Seed domain"
+    - definition
+      - StaticText "okebet99apk.com"
+      - StaticText "Catatan: Halaman 7, 9 tidak memuat screenshot atau gambar: KLASTER_10, ADS_NETWORK, ADS_AUDIT, ADS_STORE, LEGAL_CLAIM, KLASTER_SIG1, KLASTER_SIG2, KLASTER_3 dapat 0 poin. Bukti wajib bergambar, tambahkan screenshot lalu kirim.."
+  - button "Kirim submission baru" [ref=e42]
+"""
+
+
+def test_live_already_uploaded_dom_cells_ganti_buttons_zero_point_warning_and_preview_poll(tmp_path: Path) -> None:
+    outbox = tmp_path / "h303_outbox"
+    profile_path = tmp_path / "h303_submit_profile.json"
+    state_path = tmp_path / "h303_autopilot_state.json"
+
+    # 1. Inspect already-uploaded live DOM: cell @e44 MUST NOT match seed_domain, Ganti buttons map cleanly, form_locked=False
+    rec_insp = _MockOrcaRecorder(snapshot_text=LIVE_ALREADY_UPLOADED_INTERACTIVE_SNAPSHOT)
+    insp = inspect_submit_form(
+        OrcaBrowserDriver(orca_bin="orca", runner=rec_insp),
+        "819b4074-ac49-4c85-88ae-810fa6d8d247",
+        profile_path=profile_path,
+    )
+    assert insp["ok"] is True
+    assert insp["ui_mode"] == "dual_upload"
+    assert insp["form_locked"] is False
+    assert "seed_domain" not in insp["fields"]
+    assert insp["fields"]["claims_file"]["ref"] == "@e33"
+    assert insp["fields"]["claims_file"]["label"] == "Ganti claims.json"
+    assert insp["fields"]["dossier_pdf"]["ref"] == "@e35"
+    assert insp["fields"]["dossier_pdf"]["label"] == "Ganti dossier.pdf"
+    assert insp["fields"]["submit_button"]["ref"] == "@e42"
+
+    # Even a stale profile containing a bad unknown/cell seed_domain ref MUST NOT resolve @e44
+    stale_profile = {
+        "fields": {
+            "seed_domain": {
+                "ref": "@e44",
+                "role": "unknown",
+                "label": "EVID_BASIC Domain aktif, screenshot ber-timestamp, ringkasan",
+                "keywords": ["seed_domain", "domain"],
+                "action": "fill",
+            },
+            "claims_file": {
+                "ref": "@e22",
+                "role": "button",
+                "label": "Pilih claims.json",
+                "keywords": ["pilih claims.json"],
+                "action": "upload",
+            },
+            "dossier_pdf": {
+                "ref": "@e23",
+                "role": "button",
+                "label": "Pilih dossier PDF",
+                "keywords": ["pilih dossier pdf"],
+                "action": "upload",
+            },
+            "submit_button": {
+                "ref": "@e24",
+                "role": "button",
+                "label": "Kirim submission",
+                "keywords": ["kirim submission"],
+                "action": "click",
+            },
+        }
+    }
+    resolved_from_stale = resolve_live_refs(stale_profile, LIVE_ALREADY_UPLOADED_INTERACTIVE_SNAPSHOT)
+    assert "seed_domain" not in resolved_from_stale
+    assert resolved_from_stale["claims_file"]["ref"] == "@e33"
+    assert resolved_from_stale["dossier_pdf"]["ref"] == "@e35"
+    assert resolved_from_stale["submit_button"]["ref"] == "@e42"
+
+    # 2. Zero-point missing-screenshot detector matches all three live portal phrases
+    for snippet in (
+        "Catatan: Halaman 7, 9 tidak memuat screenshot atau gambar: KLASTER_10 dapat 0 poin. Bukti wajib bergambar.",
+        "Halaman 7 tidak memuat screenshot atau gambar",
+        "KLASTER_3 dapat 0 poin",
+        "Bukti wajib bergambar, tambahkan screenshot lalu kirim",
+    ):
+        hit = detect_preview_ignored_items(snippet)
+        assert hit is not None, f"Expected zero-point preview warning for: {snippet}"
+
+    # 3. submit_next on already-uploaded page halts BEFORE click when full snapshot contains StaticText 0-point warning
+    b = _make_valid_bundle(
+        tmp_path / "src",
+        seed_domain="okebet99apk.com",
+        submission_id="SUB-000001",
+        cluster_id="CL-OKE-1",
+    )
+    enqueue_bundle(b, outbox_root=outbox, mode="v1")
+
+    cmds_warn: list[list[str]] = []
+
+    def _runner_full_warning(cmd: list[str]) -> tuple[int, str, str]:
+        cmds_warn.append(list(cmd))
+        if cmd[1] == "snapshot":
+            if "--interactive" in cmd:
+                return 0, LIVE_ALREADY_UPLOADED_INTERACTIVE_SNAPSHOT, ""
+            return 0, LIVE_FULL_SNAPSHOT_MISSING_SCREENSHOTS, ""
+        return 0, json.dumps({"ok": True}), ""
+
+    warn_res = submit_next(
+        "819b4074-ac49-4c85-88ae-810fa6d8d247",
+        outbox_root=outbox,
+        profile_path=profile_path,
+        state_path=state_path,
+        driver=OrcaBrowserDriver(orca_bin="orca", runner=_runner_full_warning),
+        live_check_fn=lambda d: (True, f"LIVE_200:{d}"),
+    )
+    assert warn_res["ok"] is False
+    assert warn_res["status"] == "preview_has_ignored_items"
+    assert warn_res["clicked_submit"] is False
+    assert "tidak memuat screenshot" in warn_res["ignored_warning"]["summary"]
+    assert not any(c[1] == "fill" for c in cmds_warn)
+    assert not any(c[1] == "click" for c in cmds_warn)
+    assert len([c for c in cmds_warn if c[1] == "upload"]) == 2
+    assert len(list_queue(outbox)["pending"]) == 1
+
+    # 4. Async PDF parsing poll: initial empty dual-upload -> post-upload still disabled once -> next poll enabled -> succeeds!
+    interactive_snaps = [
+        LIVE_UNLOCKED_RADIO_DUAL_UPLOAD_SNAPSHOT,
+        LIVE_UNLOCKED_RADIO_DUAL_UPLOAD_SNAPSHOT,
+        LIVE_ALREADY_UPLOADED_INTERACTIVE_SNAPSHOT,
+    ]
+    cmds_poll: list[list[str]] = []
+    sleeps_poll: list[float] = []
+
+    def _runner_poll(cmd: list[str]) -> tuple[int, str, str]:
+        cmds_poll.append(list(cmd))
+        if cmd[1] == "snapshot":
+            if "--interactive" in cmd:
+                return 0, interactive_snaps.pop(0) if interactive_snaps else LIVE_ALREADY_UPLOADED_INTERACTIVE_SNAPSHOT, ""
+            return 0, LIVE_ALREADY_UPLOADED_INTERACTIVE_SNAPSHOT, ""
+        if cmd[1] == "screenshot":
+            return 0, "", ""
+        return 0, json.dumps({"ok": True, "message": "Accepted SUB-000001"}), ""
+
+    submitter_poll = OrcaQueueSubmitter(
+        OrcaBrowserDriver(orca_bin="orca", runner=_runner_poll),
+        clock_fn=lambda: 1_790_000_000.0,
+        sleep_fn=lambda s: sleeps_poll.append(s),
+        live_check_fn=lambda d: (True, f"LIVE_200:{d}"),
+    )
+    poll_res = submitter_poll.submit_next(
+        "819b4074-ac49-4c85-88ae-810fa6d8d247",
+        outbox_root=outbox,
+        profile_path=profile_path,
+        state_path=state_path,
+        dry_run=False,
+    )
+    assert poll_res["ok"] is True
+    assert poll_res["status"] == "submitted"
+    assert sleeps_poll == [1.0]
+    click_cmds_poll = [c for c in cmds_poll if c[1] == "click"]
+    assert len(click_cmds_poll) == 1 and "@e42" in click_cmds_poll[0]
+
