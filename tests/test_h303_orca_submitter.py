@@ -23,7 +23,9 @@ from r303.hackathon303.evidence_collector import EvidenceBundle, now_wib, now_wi
 from r303.hackathon303.netra_client import NETRA_ENDPOINT, NetraClient
 from r303.hackathon303.orca_submitter import (
     DEFAULT_COOLDOWN_SEC,
+    DEFAULT_MAX_PREVIEW_POLLS,
     DEFAULT_PORTAL_SUBMIT_URL,
+    DEFAULT_PREVIEW_POLL_SEC,
     MAX_FREE_UPDATES_PER_SUBMISSION,
     DuplicateSubmissionError,
     OrcaBrowserDriver,
@@ -35,6 +37,7 @@ from r303.hackathon303.orca_submitter import (
     check_seed_domain_live,
     detect_portal_blocker,
     detect_portal_cooldown,
+    detect_post_submit_confirmation,
     detect_preview_ignored_items,
     enqueue_bundle,
     ensure_portal_page,
@@ -1313,4 +1316,159 @@ def test_live_already_uploaded_dom_cells_ganti_buttons_zero_point_warning_and_pr
     assert sleeps_poll == [1.0]
     click_cmds_poll = [c for c in cmds_poll if c[1] == "click"]
     assert len(click_cmds_poll) == 1 and "@e42" in click_cmds_poll[0]
+
+
+PLAYBOOK_CHECKING_MISSING_SUBMIT_SNAPSHOT = """
+page: 819b4074-ac49-4c85-88ae-810fa6d8d247
+Submit: 1 seed domain, claims.json, dan PDF dossier - https://imphnen.dev/hackaton-anti-judol/submit
+- button "Ganti claims.json" [ref=e33]
+- button "Ganti dossier.pdf" [ref=e35]
+- region "Lagi mengecek claims.json..." [ref=e40]
+"""
+
+PLAYBOOK_CHECKING_WITH_BUTTON_SNAPSHOT = """
+page: 819b4074-ac49-4c85-88ae-810fa6d8d247
+Submit: 1 seed domain, claims.json, dan PDF dossier - https://imphnen.dev/hackaton-anti-judol/submit
+- button "Ganti claims.json" [ref=e33]
+- button "Ganti dossier.pdf" [ref=e35]
+- region "Lagi mengecek claims.json..." [ref=e40]
+- button "Kirim submission baru" [ref=e42]
+"""
+
+PLAYBOOK_POST_SUBMIT_CONFIRMED_SNAPSHOT = """
+page: 819b4074-ac49-4c85-88ae-810fa6d8d247
+Submit: 1 seed domain, claims.json, dan PDF dossier - https://imphnen.dev/hackaton-anti-judol/submit
+- region "Submission baru okebet99apk.com masuk! Skor sementara: 20 poin." [ref=e60]
+- region "Submit berikutnya, baru atau update, bisa dikirim dalam 04:58. Pilih file dan tombol kirim dikunci sampai jeda selesai." [ref=e61]
+- button "Kirim submission lain" [ref=e62]
+"""
+
+
+def test_long_async_preview_poll_window_missing_button_and_post_submit_confirmation(tmp_path: Path) -> None:
+    assert DEFAULT_MAX_PREVIEW_POLLS == 45
+    assert DEFAULT_PREVIEW_POLL_SEC == pytest.approx(1.0)
+
+    # Pre-submit previews must NEVER trigger post-submit confirmation
+    assert detect_post_submit_confirmation(PLAYBOOK_PREVIEW_NEW_SNAPSHOT) is None
+    assert detect_post_submit_confirmation(PLAYBOOK_PREVIEW_UPDATE_SNAPSHOT) is None
+    assert detect_post_submit_confirmation(LIVE_ALREADY_UPLOADED_INTERACTIVE_SNAPSHOT) is None
+
+    # Post-submit signals MUST be detected cleanly
+    conf_masuk = detect_post_submit_confirmation(PLAYBOOK_POST_SUBMIT_CONFIRMED_SNAPSHOT)
+    assert conf_masuk is not None and conf_masuk["confirmed"] is True
+    assert conf_masuk["signal"] == "submission_masuk"
+
+    conf_skor = detect_post_submit_confirmation('StaticText "Skor sementara: 20/20"')
+    assert conf_skor is not None and conf_skor["signal"] == "skor_sementara"
+
+    conf_cd = detect_post_submit_confirmation(PLAYBOOK_COOLDOWN_BANNER_SNAPSHOT)
+    assert conf_cd is not None and conf_cd["signal"] == "cooldown_banner"
+    assert conf_cd["remaining_sec"] == 294
+
+    outbox = tmp_path / "h303_outbox"
+    profile_path = tmp_path / "h303_submit_profile.json"
+    state_path = tmp_path / "h303_autopilot_state.json"
+
+    b = _make_valid_bundle(
+        tmp_path / "src",
+        seed_domain="okebet99apk.com",
+        submission_id="SUB-000909",
+        cluster_id="CL-OKE-909",
+    )
+    enqueue_bundle(b, outbox_root=outbox, mode="v1")
+
+    rec_insp = _MockOrcaRecorder(snapshot_text=LIVE_UNLOCKED_RADIO_DUAL_UPLOAD_SNAPSHOT)
+    inspect_submit_form(
+        OrcaBrowserDriver(orca_bin="orca", runner=rec_insp),
+        "819b4074-ac49-4c85-88ae-810fa6d8d247",
+        profile_path=profile_path,
+    )
+
+    # Simulate 9 seconds of async validation (> old 5-poll cap!):
+    # - 1 initial unlocked form snapshot
+    # - 4 polls with submit button missing during "Lagi mengecek claims.json..."
+    # - 3 polls with submit button disabled
+    # - 2 polls with "Lagi mengecek claims.json..." still present even though button is visible
+    # - 1 ready snapshot (no "Lagi mengecek", enabled "Kirim submission baru" @e42)
+    # After real click (which returns plain Orca RPC {"ok": true} with no confirmation message):
+    # - 1 poll still transitioning -> 1 poll with post-submit confirmation banner!
+    interactive_snaps = [
+        LIVE_UNLOCKED_RADIO_DUAL_UPLOAD_SNAPSHOT,
+        PLAYBOOK_CHECKING_MISSING_SUBMIT_SNAPSHOT,
+        PLAYBOOK_CHECKING_MISSING_SUBMIT_SNAPSHOT,
+        PLAYBOOK_CHECKING_MISSING_SUBMIT_SNAPSHOT,
+        PLAYBOOK_CHECKING_MISSING_SUBMIT_SNAPSHOT,
+        LIVE_UNLOCKED_RADIO_DUAL_UPLOAD_SNAPSHOT,
+        LIVE_UNLOCKED_RADIO_DUAL_UPLOAD_SNAPSHOT,
+        LIVE_UNLOCKED_RADIO_DUAL_UPLOAD_SNAPSHOT,
+        PLAYBOOK_CHECKING_WITH_BUTTON_SNAPSHOT,
+        PLAYBOOK_CHECKING_WITH_BUTTON_SNAPSHOT,
+        LIVE_ALREADY_UPLOADED_INTERACTIVE_SNAPSHOT,
+        LIVE_ALREADY_UPLOADED_INTERACTIVE_SNAPSHOT,  # post-click poll 0: still submitting
+        PLAYBOOK_POST_SUBMIT_CONFIRMED_SNAPSHOT,  # post-click poll 1: confirmed!
+    ]
+    full_snaps = [
+        LIVE_ALREADY_UPLOADED_INTERACTIVE_SNAPSHOT,  # pre-submit full check: clean, 0 warnings
+        LIVE_ALREADY_UPLOADED_INTERACTIVE_SNAPSHOT,  # post-click poll 0 full check: not confirmed yet
+    ]
+    cmds: list[list[str]] = []
+    sleeps: list[float] = []
+    screenshot_index = [-1]
+
+    def _runner_long_async(cmd: list[str]) -> tuple[int, str, str]:
+        cmds.append(list(cmd))
+        if cmd[1] == "snapshot":
+            if "--interactive" in cmd:
+                return 0, interactive_snaps.pop(0) if interactive_snaps else PLAYBOOK_POST_SUBMIT_CONFIRMED_SNAPSHOT, ""
+            return 0, full_snaps.pop(0) if full_snaps else PLAYBOOK_POST_SUBMIT_CONFIRMED_SNAPSHOT, ""
+        if cmd[1] == "click":
+            # Realistic Orca CLI click response without portal message text
+            return 0, json.dumps({"id": "rpc-click-1", "ok": True, "result": {"clicked": True}}), ""
+        if cmd[1] == "screenshot":
+            screenshot_index[0] = len(cmds) - 1
+            return 0, "", ""
+        return 0, json.dumps({"ok": True}), ""
+
+    submitter = OrcaQueueSubmitter(
+        OrcaBrowserDriver(orca_bin="orca", runner=_runner_long_async),
+        clock_fn=lambda: 1_795_000_000.0,
+        sleep_fn=lambda s: sleeps.append(s),
+        live_check_fn=lambda d: (True, f"LIVE_200:{d}"),
+    )
+    assert submitter.max_preview_polls == 45
+    assert submitter.preview_poll_sec == pytest.approx(1.0)
+
+    res = submitter.submit_next(
+        "819b4074-ac49-4c85-88ae-810fa6d8d247",
+        outbox_root=outbox,
+        profile_path=profile_path,
+        state_path=state_path,
+        dry_run=False,
+    )
+    assert res["ok"] is True
+    assert res["status"] == "submitted"
+    assert res["clicked_submit"] is True
+    assert res["confirmed"] is True
+    assert res["confirmation"]["source"] == "portal_snapshot"
+    assert res["confirmation"]["signal"] == "submission_masuk"
+    # 9 sleeps during pre-submit preview wait + 1 sleep during post-submit confirmation wait
+    assert sleeps == [1.0] * 10
+    click_cmds = [c for c in cmds if c[1] == "click"]
+    assert len(click_cmds) == 1 and "@e42" in click_cmds[0]
+    # Screenshot was captured AFTER post-submit confirmation snapshot
+    assert screenshot_index[0] == len(cmds) - 1
+
+    # Bundle moved cleanly from pending/ -> submitted/ and v1_submitted=True persisted in state
+    q = list_queue(outbox)
+    assert len(q["pending"]) == 0
+    assert len(q["submitted"]) == 1
+    receipt = json.loads(Path(res["receipt_path"]).read_text(encoding="utf-8"))
+    assert receipt["v1_submitted"] is True
+    assert receipt["confirmed"] is True
+    assert receipt["confirmation"]["signal"] == "submission_masuk"
+    st = AutopilotState(state_path)
+    assert st.data["submitted_count"] == 1
+    assert st.data["submissions"]["SUB-000909"]["v1_submitted"] is True
+    assert "okebet99apk.com" in st.data["orca_submitted_domains"]
+
 

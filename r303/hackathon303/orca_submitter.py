@@ -51,6 +51,9 @@ DEFAULT_SUBMIT_PROFILE_PATH = settings.data_dir / "h303_submit_profile.json"
 DEFAULT_PORTAL_SUBMIT_URL = "https://imphnen.dev/hackaton-anti-judol/submit"
 
 DEFAULT_COOLDOWN_SEC = 310
+DEFAULT_MAX_PREVIEW_POLLS = 45
+DEFAULT_PREVIEW_POLL_SEC = 1.0
+DEFAULT_POST_SUBMIT_CONFIRM_POLLS = 15
 MAX_FULL_WEIGHT_SUBMISSIONS = 60
 MAX_FREE_UPDATES_PER_SUBMISSION = MAX_FREE_UPDATES
 MAX_FOUND_AT_AGE_HOURS = 24
@@ -852,6 +855,65 @@ _ACTIVE_SUBMIT_LABEL_RE = re.compile(
     r"\bkirim\s+(?:submission\s+baru|update(?:\s+ke-\d+(?:\s+dari\s+\d+)?)?)\b",
     re.IGNORECASE,
 )
+_PREVIEW_CHECKING_RE = re.compile(
+    r"\b(?:lagi|sedang)\s+mengecek\b",
+    re.IGNORECASE,
+)
+_CLICK_RESP_CONFIRMED_RE = re.compile(
+    r"\b(?:accepted|submission\s+(?:[^\n]{0,60}\s+)?masuk|update\s+(?:[^\n]{0,60}\s+)?masuk|"
+    r"berhasil\s+dikirim|submission\s+diterima|skor\s+sementara)\b",
+    re.IGNORECASE,
+)
+_POST_SUBMIT_ACCEPTED_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bsubmission\b[^\n]{0,80}\b(?:masuk|diterima|berhasil|tercatat)\b", re.IGNORECASE), "submission_masuk"),
+    (re.compile(r"\bupdate\b[^\n]{0,80}\b(?:masuk|diterima|berhasil|tercatat)\b", re.IGNORECASE), "update_masuk"),
+    (re.compile(r"\bskor\s+sementara\b", re.IGNORECASE), "skor_sementara"),
+    (re.compile(r"\bkirim\s+submission\s+lain\b", re.IGNORECASE), "kirim_submission_lain"),
+    (re.compile(r"\b(?:berhasil\s+dikirim|submission\s+berhasil|terima\s+kasih[^\n]{0,40}submission)\b", re.IGNORECASE), "berhasil_dikirim"),
+)
+
+
+def _detect_click_response_confirmation(click_resp: Any) -> dict[str, Any] | None:
+    text = json.dumps(click_resp, ensure_ascii=False) if isinstance(click_resp, (dict, list)) else str(click_resp or "")
+    if not text:
+        return None
+    m = _CLICK_RESP_CONFIRMED_RE.search(text)
+    if not m:
+        return None
+    return {
+        "confirmed": True,
+        "source": "click_response",
+        "signal": m.group(0).strip(),
+        "matched_line": text.replace("\u2014", "-")[:240],
+    }
+
+
+def detect_post_submit_confirmation(snapshot_text: str) -> dict[str, Any] | None:
+    """Detect portal acceptance confirmation after clicking Submit (masuk, Skor sementara, or cooldown banner)."""
+    if not snapshot_text:
+        return None
+    lines = [ln.strip() for ln in snapshot_text.splitlines() if ln.strip()]
+    for ln in lines:
+        clean_ln = ln.replace("\u2014", "-")
+        for pat, signal in _POST_SUBMIT_ACCEPTED_PATTERNS:
+            if pat.search(clean_ln):
+                return {
+                    "confirmed": True,
+                    "source": "portal_snapshot",
+                    "signal": signal,
+                    "matched_line": clean_ln[:240],
+                }
+    cd = detect_portal_cooldown(snapshot_text)
+    if cd is not None:
+        return {
+            "confirmed": True,
+            "source": "portal_cooldown_banner",
+            "signal": "cooldown_banner",
+            "matched_line": str(cd.get("matched_line") or "")[:240],
+            "remaining_sec": cd.get("remaining_sec"),
+            "countdown_text": cd.get("countdown_text", ""),
+        }
+    return None
 
 
 def detect_portal_cooldown(snapshot_text: str) -> dict[str, Any] | None:
@@ -1618,6 +1680,9 @@ class OrcaQueueSubmitter:
         live_check_fn: Callable[[str], tuple[bool, str]] | None = None,
         cooldown_sec: int = DEFAULT_COOLDOWN_SEC,
         max_submissions: int = MAX_FULL_WEIGHT_SUBMISSIONS,
+        max_preview_polls: int = DEFAULT_MAX_PREVIEW_POLLS,
+        preview_poll_sec: float = DEFAULT_PREVIEW_POLL_SEC,
+        post_submit_confirm_polls: int = DEFAULT_POST_SUBMIT_CONFIRM_POLLS,
     ) -> None:
         self.driver = driver
         self._clock = clock_fn or time.time
@@ -1625,6 +1690,9 @@ class OrcaQueueSubmitter:
         self._live_check = live_check_fn or check_seed_domain_live
         self.cooldown_sec = max(1, int(cooldown_sec))
         self.max_submissions = max(1, int(max_submissions))
+        self.max_preview_polls = max(1, int(max_preview_polls))
+        self.preview_poll_sec = max(0.0, float(preview_poll_sec))
+        self.post_submit_confirm_polls = max(1, int(post_submit_confirm_polls))
 
     def _cooldown_remaining(self, state: AutopilotState, eff_cooldown: int) -> float:
         last_ep = state.data.get("last_submit_epoch")
@@ -2130,7 +2198,7 @@ class OrcaQueueSubmitter:
             if uploaded_any_file:
                 preview_snap = ""
                 preview_refs: dict[str, dict[str, Any]] = {}
-                max_preview_polls = 5
+                max_preview_polls = self.max_preview_polls
                 for poll_idx in range(max_preview_polls):
                     preview_snap = self.driver.snapshot_interactive(page_id)
                     preview_blocker = detect_portal_blocker(preview_snap)
@@ -2172,62 +2240,89 @@ class OrcaQueueSubmitter:
                         }
                     ignored_warning = detect_preview_ignored_items(preview_snap)
                     preview_refs = resolve_live_refs(profile, preview_snap)
+                    checking_in_preview = bool(_PREVIEW_CHECKING_RE.search(preview_snap))
                     if "submit_button" in preview_refs:
                         submit_step["ref"] = preview_refs["submit_button"]["ref"]
                         submit_step["label"] = str(preview_refs["submit_button"].get("label") or submit_step["label"])
-                        submit_disabled_in_preview = bool(preview_refs["submit_button"].get("disabled"))
+                        submit_disabled_in_preview = (
+                            bool(preview_refs["submit_button"].get("disabled")) or checking_in_preview
+                        )
+                    else:
+                        # Submit button may temporarily disappear during "Lagi mengecek claims.json..." transition;
+                        # keep polling rather than breaking early.
+                        submit_disabled_in_preview = True
 
-                    if ignored_warning is not None or not submit_disabled_in_preview:
+                    if ignored_warning is not None:
                         break
-                    if poll_idx + 1 < max_preview_polls:
-                        self._sleep(1.0)
 
-                # Inspect full accessibility snapshot too so non-interactive StaticText warnings
-                # (e.g. "Catatan: Halaman 7, 9 tidak memuat screenshot atau gambar ... dapat 0 poin")
-                # are always caught before clicking Submit!
-                if ignored_warning is None and hasattr(self.driver, "snapshot_full"):
+                    if not submit_disabled_in_preview and not checking_in_preview:
+                        # Inspect full accessibility snapshot too so non-interactive StaticText warnings
+                        # (e.g. "Catatan: Halaman 7, 9 tidak memuat screenshot atau gambar ... dapat 0 poin")
+                        # and StaticText "Lagi mengecek claims.json..." states are caught before clicking Submit!
+                        full_still_checking = False
+                        if hasattr(self.driver, "snapshot_full"):
+                            try:
+                                full_preview_snap = self.driver.snapshot_full(page_id)
+                            except Exception:
+                                full_preview_snap = ""
+                            if full_preview_snap:
+                                full_blocker = detect_portal_blocker(full_preview_snap)
+                                if full_blocker is not None:
+                                    return {
+                                        "ok": False,
+                                        "status": "human_action_required",
+                                        "dry_run": dry_run,
+                                        "clicked_submit": False,
+                                        "mode": mode,
+                                        "submission_id": sub_id,
+                                        "seed_domain": seed_domain,
+                                        "page_id": page_id,
+                                        "blocker": full_blocker,
+                                        "warnings": warnings,
+                                    }
+                                full_cd = detect_portal_cooldown(full_preview_snap)
+                                if full_cd is not None:
+                                    rem_portal = (
+                                        float(full_cd["remaining_sec"])
+                                        if full_cd.get("remaining_sec") is not None
+                                        else float(eff_cooldown)
+                                    )
+                                    return {
+                                        "ok": False,
+                                        "status": "cooldown_wait",
+                                        "dry_run": dry_run,
+                                        "clicked_submit": False,
+                                        "mode": mode,
+                                        "submission_id": sub_id,
+                                        "seed_domain": seed_domain,
+                                        "page_id": page_id,
+                                        "remaining_sec": rem_portal,
+                                        "cooldown_sec": eff_cooldown,
+                                        "cooldown_source": "portal_banner",
+                                        "portal_cooldown": full_cd,
+                                        "reason": full_cd["reason"],
+                                        "warnings": warnings,
+                                    }
+                                ignored_warning = detect_preview_ignored_items(full_preview_snap)
+                                if ignored_warning is not None:
+                                    break
+                                if _PREVIEW_CHECKING_RE.search(full_preview_snap):
+                                    full_still_checking = True
+                                    submit_disabled_in_preview = True
+                        if not full_still_checking:
+                            break
+
+                    if poll_idx + 1 < max_preview_polls:
+                        self._sleep(self.preview_poll_sec)
+
+                # If polling timed out with submit still disabled, do one final full-snapshot check
+                # so StaticText 'Diabaikan' / 0-point warnings are surfaced clearly.
+                if ignored_warning is None and submit_disabled_in_preview and hasattr(self.driver, "snapshot_full"):
                     try:
                         full_preview_snap = self.driver.snapshot_full(page_id)
                     except Exception:
                         full_preview_snap = ""
                     if full_preview_snap:
-                        full_blocker = detect_portal_blocker(full_preview_snap)
-                        if full_blocker is not None:
-                            return {
-                                "ok": False,
-                                "status": "human_action_required",
-                                "dry_run": dry_run,
-                                "clicked_submit": False,
-                                "mode": mode,
-                                "submission_id": sub_id,
-                                "seed_domain": seed_domain,
-                                "page_id": page_id,
-                                "blocker": full_blocker,
-                                "warnings": warnings,
-                            }
-                        full_cd = detect_portal_cooldown(full_preview_snap)
-                        if full_cd is not None:
-                            rem_portal = (
-                                float(full_cd["remaining_sec"])
-                                if full_cd.get("remaining_sec") is not None
-                                else float(eff_cooldown)
-                            )
-                            return {
-                                "ok": False,
-                                "status": "cooldown_wait",
-                                "dry_run": dry_run,
-                                "clicked_submit": False,
-                                "mode": mode,
-                                "submission_id": sub_id,
-                                "seed_domain": seed_domain,
-                                "page_id": page_id,
-                                "remaining_sec": rem_portal,
-                                "cooldown_sec": eff_cooldown,
-                                "cooldown_source": "portal_banner",
-                                "portal_cooldown": full_cd,
-                                "reason": full_cd["reason"],
-                                "warnings": warnings,
-                            }
                         ignored_warning = detect_preview_ignored_items(full_preview_snap)
 
                 if ignored_warning is not None:
@@ -2294,7 +2389,7 @@ class OrcaQueueSubmitter:
                     "warnings": warnings,
                 }
 
-            # 5. Real submit: click Submit -> screenshot receipt -> update state -> atomic move to submitted/
+            # 5. Real submit: click Submit -> confirm acceptance -> screenshot receipt -> update state -> atomic move to submitted/
             click_resp, submit_ref_used = self._execute_step_with_stale_retry(
                 page_id,
                 "submit_button",
@@ -2311,6 +2406,34 @@ class OrcaQueueSubmitter:
                 "response": click_resp,
             })
 
+            post_submit_confirmation = _detect_click_response_confirmation(click_resp)
+            post_submit_snap = ""
+            if post_submit_confirmation is None:
+                for confirm_idx in range(self.post_submit_confirm_polls):
+                    if confirm_idx > 0:
+                        self._sleep(self.preview_poll_sec)
+                    try:
+                        post_submit_snap = self.driver.snapshot_interactive(page_id)
+                    except Exception:
+                        post_submit_snap = ""
+                    post_submit_confirmation = detect_post_submit_confirmation(post_submit_snap)
+                    if post_submit_confirmation is None and hasattr(self.driver, "snapshot_full"):
+                        try:
+                            full_post_snap = self.driver.snapshot_full(page_id)
+                        except Exception:
+                            full_post_snap = ""
+                        if full_post_snap:
+                            post_submit_confirmation = detect_post_submit_confirmation(full_post_snap)
+                            if post_submit_confirmation is not None:
+                                post_submit_snap = full_post_snap
+                    if post_submit_confirmation is not None:
+                        break
+                if post_submit_confirmation is None:
+                    warnings.append(
+                        "Post-submit portal confirmation text was not detected within polling window; "
+                        "verify acceptance in receipt_screenshot."
+                    )
+
             raw_shot_path = ""
             try:
                 raw_shot_path = self.driver.screenshot(page_id)
@@ -2324,7 +2447,7 @@ class OrcaQueueSubmitter:
                 shutil.copy2(raw_shot_path, copied_shot)
                 local_receipt_shot = str(copied_shot)
 
-            portal_sub_id = _extract_portal_submission_id(click_resp)
+            portal_sub_id = _extract_portal_submission_id(click_resp) or _extract_portal_submission_id(post_submit_snap)
             ts_wib = now_wib_iso()
             now_ep = float(self._clock())
             portal_url = str(profile.get("portal_url") or "")
@@ -2342,6 +2465,8 @@ class OrcaQueueSubmitter:
                 "portal_submission_id": portal_sub_id,
                 "receipt_screenshot": local_receipt_shot,
                 "v1_submitted": True,
+                "confirmed": post_submit_confirmation is not None,
+                "confirmation": post_submit_confirmation,
                 "actions": [
                     {"field": a["field"], "action": a["action"], "ref": a["ref"]}
                     for a in executed_actions
@@ -2414,6 +2539,8 @@ class OrcaQueueSubmitter:
                 "status": "submitted",
                 "dry_run": False,
                 "clicked_submit": True,
+                "confirmed": post_submit_confirmation is not None,
+                "confirmation": post_submit_confirmation,
                 "mode": mode,
                 "submission_id": sub_id,
                 "seed_domain": seed_domain,
@@ -2593,7 +2720,11 @@ def submit_next(
     cooldown_sec: int = DEFAULT_COOLDOWN_SEC,
     max_submissions: int = MAX_FULL_WEIGHT_SUBMISSIONS,
     allow_ignored: bool = False,
+    max_preview_polls: int = DEFAULT_MAX_PREVIEW_POLLS,
+    preview_poll_sec: float = DEFAULT_PREVIEW_POLL_SEC,
+    post_submit_confirm_polls: int = DEFAULT_POST_SUBMIT_CONFIRM_POLLS,
     clock_fn: Callable[[], float] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
     live_check_fn: Callable[[str], tuple[bool, str]] | None = None,
     submit_time: datetime | None = None,
 ) -> dict[str, Any]:
@@ -2601,9 +2732,13 @@ def submit_next(
     submitter = OrcaQueueSubmitter(
         driver or OrcaBrowserDriver(),
         clock_fn=clock_fn,
+        sleep_fn=sleep_fn,
         live_check_fn=live_check_fn,
         cooldown_sec=cooldown_sec,
         max_submissions=max_submissions,
+        max_preview_polls=max_preview_polls,
+        preview_poll_sec=preview_poll_sec,
+        post_submit_confirm_polls=post_submit_confirm_polls,
     )
     return submitter.submit_next(
         page_id,
@@ -2633,6 +2768,9 @@ def run_daemon(
     allow_ignored: bool = False,
     max_cycles: int = 0,
     poll_sec: float = 5.0,
+    max_preview_polls: int = DEFAULT_MAX_PREVIEW_POLLS,
+    preview_poll_sec: float = DEFAULT_PREVIEW_POLL_SEC,
+    post_submit_confirm_polls: int = DEFAULT_POST_SUBMIT_CONFIRM_POLLS,
     clock_fn: Callable[[], float] | None = None,
     sleep_fn: Callable[[float], None] | None = None,
     live_check_fn: Callable[[str], tuple[bool, str]] | None = None,
@@ -2646,6 +2784,9 @@ def run_daemon(
         live_check_fn=live_check_fn,
         cooldown_sec=interval_sec,
         max_submissions=max_submissions,
+        max_preview_polls=max_preview_polls,
+        preview_poll_sec=preview_poll_sec,
+        post_submit_confirm_polls=post_submit_confirm_polls,
     )
     return submitter.run_daemon(
         page_id,
