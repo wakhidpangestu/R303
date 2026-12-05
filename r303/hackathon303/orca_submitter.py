@@ -730,10 +730,17 @@ class OrcaBrowserDriver:
 
     def _run(self, args: list[str], *, expect_json: bool = False) -> Any:
         cmd = [self.orca_bin, *args]
-        if self._runner is not None:
-            rc, stdout, stderr = self._runner(cmd)
-        else:
-            rc, stdout, stderr = _default_subprocess_runner(cmd, timeout_sec=self.timeout_sec)
+        try:
+            if self._runner is not None:
+                rc, stdout, stderr = self._runner(cmd)
+            else:
+                rc, stdout, stderr = _default_subprocess_runner(cmd, timeout_sec=self.timeout_sec)
+        except subprocess.TimeoutExpired as exc:
+            subcmd = args[0] if args else "orca"
+            raise OrcaBrowserError(
+                f"Orca CLI '{subcmd}' timed out after {self.timeout_sec:.1f}s",
+                code="browser_timeout",
+            ) from exc
 
         if rc != 0:
             err_code = ""
@@ -847,6 +854,13 @@ _CAPTCHA_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\b(?:captcha|altcha|funcaptcha|arkose)\b", re.IGNORECASE), "CAPTCHA challenge detected"),
     (re.compile(r"verify\s+you\s+are\s+human|are\s+you\s+human|i[' ]?m\s+not\s+a\s+robot|i\s+am\s+not\s+a\s+robot", re.IGNORECASE), "Human verification gate detected"),
     (re.compile(r"cloudflare\s+challenge|checking\s+your\s+browser|just\s+a\s+moment|attention\s+required", re.IGNORECASE), "Cloudflare anti-bot challenge detected"),
+)
+
+_TRANSIENT_GATEWAY_RE = re.compile(
+    r"(?:502:?\s*Bad\s+gateway|504:?\s*Gateway\s+time-?out|Error\s+code\s+50[24]|"
+    r"web\s+server\s+reported\s+a\s+(?:bad\s+gateway|gateway\s+time-?out)|"
+    r"The\s+browser\s+page\s+did\s+not\s+finish\s+loading)",
+    re.IGNORECASE,
 )
 
 _PASSWORD_FIELD_RE = re.compile(r"\b(?:password|kata\s+sandi|passcode)\b", re.IGNORECASE)
@@ -970,6 +984,26 @@ def _detect_click_response_confirmation(click_resp: Any) -> dict[str, Any] | Non
     }
 
 
+def detect_transient_gateway_error(snapshot_text: str) -> dict[str, Any] | None:
+    """Detect Cloudflare/origin 502/504 gateway outages or incomplete page loads."""
+    if not snapshot_text:
+        return None
+    for raw_ln in snapshot_text.splitlines():
+        clean_ln = raw_ln.strip().replace("\u2014", "-")
+        if not clean_ln:
+            continue
+        m = _TRANSIENT_GATEWAY_RE.search(clean_ln)
+        if m:
+            return {
+                "transient_gateway_error": True,
+                "source": "portal_gateway_error",
+                "signal": m.group(0).strip(),
+                "matched_line": clean_ln[:240],
+                "reason": f"Transient portal gateway error detected: {clean_ln[:200]}",
+            }
+    return None
+
+
 def detect_post_submit_confirmation(
     snapshot_text: str,
     seed_domain: str = "",
@@ -980,7 +1014,18 @@ def detect_post_submit_confirmation(
         return None
     lines = [ln.strip().replace("\u2014", "-") for ln in snapshot_text.splitlines() if ln.strip()]
 
-    # 1. Always check transient/rejection alerts FIRST so pre-existing regions never mask an error.
+    # 1. Always check transient/rejection alerts and gateway outages FIRST so pre-existing regions never mask an error.
+    gw_err = detect_transient_gateway_error(snapshot_text)
+    if gw_err is not None:
+        return {
+            "confirmed": False,
+            "retryable_error": True,
+            "source": "portal_gateway_error",
+            "signal": str(gw_err.get("signal") or "transient_gateway_error"),
+            "matched_line": str(gw_err.get("matched_line") or "")[:240],
+            "reason": str(gw_err.get("reason") or "")[:240],
+        }
+
     for clean_ln in lines:
         for pat, signal in _POST_SUBMIT_TRANSIENT_ERROR_PATTERNS:
             if pat.search(clean_ln):
@@ -1127,9 +1172,12 @@ def detect_portal_blocker(snapshot_text: str) -> dict[str, Any] | None:
     if not snapshot_text:
         return None
 
+    is_gateway_outage = detect_transient_gateway_error(snapshot_text) is not None
     lines = [ln.strip() for ln in snapshot_text.splitlines() if ln.strip()]
     for ln in lines:
         for pat, reason in _CAPTCHA_PATTERNS:
+            if is_gateway_outage and "Cloudflare anti-bot" in reason:
+                continue
             if pat.search(ln):
                 return {
                     "blocked": True,
@@ -1854,6 +1902,107 @@ class OrcaQueueSubmitter:
         from_state = int(by_sub.get(sub_id) or 0) if isinstance(by_sub, dict) else 0
         return max(from_disk, from_state)
 
+    def _capture_portal_snapshot_with_gateway_recovery(
+        self,
+        page_id: str,
+        portal_url: str,
+        *,
+        initial_error: Exception | None = None,
+    ) -> tuple[str, dict[str, Any] | None]:
+        """Capture interactive snapshot; on 502/504 gateway outage, empty snapshot, or browser error,
+        attempt one clean reload via driver.goto(page_id, portal_url) before returning a retryable error.
+        """
+        snapshot_text = ""
+        err_info: dict[str, Any] | None = None
+
+        if initial_error is not None:
+            if isinstance(initial_error, OrcaBrowserError) and str(initial_error.code or "").upper() in (
+                "CAPTCHA",
+                "AUTH_LOGIN_REQUIRED",
+            ):
+                raise initial_error
+            err_info = {
+                "transient_gateway_error": True,
+                "source": "portal_navigation",
+                "signal": str(getattr(initial_error, "code", "") or "navigation_error"),
+                "reason": f"Transient browser navigation error: {initial_error}",
+            }
+        else:
+            try:
+                snapshot_text = self.driver.snapshot_interactive(page_id)
+            except (OrcaBrowserError, subprocess.TimeoutExpired) as exc:
+                if isinstance(exc, OrcaBrowserError) and str(exc.code or "").upper() in (
+                    "CAPTCHA",
+                    "AUTH_LOGIN_REQUIRED",
+                ):
+                    raise
+                err_info = {
+                    "transient_gateway_error": True,
+                    "source": "portal_snapshot",
+                    "signal": str(getattr(exc, "code", "") or "snapshot_error"),
+                    "reason": f"Transient browser snapshot error: {exc}",
+                }
+                snapshot_text = ""
+
+            if err_info is None:
+                gw_err = detect_transient_gateway_error(snapshot_text)
+                if gw_err is not None:
+                    err_info = gw_err
+                elif not (snapshot_text or "").strip():
+                    err_info = {
+                        "transient_gateway_error": True,
+                        "source": "portal_snapshot",
+                        "signal": "empty_snapshot",
+                        "reason": "Portal interactive snapshot was empty; attempting clean reload.",
+                    }
+
+        if err_info is None:
+            return snapshot_text, None
+
+        logger.warning(
+            "Transient portal outage on page %s (%s); reloading %s once",
+            page_id,
+            err_info.get("signal", "gateway_error"),
+            portal_url,
+        )
+        try:
+            self.driver.goto(page_id, portal_url)
+        except (OrcaBrowserError, subprocess.TimeoutExpired) as goto_exc:
+            return "", {
+                "transient_gateway_error": True,
+                "source": "portal_gateway_reload",
+                "signal": "reload_failed",
+                "reloaded": True,
+                "initial_error": err_info,
+                "reason": f"Portal reload failed after transient outage ({portal_url}): {goto_exc}",
+            }
+
+        try:
+            reloaded_snap = self.driver.snapshot_interactive(page_id)
+        except (OrcaBrowserError, subprocess.TimeoutExpired) as snap_exc:
+            return "", {
+                "transient_gateway_error": True,
+                "source": "portal_gateway_reload",
+                "signal": "reload_snapshot_failed",
+                "reloaded": True,
+                "initial_error": err_info,
+                "reason": f"Portal snapshot failed after reload ({portal_url}): {snap_exc}",
+            }
+
+        gw_after = detect_transient_gateway_error(reloaded_snap)
+        if gw_after is not None:
+            gw_after["reloaded"] = True
+            return reloaded_snap, gw_after
+        if not (reloaded_snap or "").strip():
+            return "", {
+                "transient_gateway_error": True,
+                "source": "portal_gateway_reload",
+                "signal": "empty_snapshot_after_reload",
+                "reloaded": True,
+                "reason": f"Portal snapshot remained empty after reload ({portal_url}).",
+            }
+        return reloaded_snap, None
+
     def _execute_step_with_stale_retry(
         self,
         page_id: str,
@@ -2116,8 +2265,41 @@ class OrcaQueueSubmitter:
                     "failed_path": failed_path,
                 }
 
-        # 4. Live Orca Browser snapshot + Hard CAPTCHA/Auth Guard + Portal Cooldown Banner + fresh @eN ref resolution
-        snapshot_text = self.driver.snapshot_interactive(page_id)
+        profile_p = Path(profile_path)
+        profile = _read_json_file(profile_p) if profile_p.is_file() else {}
+        portal_url = str(profile.get("portal_url") or "").strip() or get_default_portal_submit_url()
+
+        def _transient_gateway_result(gw_err: dict[str, Any], *, clicked_submit: bool = False) -> dict[str, Any]:
+            err_reason = str(
+                gw_err.get("reason")
+                or gw_err.get("matched_line")
+                or "Transient portal gateway error (502/504); bundle kept in queue for retry."
+            )
+            warnings.append(f"Transient portal gateway error (bundle kept in queue): {err_reason}")
+            return {
+                "ok": False,
+                "status": "transient_submit_error",
+                "retryable": True,
+                "dry_run": dry_run,
+                "clicked_submit": clicked_submit,
+                "confirmed": False,
+                "mode": mode,
+                "submission_id": sub_id,
+                "seed_domain": seed_domain,
+                "cluster_id": cluster_id,
+                "page_id": str(page_id),
+                "error": err_reason,
+                "reason": err_reason,
+                "portal_error": gw_err,
+                "warnings": warnings,
+            }
+
+        # 4. Live Orca Browser snapshot + Transient 502/504 Gateway Recovery
+        #    + Hard CAPTCHA/Auth Guard + Portal Cooldown Banner + fresh @eN ref resolution
+        snapshot_text, gw_err = self._capture_portal_snapshot_with_gateway_recovery(page_id, portal_url)
+        if gw_err is not None:
+            return _transient_gateway_result(gw_err, clicked_submit=False)
+
         prev_submission_count = _extract_team_submission_count(snapshot_text)
         blocker = detect_portal_blocker(snapshot_text)
         if blocker is not None:
@@ -2163,8 +2345,18 @@ class OrcaQueueSubmitter:
         if submit_another_btn is not None:
             initial_fields = match_elements_to_fields(parse_interactive_snapshot(snapshot_text))
             if "claims_file" not in initial_fields and "dossier_pdf" not in initial_fields:
-                self.driver.click(page_id, str(submit_another_btn["ref"]))
-                snapshot_text = self.driver.snapshot_interactive(page_id)
+                click_err: Exception | None = None
+                try:
+                    self.driver.click(page_id, str(submit_another_btn["ref"]))
+                except (OrcaBrowserError, subprocess.TimeoutExpired) as exc:
+                    click_err = exc
+                snapshot_text, gw_err = self._capture_portal_snapshot_with_gateway_recovery(
+                    page_id,
+                    portal_url,
+                    initial_error=click_err,
+                )
+                if gw_err is not None:
+                    return _transient_gateway_result(gw_err, clicked_submit=False)
                 refreshed_team_count = _extract_team_submission_count(snapshot_text)
                 if refreshed_team_count is not None:
                     prev_submission_count = refreshed_team_count
@@ -2204,8 +2396,6 @@ class OrcaQueueSubmitter:
                         "warnings": warnings,
                     }
 
-        profile_p = Path(profile_path)
-        profile = _read_json_file(profile_p) if profile_p.is_file() else {}
         live_refs = resolve_live_refs(profile, snapshot_text)
 
         if "submit_button" not in live_refs:
@@ -2394,6 +2584,9 @@ class OrcaQueueSubmitter:
                 max_preview_polls = self.max_preview_polls
                 for poll_idx in range(max_preview_polls):
                     preview_snap = self.driver.snapshot_interactive(page_id)
+                    preview_gw = detect_transient_gateway_error(preview_snap)
+                    if preview_gw is not None:
+                        return _transient_gateway_result(preview_gw, clicked_submit=False)
                     snap_team_count = _extract_team_submission_count(preview_snap)
                     if snap_team_count is not None:
                         prev_submission_count = snap_team_count
@@ -2877,17 +3070,50 @@ class OrcaQueueSubmitter:
                     break
 
                 cycles += 1
-                res = self.submit_next(
-                    page_id,
-                    outbox_root=outbox_root,
-                    profile_path=profile_path,
-                    state_path=state_path,
-                    dry_run=dry_run,
-                    check_live_http=check_live_http,
-                    cooldown_sec=interval_sec,
-                    max_submissions=max_submissions,
-                    allow_ignored=allow_ignored,
-                )
+                try:
+                    res = self.submit_next(
+                        page_id,
+                        outbox_root=outbox_root,
+                        profile_path=profile_path,
+                        state_path=state_path,
+                        dry_run=dry_run,
+                        check_live_http=check_live_http,
+                        cooldown_sec=interval_sec,
+                        max_submissions=max_submissions,
+                        allow_ignored=allow_ignored,
+                    )
+                except (OrcaBrowserError, subprocess.TimeoutExpired) as exc:
+                    err_code = str(getattr(exc, "code", "") or "").upper()
+                    err_msg = str(exc)
+                    if err_code in ("CAPTCHA", "AUTH_LOGIN_REQUIRED") or detect_portal_blocker(err_msg) is not None:
+                        res = {
+                            "ok": False,
+                            "status": "human_action_required",
+                            "dry_run": dry_run,
+                            "page_id": str(page_id),
+                            "blocker": {
+                                "blocked": True,
+                                "blocker_type": err_code or "CAPTCHA",
+                                "reason": err_msg,
+                                "action_required": "Resolve portal blocker manually in the Orca Browser tab, then re-run.",
+                            },
+                            "reason": err_msg,
+                        }
+                    else:
+                        logger.warning(
+                            "Transient Orca browser/navigation error on daemon cycle %d: %s",
+                            cycles,
+                            err_msg,
+                        )
+                        res = {
+                            "ok": False,
+                            "status": "transient_submit_error",
+                            "retryable": True,
+                            "dry_run": dry_run,
+                            "page_id": str(page_id),
+                            "error": err_msg,
+                            "reason": f"Transient browser/navigation error: {err_msg}",
+                        }
                 history.append(res)
                 if on_cycle is not None:
                     on_cycle(cycles, res)

@@ -29,6 +29,7 @@ from r303.hackathon303.orca_submitter import (
     MAX_FREE_UPDATES_PER_SUBMISSION,
     DuplicateSubmissionError,
     OrcaBrowserDriver,
+    OrcaBrowserError,
     OrcaCLINotFoundError,
     OrcaQueueSubmitter,
     OutboxQueue,
@@ -39,6 +40,7 @@ from r303.hackathon303.orca_submitter import (
     detect_portal_cooldown,
     detect_post_submit_confirmation,
     detect_preview_ignored_items,
+    detect_transient_gateway_error,
     enqueue_bundle,
     ensure_portal_page,
     extract_tab_page_id,
@@ -1824,6 +1826,244 @@ def test_submit_next_clicks_kirim_submission_lain_when_cooldown_expired_and_relo
     assert "@e25" in click_cmds[1]  # Second click: "Kirim submission baru"
     upload_cmds = [c for c in cmds if c[1] == "upload"]
     assert len(upload_cmds) == 2
+
+
+CLOUDFLARE_502_SNAPSHOT = """
+page: 819b4074-ac49-4c85-88ae-810fa6d8d247
+imphnen.dev | 502: Bad gateway - https://imphnen.dev/hackaton-anti-judol/submit
+- heading "Bad gateway Error code 502" [level=1, ref=e1]
+- link "Visit cloudflare.com" [ref=e2]
+- StaticText "Browser Working"
+- StaticText "Cloudflare Working"
+- StaticText "Host imphnen.dev Error"
+- StaticText "The web server reported a bad gateway error."
+"""
+
+CLOUDFLARE_504_SNAPSHOT = """
+page: 819b4074-ac49-4c85-88ae-810fa6d8d247
+imphnen.dev | 504: Gateway time-out - https://imphnen.dev/hackaton-anti-judol/submit
+- heading "Gateway time-out Error code 504" [level=1, ref=e1]
+- StaticText "The web server reported a gateway time-out error."
+"""
+
+
+def test_cloudflare_502_504_gateway_error_reloads_and_returns_transient_submit_error(tmp_path: Path) -> None:
+    # 1. Cloudflare 502/504 outage MUST be detected as transient gateway error and NOT as CAPTCHA blocker
+    gw_502 = detect_transient_gateway_error(CLOUDFLARE_502_SNAPSHOT)
+    assert gw_502 is not None
+    assert gw_502["transient_gateway_error"] is True
+    assert detect_portal_blocker(CLOUDFLARE_502_SNAPSHOT) is None
+
+    gw_504 = detect_transient_gateway_error(CLOUDFLARE_504_SNAPSHOT)
+    assert gw_504 is not None
+    assert gw_504["transient_gateway_error"] is True
+    assert detect_portal_blocker(CLOUDFLARE_504_SNAPSHOT) is None
+
+    # Real Turnstile human challenge is still detected as CAPTCHA (never treated as gateway error)
+    turnstile_snap = '@e1 checkbox "Verify you are human" [cf-turnstile]'
+    assert detect_transient_gateway_error(turnstile_snap) is None
+    blk = detect_portal_blocker(turnstile_snap)
+    assert blk is not None and blk["blocker_type"] == "CAPTCHA"
+
+    outbox = tmp_path / "h303_outbox"
+    profile_path = tmp_path / "h303_submit_profile.json"
+    state_path = tmp_path / "h303_autopilot_state.json"
+
+    b = _make_valid_bundle(
+        tmp_path / "src",
+        seed_domain="gateway-retry88.xyz",
+        submission_id="SUB-000502",
+        cluster_id="CL-GW-502",
+    )
+    enqueue_bundle(b, outbox_root=outbox, mode="v1")
+
+    rec_insp = _MockOrcaRecorder(snapshot_text=LIVE_UNLOCKED_RADIO_DUAL_UPLOAD_SNAPSHOT)
+    inspect_submit_form(
+        OrcaBrowserDriver(orca_bin="orca", runner=rec_insp),
+        "819b4074-ac49-4c85-88ae-810fa6d8d247",
+        profile_path=profile_path,
+    )
+
+    # 2. Persistent 502 Bad gateway: attempts one clean goto reload of portal_url, then returns transient_submit_error
+    cmds_502: list[list[str]] = []
+
+    def _runner_persistent_502(cmd: list[str]) -> tuple[int, str, str]:
+        cmds_502.append(list(cmd))
+        if cmd[1] == "snapshot":
+            return 0, CLOUDFLARE_502_SNAPSHOT, ""
+        if cmd[1] == "goto":
+            return 0, json.dumps({"ok": True}), ""
+        return 0, json.dumps({"ok": True}), ""
+
+    res_502 = submit_next(
+        "819b4074-ac49-4c85-88ae-810fa6d8d247",
+        outbox_root=outbox,
+        profile_path=profile_path,
+        state_path=state_path,
+        driver=OrcaBrowserDriver(orca_bin="orca", runner=_runner_persistent_502),
+        dry_run=False,
+        live_check_fn=lambda d: (True, f"LIVE_200:{d}"),
+    )
+    assert res_502["ok"] is False
+    assert res_502["status"] == "transient_submit_error"
+    assert res_502["retryable"] is True
+    assert res_502["status"] not in ("profile_mismatch", "human_action_required")
+    goto_cmds = [c for c in cmds_502 if c[1] == "goto"]
+    assert len(goto_cmds) == 1
+    assert DEFAULT_PORTAL_SUBMIT_URL in goto_cmds[0]
+    assert len(list_queue(outbox)["pending"]) == 1
+    assert len(list_queue(outbox)["failed"]) == 0
+
+    # 3. Clicking "Kirim submission lain" lands on 502, then goto times out -> safely returns transient_submit_error
+    cmds_click_502: list[list[str]] = []
+    snaps_click_502 = [
+        POST_SUBMIT_READY_FOR_ANOTHER_SNAPSHOT,
+        CLOUDFLARE_502_SNAPSHOT,
+    ]
+
+    def _runner_click_then_goto_timeout(cmd: list[str]) -> tuple[int, str, str]:
+        cmds_click_502.append(list(cmd))
+        if cmd[1] == "snapshot":
+            return 0, snaps_click_502.pop(0) if snaps_click_502 else CLOUDFLARE_502_SNAPSHOT, ""
+        if cmd[1] == "click":
+            return 0, json.dumps({"ok": True}), ""
+        if cmd[1] == "goto":
+            return 1, json.dumps({"code": "browser_timeout", "error": "The browser page did not finish loading"}), "timeout"
+        return 0, json.dumps({"ok": True}), ""
+
+    res_timeout = submit_next(
+        "819b4074-ac49-4c85-88ae-810fa6d8d247",
+        outbox_root=outbox,
+        profile_path=profile_path,
+        state_path=state_path,
+        driver=OrcaBrowserDriver(orca_bin="orca", runner=_runner_click_then_goto_timeout),
+        dry_run=False,
+        live_check_fn=lambda d: (True, f"LIVE_200:{d}"),
+    )
+    assert res_timeout["ok"] is False
+    assert res_timeout["status"] == "transient_submit_error"
+    assert res_timeout["retryable"] is True
+    assert any(c[1] == "click" and "@e950" in c for c in cmds_click_502)
+    assert any(c[1] == "goto" and DEFAULT_PORTAL_SUBMIT_URL in c for c in cmds_click_502)
+    assert len(list_queue(outbox)["pending"]) == 1
+
+
+def test_run_daemon_recovers_after_502_transient_error_and_submits(tmp_path: Path) -> None:
+    outbox = tmp_path / "h303_outbox"
+    profile_path = tmp_path / "h303_submit_profile.json"
+    state_path = tmp_path / "h303_autopilot_state.json"
+
+    b = _make_valid_bundle(
+        tmp_path / "src",
+        seed_domain="recover-daemon88.xyz",
+        submission_id="SUB-000504",
+        cluster_id="CL-GW-RECOVER",
+    )
+    enqueue_bundle(b, outbox_root=outbox, mode="v1")
+
+    rec_insp = _MockOrcaRecorder(snapshot_text=LIVE_UNLOCKED_RADIO_DUAL_UPLOAD_SNAPSHOT)
+    inspect_submit_form(
+        OrcaBrowserDriver(orca_bin="orca", runner=rec_insp),
+        "819b4074-ac49-4c85-88ae-810fa6d8d247",
+        profile_path=profile_path,
+    )
+
+    # Cycle 1: initial 502 -> reload goto -> still 502 -> transient_submit_error (daemon sleeps and continues!)
+    # Cycle 2: initial 502 -> reload goto -> portal recovered (unlocked dual-upload form) -> uploads & submits!
+    interactive_snaps = [
+        CLOUDFLARE_502_SNAPSHOT,  # cycle 1 initial
+        CLOUDFLARE_502_SNAPSHOT,  # cycle 1 after goto reload (still 502)
+        CLOUDFLARE_502_SNAPSHOT,  # cycle 2 initial
+        LIVE_UNLOCKED_RADIO_DUAL_UPLOAD_SNAPSHOT,  # cycle 2 after goto reload (recovered!)
+        PLAYBOOK_PREVIEW_NEW_SNAPSHOT,  # cycle 2 preview after uploads
+        PLAYBOOK_POST_SUBMIT_CONFIRMED_SNAPSHOT,  # cycle 2 post-submit confirmation
+    ]
+    cmds: list[list[str]] = []
+    sleeps: list[float] = []
+    fake_now = [1_798_000_000.0]
+
+    def _sleep(sec: float) -> None:
+        sleeps.append(sec)
+        fake_now[0] += sec
+
+    def _runner_recover(cmd: list[str]) -> tuple[int, str, str]:
+        cmds.append(list(cmd))
+        if cmd[1] == "snapshot":
+            if "--interactive" in cmd:
+                return 0, interactive_snaps.pop(0) if interactive_snaps else PLAYBOOK_POST_SUBMIT_CONFIRMED_SNAPSHOT, ""
+            return 0, PLAYBOOK_PREVIEW_NEW_SNAPSHOT, ""
+        if cmd[1] == "click":
+            return 0, json.dumps({"id": "rpc-click-rec", "ok": True, "result": {"clicked": True}}), ""
+        if cmd[1] == "screenshot":
+            return 0, "", ""
+        return 0, json.dumps({"ok": True}), ""
+
+    summary = run_daemon(
+        "819b4074-ac49-4c85-88ae-810fa6d8d247",
+        outbox_root=outbox,
+        profile_path=profile_path,
+        state_path=state_path,
+        driver=OrcaBrowserDriver(orca_bin="orca", runner=_runner_recover),
+        interval_sec=310,
+        poll_sec=20.0,
+        max_cycles=3,
+        clock_fn=lambda: fake_now[0],
+        sleep_fn=_sleep,
+        live_check_fn=lambda d: (True, f"LIVE_200:{d}"),
+    )
+
+    assert summary["ok"] is True
+    assert summary["submitted_v1"] == 1
+    assert summary["history"][0]["status"] == "transient_submit_error"
+    assert summary["history"][1]["status"] == "submitted"
+    assert summary["history"][2]["status"] == "queue_empty"
+    assert 20.0 in sleeps
+    goto_cmds = [c for c in cmds if c[1] == "goto"]
+    assert len(goto_cmds) == 2
+    assert len(list_queue(outbox)["pending"]) == 0
+    assert len(list_queue(outbox)["submitted"]) == 1
+
+    # Also verify run_daemon catches unexpected OrcaBrowserError navigation timeout without crashing
+    b2 = _make_valid_bundle(
+        tmp_path / "src2",
+        seed_domain="recover-exc88.xyz",
+        submission_id="SUB-000505",
+        cluster_id="CL-GW-EXC",
+    )
+    enqueue_bundle(b2, outbox_root=outbox, mode="v1")
+    fake_now[0] += 320.0
+
+    submitter = OrcaQueueSubmitter(
+        OrcaBrowserDriver(orca_bin="orca", runner=_MockOrcaRecorder(snapshot_text=SAMPLE_SUBMIT_SNAPSHOT)),
+        clock_fn=lambda: fake_now[0],
+        sleep_fn=_sleep,
+        live_check_fn=lambda d: (True, f"LIVE_200:{d}"),
+    )
+    orig_submit = submitter.submit_next
+    raised_once = [False]
+
+    def _flaky_submit(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        if not raised_once[0]:
+            raised_once[0] = True
+            raise OrcaBrowserError("The browser page did not finish loading", code="browser_timeout")
+        return orig_submit(*args, **kwargs)
+
+    submitter.submit_next = _flaky_submit  # type: ignore[method-assign]
+    summary2 = submitter.run_daemon(
+        "819b4074-ac49-4c85-88ae-810fa6d8d247",
+        outbox_root=outbox,
+        profile_path=profile_path,
+        state_path=state_path,
+        interval_sec=310,
+        poll_sec=15.0,
+        max_cycles=2,
+    )
+    assert summary2["ok"] is True
+    assert summary2["history"][0]["status"] == "transient_submit_error"
+    assert summary2["history"][0]["retryable"] is True
+    assert summary2["history"][1]["status"] == "submitted"
+    assert summary2["submitted_v1"] == 1
+
 
 
 
