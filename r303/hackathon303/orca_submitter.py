@@ -2431,20 +2431,64 @@ class OrcaQueueSubmitter:
         dual_upload_ui = ("claims_file" in live_refs or "dossier_pdf" in live_refs) and "seed_domain" not in live_refs
         pre_open_locked = bool(_PRE_OPEN_LOCK_RE.search(snapshot_text))
 
-        # Guard against disabled/locked portal form before the submission window opens
+        # Guard against disabled/locked portal form before the submission window opens.
+        # Once the competition window is open (no "Submit dibuka dalam" countdown), disabled upload/form
+        # inputs indicate an active 5-minute cooldown rather than pre-open form_locked.
         if dual_upload_ui:
             upload_keys = [fname for fname in ("claims_file", "dossier_pdf") if fname in live_refs]
             locked_fields = [fname for fname in upload_keys if live_refs.get(fname, {}).get("disabled")]
-            is_form_locked = pre_open_locked or (bool(upload_keys) and len(locked_fields) == len(upload_keys))
+            inputs_disabled = bool(upload_keys) and len(locked_fields) == len(upload_keys)
         else:
             locked_fields = [
                 fname
                 for fname in ("submit_button", "seed_domain")
                 if live_refs.get(fname, {}).get("disabled")
             ]
-            is_form_locked = pre_open_locked or bool(locked_fields)
+            inputs_disabled = bool(locked_fields)
 
-        if is_form_locked:
+        if inputs_disabled and not pre_open_locked:
+            full_snap = ""
+            if hasattr(self.driver, "snapshot_full"):
+                try:
+                    full_snap = self.driver.snapshot_full(page_id)
+                except Exception:
+                    full_snap = ""
+            if full_snap and _PRE_OPEN_LOCK_RE.search(full_snap):
+                pre_open_locked = True
+            else:
+                full_cd = detect_portal_cooldown(full_snap) if full_snap else None
+                parsed_rem = (
+                    float(full_cd["remaining_sec"])
+                    if (full_cd is not None and full_cd.get("remaining_sec") is not None)
+                    else None
+                )
+                rem_wait = parsed_rem or min(60.0, float(eff_cooldown))
+                reason = (
+                    full_cd["reason"]
+                    if full_cd is not None
+                    else (
+                        f"Portal form inputs are disabled without pre-open countdown ({', '.join(locked_fields)}); "
+                        f"treating as active cooldown and retrying in {rem_wait:.1f}s."
+                    )
+                )
+                return {
+                    "ok": False,
+                    "status": "cooldown_wait",
+                    "dry_run": dry_run,
+                    "mode": mode,
+                    "submission_id": sub_id,
+                    "seed_domain": seed_domain,
+                    "page_id": page_id,
+                    "remaining_sec": rem_wait,
+                    "cooldown_sec": eff_cooldown,
+                    "cooldown_source": "portal_disabled_inputs",
+                    "locked_fields": locked_fields,
+                    "portal_cooldown": full_cd,
+                    "reason": reason,
+                    "warnings": warnings,
+                }
+
+        if pre_open_locked:
             return {
                 "ok": False,
                 "status": "form_locked",
@@ -2731,6 +2775,29 @@ class OrcaQueueSubmitter:
                     except Exception:
                         full_preview_snap = ""
                     if full_preview_snap:
+                        full_cd = detect_portal_cooldown(full_preview_snap)
+                        if full_cd is not None:
+                            rem_portal = (
+                                float(full_cd["remaining_sec"])
+                                if full_cd.get("remaining_sec") is not None
+                                else min(60.0, float(eff_cooldown))
+                            )
+                            return {
+                                "ok": False,
+                                "status": "cooldown_wait",
+                                "dry_run": dry_run,
+                                "clicked_submit": False,
+                                "mode": mode,
+                                "submission_id": sub_id,
+                                "seed_domain": seed_domain,
+                                "page_id": page_id,
+                                "remaining_sec": rem_portal,
+                                "cooldown_sec": eff_cooldown,
+                                "cooldown_source": "portal_banner",
+                                "portal_cooldown": full_cd,
+                                "reason": full_cd["reason"],
+                                "warnings": warnings,
+                            }
                         ignored_warning = detect_preview_ignored_items(full_preview_snap)
 
                 if ignored_warning is not None:
@@ -3172,8 +3239,15 @@ class OrcaQueueSubmitter:
                     if max_cycles > 0 and cycles >= max_cycles:
                         stopped_reason = "max_cycles_reached"
                         break
-                    wait_s = min(float(res.get("remaining_sec") or poll_sec), float(interval_sec))
-                    self._sleep(max(0.1, wait_s))
+                    wait_s = max(0.1, min(float(res.get("remaining_sec") or poll_sec), float(interval_sec)))
+                    logger.info(
+                        "Cooldown wait on daemon cycle %d (source=%s): sleeping %.1fs (%s)",
+                        cycles,
+                        res.get("cooldown_source") or "cooldown",
+                        wait_s,
+                        res.get("reason") or "",
+                    )
+                    self._sleep(wait_s)
                 elif st == "transient_submit_error":
                     if max_cycles > 0 and cycles >= max_cycles:
                         stopped_reason = "max_cycles_reached"

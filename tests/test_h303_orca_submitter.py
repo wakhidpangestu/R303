@@ -2255,6 +2255,116 @@ def test_strict_post_submit_confirmation_timeout_keeps_pending_and_count_increme
     assert "hickoryridgegrill.com" in (st_final.data.get("orca_submitted_domains") or [])
 
 
+PLAYBOOK_DISABLED_INPUTS_NO_BANNER_SNAPSHOT = """
+page: 819b4074-ac49-4c85-88ae-810fa6d8d247
+Submit - https://imphnen.dev/hackaton-anti-judol/submit
+- button "Pilih claims.json" [disabled, ref=e9]
+- button "Pilih dossier PDF" [disabled, ref=e10]
+- button "Kirim submission" [disabled, ref=e11]
+"""
+
+PLAYBOOK_FULL_COOLDOWN_BANNER_SNAPSHOT = """
+page: 819b4074-ac49-4c85-88ae-810fa6d8d247
+Submit - https://imphnen.dev/hackaton-anti-judol/submit
+- StaticText "Submit berikutnya, baru atau update, bisa dikirim dalam 03:45. Pilih file dan tombol kirim dikunci sampai jeda selesai."
+- button "Pilih claims.json" [disabled, ref=e9]
+- button "Pilih dossier PDF" [disabled, ref=e10]
+- button "Kirim submission" [disabled, ref=e11]
+"""
+
+
+def test_disabled_upload_inputs_after_open_returns_cooldown_wait_while_pre_open_returns_form_locked(
+    tmp_path: Path,
+) -> None:
+    profile_path = tmp_path / "h303_submit_profile.json"
+    outbox = tmp_path / "h303_outbox"
+    state_path = tmp_path / "h303_autopilot_state.json"
+
+    b = _make_valid_bundle(
+        tmp_path / "src",
+        seed_domain="cooldown-disabled88.com",
+        submission_id="SUB-000099",
+        cluster_id="CL-CD-DISABLED-1",
+    )
+    enqueue_bundle(b, outbox_root=outbox, mode="v1")
+
+    rec_insp = _MockOrcaRecorder(snapshot_text=LIVE_UNLOCKED_RADIO_DUAL_UPLOAD_SNAPSHOT)
+    inspect_submit_form(
+        OrcaBrowserDriver(orca_bin="orca", runner=rec_insp),
+        "819b4074-ac49-4c85-88ae-810fa6d8d247",
+        profile_path=profile_path,
+    )
+
+    # 1. Explicit pre-open countdown ("Submit dibuka dalam") MUST STILL return form_locked.
+    rec_pre_open = _MockOrcaRecorder(snapshot_text=IMPHNEN_LOCKED_SNAPSHOT)
+    res_pre_open = submit_next(
+        "819b4074-ac49-4c85-88ae-810fa6d8d247",
+        outbox_root=outbox,
+        profile_path=profile_path,
+        state_path=state_path,
+        driver=OrcaBrowserDriver(orca_bin="orca", runner=rec_pre_open),
+        dry_run=False,
+        live_check_fn=lambda d: (True, f"LIVE_200:{d}"),
+    )
+    assert res_pre_open["ok"] is False
+    assert res_pre_open["status"] == "form_locked"
+
+    # 2. Disabled Pilih claims.json + Pilih dossier PDF WITHOUT "Submit dibuka dalam" when
+    #    snapshot_full reveals the yellow cooldown banner -> cooldown_wait with parsed 225s.
+    def _runner_full_banner(cmd: list[str]) -> tuple[int, str, str]:
+        if cmd[1] == "snapshot":
+            if "--interactive" in cmd:
+                return 0, PLAYBOOK_DISABLED_INPUTS_NO_BANNER_SNAPSHOT, ""
+            return 0, PLAYBOOK_FULL_COOLDOWN_BANNER_SNAPSHOT, ""
+        return 0, json.dumps({"ok": True}), ""
+
+    res_full_cd = submit_next(
+        "819b4074-ac49-4c85-88ae-810fa6d8d247",
+        outbox_root=outbox,
+        profile_path=profile_path,
+        state_path=state_path,
+        driver=OrcaBrowserDriver(orca_bin="orca", runner=_runner_full_banner),
+        dry_run=False,
+        live_check_fn=lambda d: (True, f"LIVE_200:{d}"),
+    )
+    assert res_full_cd["ok"] is False
+    assert res_full_cd["status"] == "cooldown_wait"
+    assert res_full_cd["cooldown_source"] == "portal_disabled_inputs"
+    assert res_full_cd["remaining_sec"] == 225.0
+
+    # 3. Disabled Pilih claims.json + Pilih dossier PDF WITHOUT "Submit dibuka dalam" AND without
+    #    any cooldown banner text -> cooldown_wait (60s fallback) so orca-daemon keeps looping!
+    def _runner_no_banner(cmd: list[str]) -> tuple[int, str, str]:
+        if cmd[1] == "snapshot":
+            return 0, PLAYBOOK_DISABLED_INPUTS_NO_BANNER_SNAPSHOT, ""
+        return 0, json.dumps({"ok": True}), ""
+
+    sleeps: list[float] = []
+    daemon_submitter = OrcaQueueSubmitter(
+        OrcaBrowserDriver(orca_bin="orca", runner=_runner_no_banner),
+        clock_fn=lambda: 1_800_000_000.0,
+        sleep_fn=lambda s: sleeps.append(s),
+        live_check_fn=lambda d: (True, f"LIVE_200:{d}"),
+    )
+    daemon_res = daemon_submitter.run_daemon(
+        "819b4074-ac49-4c85-88ae-810fa6d8d247",
+        outbox_root=outbox,
+        profile_path=profile_path,
+        state_path=state_path,
+        interval_sec=310,
+        max_cycles=2,
+        dry_run=False,
+    )
+    assert daemon_res["ok"] is True
+    assert daemon_res["stopped_reason"] == "max_cycles_reached"
+    assert daemon_res["cycles_run"] == 2
+    assert [h["status"] for h in daemon_res["history"]] == ["cooldown_wait", "cooldown_wait"]
+    assert all(h["cooldown_source"] == "portal_disabled_inputs" for h in daemon_res["history"])
+    assert all(h["remaining_sec"] == 60.0 for h in daemon_res["history"])
+    assert sleeps == [60.0]
+
+
+
 
 
 
