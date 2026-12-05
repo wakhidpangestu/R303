@@ -27,7 +27,14 @@ import dns.exception
 import dns.resolver
 import httpx
 
-from r303.hackathon303.dossier_builder import DossierBuildResult, build_dossier
+from r303.hackathon303.dossier_builder import (
+    DossierBuildResult,
+    build_dossier,
+    calculate_submission_score,
+    capture_evidence_screenshot,
+    prepare_evidence_image_from_file,
+    validate_submission,
+)
 from r303.hackathon303.evidence_collector import (
     BaselineSnapshot,
     EvidenceBundle,
@@ -728,6 +735,216 @@ def check_takedown_effect(
         block_reason=block_reason,
         recommended_act_claims=recommended,
     )
+
+
+def build_post_takedown_report(
+    bundle_dir: Path | str,
+    *,
+    v1_submitted: bool = False,
+    rail: str = "",
+    ref_id: str = "",
+    target: str = "",
+    ack_summary: str = "",
+    after_screenshot: Path | str | None = None,
+    after_http_status: int | None = None,
+    after_note: str = "",
+    capture_live_after: bool = False,
+    check_live_effect: bool = False,
+    effect_result: EffectCheckResult | None = None,
+    submission_id: str = "",
+    team: str = "",
+    contact: str = "",
+    headless: bool | None = None,
+    enqueue: bool = True,
+    force_enqueue: bool = False,
+    outbox_root: Path | str | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Build a post-takedown v2 update dossier with Before vs After verification, strictly gated by v1_submitted=True."""
+    bdir = Path(bundle_dir)
+    if not bdir.is_dir():
+        raise FileNotFoundError(f"Submission bundle directory not found: {bdir}")
+
+    tracker = AbuseTracker(bdir / "abuse_ledger.json")
+    if not v1_submitted:
+        raise ValueError(
+            "SUBMIT_V1_FIRST_VIOLATION: Post-takedown report and AFTER screenshot require v1_submitted=True. "
+            + SUBMIT_V1_FIRST_ADVISORY
+        )
+
+    ev_path = bdir / "evidence.json"
+    if not ev_path.is_file():
+        raise FileNotFoundError(f"evidence.json not found in {bdir}")
+    bundle = EvidenceBundle.from_dict(json.loads(ev_path.read_text(encoding="utf-8")))
+
+    claims_path = bdir / "claims.json"
+    old_claims_obj: dict[str, Any] = {}
+    if claims_path.is_file():
+        old_claims_obj = json.loads(claims_path.read_text(encoding="utf-8"))
+
+    # Preserve exact seed_domain and previous claims/score
+    locked_seed = str(old_claims_obj.get("seed_domain") or bundle.seed_domain).strip().lower()
+    if locked_seed and locked_seed != bundle.seed_domain:
+        raise ValueError(f"seed_domain mismatch between claims.json ({locked_seed}) and evidence.json ({bundle.seed_domain})")
+    existing_claim_entries = list(old_claims_obj.get("claims") or [])
+    existing_codes = [str(c.get("item_code") or "") for c in existing_claim_entries if isinstance(c, dict) and c.get("item_code")]
+    prev_score = calculate_submission_score(existing_claim_entries).capped_total if existing_claim_entries else 0
+
+    eff_sub_id = str(submission_id or old_claims_obj.get("submission_id") or tracker.data.get("submission_id") or "SUB-000001")
+    eff_team = str(team or old_claims_obj.get("team") or os.getenv("H303_TEAM_NAME", "Tim R303") or "Tim R303")
+    eff_contact = str(contact or old_claims_obj.get("contact") or os.getenv("H303_CONTACT_EMAIL", "ketua@example.com") or "ketua@example.com")
+
+    tracker.mark_v1_submitted(seed_domain=bundle.seed_domain, submission_id=eff_sub_id)
+
+    # Ensure BEFORE evidence metadata is populated from baseline / existing v1 screenshot
+    if not bundle.before_evidence:
+        first_shot = (bundle.screenshots or [{}])[0] if bundle.screenshots else {}
+        base = bundle.baseline
+        bundle.before_evidence = {
+            "url": str(first_shot.get("url") or bundle.final_url or f"https://{bundle.seed_domain}/"),
+            "label": str(first_shot.get("label") or "BEFORE | Live HTTP 200 OK Baseline"),
+            "raw_path": str(first_shot.get("raw_path") or ""),
+            "bannered_path": str(first_shot.get("bannered_path") or ""),
+            "http_status": base.http_status if base and base.http_status is not None else (bundle.http_status or 200),
+            "captured_at_wib": str(first_shot.get("captured_at_wib") or (base.captured_at_wib if base else bundle.captured_at_wib)),
+            "note": "Captured while target returned HTTP 200 OK prior to legal takedown (Submit-v1-First).",
+        }
+
+    # Record optional real abuse ticket / aduan ref_id (never fabricated)
+    if ref_id:
+        eff_rail = rail.strip() or "komdigi_trustpositif"
+        tracker.record_ticket(
+            rail=eff_rail,
+            target=target or eff_rail,
+            ref_id=ref_id,
+            confirmation_screenshot=str(after_screenshot or ""),
+        )
+        if ack_summary:
+            tracker.record_ack(ref_id, ack_summary)
+
+    # Passive post-takedown effect check if requested (never runs live network in dry_run)
+    eff_result = effect_result
+    if eff_result is None and check_live_effect and not dry_run:
+        baseline = bundle.baseline or BaselineSnapshot(domain=bundle.seed_domain, http_status=bundle.http_status, is_active=True)
+        eff_result = check_takedown_effect(baseline)
+        tracker.data.setdefault("effect_checks", []).append(eff_result.to_dict())
+        tracker.save()
+
+    # Attach or capture AFTER takedown screenshot
+    shot_dir = bdir / "screenshots"
+    target_url = bundle.final_url or f"https://{bundle.seed_domain}/"
+    after_status = after_http_status
+    if after_status is None and eff_result is not None:
+        after_status = eff_result.current_http_status
+
+    after_cap_dict: dict[str, Any] = {}
+    if after_screenshot is not None and str(after_screenshot).strip():
+        cap = prepare_evidence_image_from_file(
+            after_screenshot,
+            shot_dir,
+            filename_stem="after_takedown",
+            url=target_url,
+            http_status=after_status,
+            label="AFTER | Post-Takedown Verification",
+        )
+        after_cap_dict = cap.to_dict()
+    elif capture_live_after and not dry_run:
+        try:
+            cap = capture_evidence_screenshot(
+                target_url,
+                shot_dir,
+                filename_stem="after_takedown",
+                label="AFTER | Post-Takedown Verification",
+                headless=headless,
+            )
+            after_cap_dict = cap.to_dict()
+            if after_status is None:
+                after_status = cap.http_status
+        except Exception:
+            after_cap_dict = {}
+
+    bundle.after_evidence = {
+        "url": target_url,
+        "label": after_cap_dict.get("label") or "AFTER | Post-Takedown Verification",
+        "raw_path": after_cap_dict.get("raw_path") or "",
+        "bannered_path": after_cap_dict.get("bannered_path") or "",
+        "raw_sha256": after_cap_dict.get("raw_sha256") or "",
+        "http_status": after_status,
+        "dns_nxdomain": bool(eff_result.dns_nxdomain) if eff_result is not None else False,
+        "dns_a": list(eff_result.current_dns_a) if eff_result is not None else [],
+        "block_id_detected": bool(eff_result.block_id_detected) if eff_result is not None else False,
+        "block_reason": eff_result.block_reason if eff_result is not None else "",
+        "captured_at_wib": after_cap_dict.get("captured_at_wib") or now_wib_iso(),
+        "note": after_note or (
+            f"Post-takedown verification with {len(tracker.data.get('tickets') or [])} recorded legal abuse ticket(s)."
+        ),
+    }
+
+    # Rebuild dossier via Free Update (<= 5 cap), preserving exact seed_domain and all prior evidence
+    build_res = tracker.apply_free_update(
+        bundle,
+        bdir,
+        submission_id=eff_sub_id,
+        team=eff_team,
+        contact=eff_contact,
+        existing_claims=existing_codes,
+        effect_result=eff_result,
+    )
+    _atomic_write_text(ev_path, json.dumps(bundle.to_dict(), indent=2, ensure_ascii=False) + "\n")
+
+    val = validate_submission(Path(build_res.claims_path), Path(build_res.pdf_path))
+    new_score = build_res.score.capped_total
+    new_codes = {str(c.get("item_code") or "") for c in (build_res.claims_payload.get("claims") or [])}
+    old_codes_set = set(existing_codes)
+    added_act_claims = sorted(c for c in (new_codes - old_codes_set) if c.startswith("ACT_"))
+    score_improved = new_score > prev_score
+
+    enqueued_entry: dict[str, Any] | None = None
+    enqueue_reason = ""
+    if enqueue:
+        if not val.valid:
+            enqueue_reason = f"VALIDATION_FAILED:{len(val.errors)}"
+        elif not score_improved and not added_act_claims and not force_enqueue:
+            enqueue_reason = f"NO_SCORE_IMPROVEMENT:{prev_score}->{new_score}"
+        else:
+            from r303.hackathon303.orca_submitter import DEFAULT_OUTBOX_ROOT, OutboxError, enqueue_bundle
+
+            resolved_outbox = Path(outbox_root) if outbox_root is not None else DEFAULT_OUTBOX_ROOT
+            try:
+                enqueued_entry = enqueue_bundle(
+                    bdir,
+                    outbox_root=resolved_outbox,
+                    mode="update",
+                    require_valid=True,
+                    cluster_id=bundle.cluster_id,
+                )
+                enqueue_reason = "ENQUEUED_UPDATE"
+            except OutboxError as exc:
+                enqueue_reason = f"OUTBOX_REJECTED:{exc}"
+    else:
+        enqueue_reason = "ENQUEUE_DISABLED"
+
+    return {
+        "seed_domain": bundle.seed_domain,
+        "submission_id": eff_sub_id,
+        "v1_submitted": True,
+        "free_updates_used": int(tracker.data.get("free_updates_used") or 0),
+        "max_free_updates": MAX_FREE_UPDATES,
+        "previous_score_capped": prev_score,
+        "new_score_capped": new_score,
+        "score_improved": score_improved,
+        "added_act_claims": added_act_claims,
+        "pdf_path": build_res.pdf_path,
+        "claims_path": build_res.claims_path,
+        "total_pages": build_res.total_pages,
+        "valid": val.valid,
+        "validation_errors": val.errors,
+        "enqueued": enqueued_entry is not None,
+        "enqueue_reason": enqueue_reason,
+        "outbox_entry": enqueued_entry,
+        "before_evidence": bundle.before_evidence,
+        "after_evidence": bundle.after_evidence,
+    }
 
 
 def _atomic_write_text(target: Path, content: str) -> None:

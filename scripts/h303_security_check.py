@@ -758,6 +758,31 @@ def run_security_check(
         env_checks, env_viols, env_warns = check_env_and_git_hygiene(root, staged_only=staged and not repo)
         violations.extend(env_viols)
         warnings.extend(env_warns)
+        # Non-blocking OpSec egress proxy & metadata scrubbing advisory
+        try:
+            from r303.config import is_metadata_scrubbing_enabled, mask_proxy_url, settings as r303_settings
+
+            raw_http = os.getenv("H303_HTTP_PROXY", "").strip() or r303_settings.h303_http_proxy
+            raw_pw = os.getenv("H303_PLAYWRIGHT_PROXY", "").strip() or r303_settings.h303_playwright_proxy or raw_http
+            scrub_on = is_metadata_scrubbing_enabled()
+            env_checks["opsec_proxy"] = {
+                "http_proxy_set": bool(raw_http),
+                "http_proxy_masked": mask_proxy_url(raw_http) if raw_http else "",
+                "playwright_proxy_set": bool(raw_pw),
+                "playwright_proxy_masked": mask_proxy_url(raw_pw) if raw_pw else "",
+                "scrub_metadata": scrub_on,
+            }
+            if not raw_http and not raw_pw:
+                warnings.append(
+                    "OpSec Egress Advisory (non-blocking): H303_HTTP_PROXY and H303_PLAYWRIGHT_PROXY are unset. "
+                    "Enable system VPN or Cloudflare WARP before live capture to protect your egress IP."
+                )
+            if not scrub_on:
+                warnings.append(
+                    "OpSec Metadata Advisory (non-blocking): H303_SCRUB_METADATA is false; enable it to strip local OS paths and PDF Author/Creator."
+                )
+        except Exception:
+            pass
 
     if staged:
         cnt, gl_used, s_viols, s_warns = scan_staged_files(root, gitleaks_bin=gitleaks_path)

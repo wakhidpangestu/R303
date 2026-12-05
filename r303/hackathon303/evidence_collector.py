@@ -34,7 +34,7 @@ import httpx
 import mmh3
 from bs4 import BeautifulSoup
 
-from r303.config import settings
+from r303.config import resolve_h303_http_proxy, settings
 from r303.lexicon import (
     detect_block_or_parked,
     explain_page_signals,
@@ -336,6 +336,8 @@ class EvidenceBundle:
 
     # Screenshots (raw + bannered paths)
     screenshots: list[dict[str, Any]] = field(default_factory=list)
+    before_evidence: dict[str, Any] = field(default_factory=dict)
+    after_evidence: dict[str, Any] = field(default_factory=dict)
 
     # Baseline & Abuse Actions
     baseline: BaselineSnapshot | None = None
@@ -344,7 +346,7 @@ class EvidenceBundle:
         default_factory=lambda: ["r303-passive", "httpx", "dnspython", "crt.sh", "urlscan.io"]
     )
     ai_used: list[str] = field(
-        default_factory=lambda: ["deepseek/deepseek-v4.1-flash:uncensored via api.netra.sh"]
+        default_factory=lambda: ["deepseek/deepseek-v4.1-flash:uncensored via Netra (api.netraruntime.com)"]
     )
     ai_summary_notes: str = ""
     suggested_claims: list[str] = field(default_factory=list)
@@ -363,14 +365,18 @@ class EvidenceBundle:
         return cls(baseline=baseline, **filtered)
 
 
-def _create_passive_client(timeout: float = 12.0) -> httpx.Client:
-    """Create a strict read-only httpx.Client with verify=True and follow_redirects=False."""
-    return httpx.Client(
-        timeout=timeout,
-        verify=True,
-        follow_redirects=False,
-        headers=_BROWSER_HEADERS,
-    )
+def _create_passive_client(timeout: float = 12.0, *, proxy: str | None = None) -> httpx.Client:
+    """Create a strict read-only httpx.Client with verify=True, follow_redirects=False, and optional OpSec proxy."""
+    resolved_proxy = resolve_h303_http_proxy(proxy)
+    kwargs: dict[str, Any] = {
+        "timeout": timeout,
+        "verify": True,
+        "follow_redirects": False,
+        "headers": _BROWSER_HEADERS,
+    }
+    if resolved_proxy:
+        kwargs["proxy"] = resolved_proxy
+    return httpx.Client(**kwargs)
 
 
 def _fetch_robots_txt(client: httpx.Client, seed_domain: str) -> tuple[RobotFileParser, bool, list[str], list[str]]:

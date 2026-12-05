@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -267,6 +269,200 @@ def mask_secret(val: str) -> str:
     return f"{s[:3]}****{s[-4:]}"
 
 
+def _parse_bool_env(env_key: str, default: bool) -> bool:
+    raw = os.getenv(env_key, "").strip().lower()
+    if not raw:
+        return default
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+DEFAULT_NETRA_BASE_URL = "https://api.netraruntime.com/v1"
+ALLOWED_NETRA_HOSTS: frozenset[str] = frozenset({
+    "api.netraruntime.com",
+    "api.netra.sh",
+})
+DEFAULT_NETRA_MODEL = "deepseek/deepseek-v4.1-flash:uncensored"
+DEFAULT_H303_SCOPE = "judol"
+DEFAULT_H303_PORTAL_SUBMIT_URL = "https://imphnen.dev/hackaton-anti-judol/submit"
+
+ALLOWED_PROXY_SCHEMES: frozenset[str] = frozenset({
+    "http",
+    "https",
+    "socks5",
+    "socks5h",
+})
+
+_LOCAL_PATH_WIN_RE = re.compile(r"[A-Za-z]:\\Users\\[^\\\s\"'<>|,;]+(?:\\[^\s\"'<>|,;]*)?", re.IGNORECASE)
+_LOCAL_PATH_POSIX_RE = re.compile(r"/(?:Users|home)/[^/\s\"'<>|,;]+(?:/[^\s\"'<>|,;]*)?")
+
+
+def is_valid_proxy_url(url: str) -> bool:
+    """Validate optional outbound proxy URL scheme and host (http/https/socks5/socks5h)."""
+    raw = (url or "").strip()
+    if not raw:
+        return False
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return False
+    if parts.scheme.lower() not in ALLOWED_PROXY_SCHEMES:
+        return False
+    return bool(parts.hostname)
+
+
+def mask_proxy_url(url: str) -> str:
+    """Mask any proxy credentials so secrets never appear in logs or preflight output."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parts = urlsplit(raw)
+        if not parts.scheme or not parts.hostname:
+            return "[INVALID_PROXY]"
+        host_port = f"{parts.hostname}:{parts.port}" if parts.port else parts.hostname
+        if parts.username or parts.password:
+            return f"{parts.scheme}://****:****@{host_port}"
+        return f"{parts.scheme}://{host_port}"
+    except ValueError:
+        return "[INVALID_PROXY]"
+
+
+def resolve_h303_http_proxy(explicit_proxy: str | None = None) -> str | None:
+    """Resolve validated outbound HTTP/HTTPS/SOCKS5 proxy URL for passive HTTP probes."""
+    raw = (
+        explicit_proxy
+        if explicit_proxy is not None
+        else (os.getenv("H303_HTTP_PROXY", "").strip() or getattr(settings, "h303_http_proxy", ""))
+    )
+    clean = str(raw or "").strip()
+    if not clean:
+        return None
+    if not is_valid_proxy_url(clean):
+        raise ValueError(
+            f"Invalid H303_HTTP_PROXY {mask_proxy_url(clean)!r}: expected http://, https://, socks5://, or socks5h:// URL"
+        )
+    return clean
+
+
+def resolve_h303_playwright_proxy(explicit_proxy: str | None = None) -> dict[str, str] | None:
+    """Resolve Playwright Chromium proxy dict from H303_PLAYWRIGHT_PROXY (falling back to H303_HTTP_PROXY)."""
+    raw = explicit_proxy
+    if raw is None:
+        raw = (
+            os.getenv("H303_PLAYWRIGHT_PROXY", "").strip()
+            or getattr(settings, "h303_playwright_proxy", "")
+            or os.getenv("H303_HTTP_PROXY", "").strip()
+            or getattr(settings, "h303_http_proxy", "")
+        )
+    clean = str(raw or "").strip()
+    if not clean:
+        return None
+    if not is_valid_proxy_url(clean):
+        raise ValueError(
+            f"Invalid H303_PLAYWRIGHT_PROXY {mask_proxy_url(clean)!r}: expected http://, https://, socks5://, or socks5h:// URL"
+        )
+    parts = urlsplit(clean)
+    scheme = parts.scheme.lower()
+    if scheme == "socks5h":
+        scheme = "socks5"
+    host_port = f"{parts.hostname}:{parts.port}" if parts.port else str(parts.hostname)
+    cfg: dict[str, str] = {"server": f"{scheme}://{host_port}"}
+    if parts.username:
+        cfg["username"] = parts.username
+    if parts.password:
+        cfg["password"] = parts.password
+    return cfg
+
+
+def is_metadata_scrubbing_enabled() -> bool:
+    """Return True when H303_SCRUB_METADATA is enabled (default True)."""
+    return _parse_bool_env("H303_SCRUB_METADATA", getattr(settings, "h303_scrub_metadata", True))
+
+
+def scrub_local_paths(text: str, *, force: bool = False) -> str:
+    """Strip local OS user filesystem paths and OS username/hostname leaks from outbound reports."""
+    raw = str(text if text is not None else "")
+    if not raw:
+        return ""
+    if not force and not is_metadata_scrubbing_enabled():
+        return raw
+    cleaned = _LOCAL_PATH_WIN_RE.sub("[REDACTED_LOCAL_PATH]", raw)
+    cleaned = _LOCAL_PATH_POSIX_RE.sub("[REDACTED_LOCAL_PATH]", cleaned)
+    # Also redact explicit OS user home path if non-standard drive/location
+    try:
+        home_str = str(Path.home())
+        if home_str and len(home_str) >= 6:
+            cleaned = re.sub(re.escape(home_str), "[REDACTED_LOCAL_PATH]", cleaned, flags=re.IGNORECASE)
+            cleaned = re.sub(
+                re.escape(home_str.replace("\\", "/")),
+                "[REDACTED_LOCAL_PATH]",
+                cleaned,
+                flags=re.IGNORECASE,
+            )
+    except Exception:
+        pass
+    try:
+        os_user = (os.getenv("USERNAME") or os.getenv("USER") or "").strip()
+        if os_user and len(os_user) >= 4:
+            cleaned = re.sub(rf"\\{re.escape(os_user)}(?:\\|$)", r"\\[REDACTED_USER]\\", cleaned, flags=re.IGNORECASE)
+            cleaned = re.sub(rf"/{re.escape(os_user)}(?:/|$)", "/[REDACTED_USER]/", cleaned, flags=re.IGNORECASE)
+    except Exception:
+        pass
+    try:
+        hostname = socket.gethostname().strip()
+        if hostname and len(hostname) >= 6 and hostname.lower() not in ("localhost", "desktop", "windows"):
+            cleaned = re.sub(rf"\b{re.escape(hostname)}\b", "[REDACTED_HOST]", cleaned, flags=re.IGNORECASE)
+    except Exception:
+        pass
+    return cleaned
+
+
+def is_allowed_netra_base_url(url: str) -> bool:
+    """Allow only HTTPS endpoints on official Netra hosts (api.netraruntime.com, api.netra.sh)."""
+    raw = (url or "").strip()
+    if not raw:
+        return False
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return False
+    if parts.scheme.lower() != "https":
+        return False
+    if parts.username is not None or parts.password is not None:
+        return False
+    if parts.port not in (None, 443):
+        return False
+    host = (parts.hostname or "").strip().lower().rstrip(".")
+    return host in ALLOWED_NETRA_HOSTS
+
+
+def normalize_netra_base_url(url: str) -> str:
+    """Normalize allowlisted Netra base URLs (bare host -> https://<host>/v1); raise on disallowed hosts."""
+    raw = (url or "").strip().rstrip("/")
+    if not is_allowed_netra_base_url(raw):
+        allowed_list = ", ".join(sorted(ALLOWED_NETRA_HOSTS))
+        raise ValueError(
+            f"Disallowed NETRA_BASE_URL {url!r}: must use HTTPS on an official Netra host ({allowed_list})"
+        )
+    parts = urlsplit(raw)
+    host = (parts.hostname or "").strip().lower().rstrip(".")
+    if not parts.path or parts.path == "/":
+        return f"https://{host}/v1"
+    return raw
+
+
+def _resolve_netra_base_url() -> str:
+    raw = os.getenv("NETRA_BASE_URL", DEFAULT_NETRA_BASE_URL).strip() or DEFAULT_NETRA_BASE_URL
+    try:
+        return normalize_netra_base_url(raw)
+    except ValueError:
+        return DEFAULT_NETRA_BASE_URL
+
+
 @dataclass(slots=True)
 class Settings:
     project_root: Path = PROJECT_ROOT
@@ -286,10 +482,27 @@ class Settings:
     deepseek_model: str = field(default_factory=lambda: os.getenv("DEEPSEEK_MODEL", "deepseek-chat").strip() or "deepseek-chat")
     urlscan_api_key: str = field(default_factory=lambda: os.getenv("URLSCAN_API_KEY", "").strip())
     netra_api_key: str = field(default_factory=lambda: os.getenv("NETRA_API_KEY", "").strip())
+    netra_base_url: str = field(default_factory=_resolve_netra_base_url)
+    netra_model: str = field(
+        default_factory=lambda: os.getenv("NETRA_MODEL", DEFAULT_NETRA_MODEL).strip() or DEFAULT_NETRA_MODEL
+    )
     h303_team_name: str = field(default_factory=lambda: os.getenv("H303_TEAM_NAME", "Tim R303").strip() or "Tim R303")
     h303_contact_email: str = field(
         default_factory=lambda: os.getenv("H303_CONTACT_EMAIL", "ketua@example.com").strip() or "ketua@example.com"
     )
+    h303_scope: str = field(
+        default_factory=lambda: os.getenv("H303_SCOPE", DEFAULT_H303_SCOPE).strip() or DEFAULT_H303_SCOPE
+    )
+    h303_portal_submit_url: str = field(
+        default_factory=lambda: os.getenv("H303_PORTAL_SUBMIT_URL", DEFAULT_H303_PORTAL_SUBMIT_URL).strip()
+        or DEFAULT_H303_PORTAL_SUBMIT_URL
+    )
+    h303_orca_page_id: str = field(default_factory=lambda: os.getenv("H303_ORCA_PAGE_ID", "").strip())
+    h303_headless: bool = field(default_factory=lambda: _parse_bool_env("H303_HEADLESS", True))
+    h303_http_proxy: str = field(default_factory=lambda: os.getenv("H303_HTTP_PROXY", "").strip())
+    h303_playwright_proxy: str = field(default_factory=lambda: os.getenv("H303_PLAYWRIGHT_PROXY", "").strip())
+    h303_scrub_metadata: bool = field(default_factory=lambda: _parse_bool_env("H303_SCRUB_METADATA", True))
+    h303_exclude_admin_traps: bool = field(default_factory=lambda: _parse_bool_env("H303_EXCLUDE_ADMIN_TRAPS", True))
     certstream_ws_url: str = field(
         default_factory=lambda: os.getenv("CERTSTREAM_WS_URL", "ws://127.0.0.1:8080/full-stream").strip()
         or "ws://127.0.0.1:8080/full-stream"
@@ -350,8 +563,21 @@ class Settings:
         self.deepseek_model = os.getenv("DEEPSEEK_MODEL", "deepseek-chat").strip() or "deepseek-chat"
         self.urlscan_api_key = os.getenv("URLSCAN_API_KEY", "").strip()
         self.netra_api_key = os.getenv("NETRA_API_KEY", "").strip()
+        self.netra_base_url = _resolve_netra_base_url()
+        self.netra_model = os.getenv("NETRA_MODEL", DEFAULT_NETRA_MODEL).strip() or DEFAULT_NETRA_MODEL
         self.h303_team_name = os.getenv("H303_TEAM_NAME", "Tim R303").strip() or "Tim R303"
         self.h303_contact_email = os.getenv("H303_CONTACT_EMAIL", "ketua@example.com").strip() or "ketua@example.com"
+        self.h303_scope = os.getenv("H303_SCOPE", DEFAULT_H303_SCOPE).strip() or DEFAULT_H303_SCOPE
+        self.h303_portal_submit_url = (
+            os.getenv("H303_PORTAL_SUBMIT_URL", DEFAULT_H303_PORTAL_SUBMIT_URL).strip()
+            or DEFAULT_H303_PORTAL_SUBMIT_URL
+        )
+        self.h303_orca_page_id = os.getenv("H303_ORCA_PAGE_ID", "").strip()
+        self.h303_headless = _parse_bool_env("H303_HEADLESS", True)
+        self.h303_http_proxy = os.getenv("H303_HTTP_PROXY", "").strip()
+        self.h303_playwright_proxy = os.getenv("H303_PLAYWRIGHT_PROXY", "").strip()
+        self.h303_scrub_metadata = _parse_bool_env("H303_SCRUB_METADATA", True)
+        self.h303_exclude_admin_traps = _parse_bool_env("H303_EXCLUDE_ADMIN_TRAPS", True)
 
     def get_public_view(self) -> dict[str, Any]:
         return {
@@ -366,8 +592,18 @@ class Settings:
             "urlscan_configured": bool(self.urlscan_api_key),
             "netra_api_key_masked": mask_secret(self.netra_api_key),
             "netra_configured": bool(self.netra_api_key),
+            "netra_base_url": self.netra_base_url,
+            "netra_model": self.netra_model,
             "h303_team_name": self.h303_team_name,
             "h303_contact_email": self.h303_contact_email,
+            "h303_scope": self.h303_scope,
+            "h303_portal_submit_url": self.h303_portal_submit_url,
+            "h303_orca_page_id": self.h303_orca_page_id,
+            "h303_headless": self.h303_headless,
+            "h303_http_proxy_masked": mask_proxy_url(self.h303_http_proxy),
+            "h303_playwright_proxy_masked": mask_proxy_url(self.h303_playwright_proxy or self.h303_http_proxy),
+            "h303_scrub_metadata": self.h303_scrub_metadata,
+            "h303_exclude_admin_traps": self.h303_exclude_admin_traps,
             "has_ai": self.has_ai,
             "active_verifier_mode": (
                 "Cloud LLM + Local Deep DOM Forensic Engine"
@@ -387,8 +623,18 @@ class Settings:
             "GEMINI_MODEL",
             "URLSCAN_API_KEY",
             "NETRA_API_KEY",
+            "NETRA_BASE_URL",
+            "NETRA_MODEL",
             "H303_TEAM_NAME",
             "H303_CONTACT_EMAIL",
+            "H303_SCOPE",
+            "H303_PORTAL_SUBMIT_URL",
+            "H303_ORCA_PAGE_ID",
+            "H303_HEADLESS",
+            "H303_HTTP_PROXY",
+            "H303_PLAYWRIGHT_PROXY",
+            "H303_SCRUB_METADATA",
+            "H303_EXCLUDE_ADMIN_TRAPS",
         }
         env_file = self.project_root / ".env"
         raw_current = dotenv_values(env_file) if env_file.is_file() else {}
@@ -411,6 +657,8 @@ class Settings:
                     raise ValueError(
                         f"Disallowed DEEPSEEK_BASE_URL {clean_v!r}: must use HTTPS on an allowlisted host ({allowed_list})"
                     )
+            if k == "NETRA_BASE_URL" and clean_v:
+                clean_v = normalize_netra_base_url(clean_v)
             current[k] = clean_v
             os.environ[k] = clean_v
 

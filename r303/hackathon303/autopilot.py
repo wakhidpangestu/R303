@@ -28,13 +28,34 @@ from typing import Any, Callable
 
 from PIL import Image
 
-from r303.config import mask_secret, resolve_binary, run_bounded_subprocess, settings
+from r303.config import (
+    DEFAULT_NETRA_BASE_URL,
+    is_metadata_scrubbing_enabled,
+    mask_proxy_url,
+    mask_secret,
+    normalize_netra_base_url,
+    resolve_binary,
+    run_bounded_subprocess,
+    settings,
+)
 from r303.hackathon303.abuse_kit import (
     MAX_FREE_UPDATES,
     SUBMIT_V1_FIRST_ADVISORY,
     AbuseTracker,
+    build_post_takedown_report,
     check_takedown_effect,
     generate_abuse_kit,
+)
+from r303.hackathon303.admin_trap_guard import (
+    DEFAULT_PRIORITY_TARGETS_PATH,
+    DEFAULT_TRAP_BLOCKLIST_PATH,
+    check_cluster_for_admin_traps,
+    load_admin_trap_blocklist,
+)
+from r303.hackathon303.deepseek_skills import (
+    DEEPSEEK_SKILL_RPM_CAP,
+    DeepSeekSkillRouter,
+    audit_three_zero_score_traps,
 )
 from r303.hackathon303.dossier_builder import (
     build_dossier,
@@ -161,6 +182,14 @@ class PreflightReport:
     optional_tools: dict[str, dict[str, Any]] = field(default_factory=dict)
     optional_tools_found: int = 0
     optional_tools_total: int = len(OPTIONAL_PASSIVE_TOOLS)
+    netra_base_url: str = DEFAULT_NETRA_BASE_URL
+    http_proxy_configured: bool = False
+    http_proxy_masked: str = ""
+    playwright_proxy_configured: bool = False
+    playwright_proxy_masked: str = ""
+    metadata_scrubbing_enabled: bool = True
+    exclude_admin_traps_enabled: bool = True
+    opsec_advisories: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -204,6 +233,13 @@ def run_preflight_checks(
     netra_key = os.getenv("NETRA_API_KEY", "").strip() or settings.netra_api_key
     netra_set = bool(netra_key)
     netra_masked = mask_secret(netra_key) if netra_set else ""
+    raw_netra_base = os.getenv("NETRA_BASE_URL", "").strip() or settings.netra_base_url
+    netra_base_err = ""
+    try:
+        resolved_netra_base = normalize_netra_base_url(raw_netra_base)
+    except ValueError as exc:
+        resolved_netra_base = raw_netra_base
+        netra_base_err = str(exc)
 
     team_name = os.getenv("H303_TEAM_NAME", "").strip() or settings.h303_team_name
     contact_email = os.getenv("H303_CONTACT_EMAIL", "").strip() or settings.h303_contact_email
@@ -237,6 +273,8 @@ def run_preflight_checks(
     if not tp_exists:
         warnings.append(f"TrustPositif cache not found at {tp_path} (run r303 sync-trustpositif)")
 
+    if netra_base_err:
+        blockers.append(netra_base_err)
     if not netra_set:
         warnings.append(
             "NETRA_API_KEY is unset in environment/.env (mandatory for live DeepSeek Uncensored competition calls; dry-run fallback active)"
@@ -251,6 +289,29 @@ def run_preflight_checks(
     missing_go = [b for b, p in go_map.items() if not p]
     if missing_go:
         warnings.append(f"Missing Go binaries in {settings.go_bin_dir}: {', '.join(missing_go)}")
+
+    # Non-blocking OpSec egress & metadata privacy advisory
+    raw_http_proxy = os.getenv("H303_HTTP_PROXY", "").strip() or settings.h303_http_proxy
+    raw_pw_proxy = os.getenv("H303_PLAYWRIGHT_PROXY", "").strip() or settings.h303_playwright_proxy or raw_http_proxy
+    http_proxy_masked = mask_proxy_url(raw_http_proxy) if raw_http_proxy else ""
+    pw_proxy_masked = mask_proxy_url(raw_pw_proxy) if raw_pw_proxy else ""
+    scrub_enabled = is_metadata_scrubbing_enabled()
+    exclude_traps = str(os.getenv("H303_EXCLUDE_ADMIN_TRAPS", str(settings.h303_exclude_admin_traps))).strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+    opsec_advisories: list[str] = []
+    if not raw_http_proxy and not raw_pw_proxy:
+        opsec_advisories.append(
+            "OpSec Egress Advisory: H303_HTTP_PROXY and H303_PLAYWRIGHT_PROXY are unset. "
+            "Ensure system VPN or Cloudflare WARP is active before live capture so your home IP is not exposed."
+        )
+    if not scrub_enabled:
+        opsec_advisories.append(
+            "OpSec Metadata Advisory: H303_SCRUB_METADATA is false; set H303_SCRUB_METADATA=true to scrub OS paths and PDF Author/Creator."
+        )
 
     if blockers:
         status = "NO_GO"
@@ -283,6 +344,14 @@ def run_preflight_checks(
         optional_tools=opt_map,
         optional_tools_found=opt_found,
         optional_tools_total=len(OPTIONAL_PASSIVE_TOOLS),
+        netra_base_url=resolved_netra_base,
+        http_proxy_configured=bool(raw_http_proxy),
+        http_proxy_masked=http_proxy_masked,
+        playwright_proxy_configured=bool(raw_pw_proxy),
+        playwright_proxy_masked=pw_proxy_masked,
+        metadata_scrubbing_enabled=scrub_enabled,
+        exclude_admin_traps_enabled=exclude_traps,
+        opsec_advisories=opsec_advisories,
     )
 
 
@@ -482,10 +551,12 @@ def _build_dry_run_bundle(
     ts = now_wib_iso()
     shot_dir = out_dir / "screenshots"
     shot_dir.mkdir(parents=True, exist_ok=True)
+    before_png = shot_dir / "before_live.png"
     shot_path = shot_dir / "screenshot_01.jpg"
+    Image.new("RGB", (1280, 720), color=(15, 23, 42)).save(before_png, format="PNG")
     Image.new("RGB", (1280, 720), color=(15, 23, 42)).save(shot_path, format="JPEG", quality=80)
 
-    members = [m for m in (cluster.get("cluster_claim") or []) if m != seed]
+    members = [m for m in (cluster.get("cluster_claim") or cluster.get("cluster_members_sample") or []) if m != seed]
     sig_classes = list(cluster.get("strong_signal_classes") or ["content_tracker", "certificate"])
     claims = ["EVID_BASIC", "EVID_ACTIVE", "EVID_KEYWORD", "EVID_FINGERPRINT"]
     for code in cluster.get("eligible_klaster_items") or []:
@@ -520,8 +591,8 @@ def _build_dry_run_bundle(
         screenshots=[
             {
                 "url": f"https://{seed}/",
-                "label": "Screenshot 01 | Halaman Utama (Dry-Run)",
-                "raw_path": str(shot_path),
+                "label": "BEFORE | Screenshot 01 | Halaman Utama (Dry-Run)",
+                "raw_path": str(before_png),
                 "bannered_path": str(shot_path),
                 "raw_sha256": "0" * 64,
                 "http_status": 200,
@@ -530,6 +601,16 @@ def _build_dry_run_bundle(
                 "height": 720,
             }
         ],
+        before_evidence={
+            "url": f"https://{seed}/",
+            "label": "BEFORE | Live HTTP 200 OK Baseline (Dry-Run)",
+            "raw_path": str(before_png),
+            "bannered_path": str(shot_path),
+            "raw_sha256": "0" * 64,
+            "http_status": 200,
+            "captured_at_wib": ts,
+            "note": "Dry-run BEFORE baseline captured at HTTP 200 OK prior to takedown.",
+        },
         baseline=BaselineSnapshot(
             domain=seed,
             dns_a=["93.184.216.34"],
@@ -551,9 +632,10 @@ def _capture_screenshot_with_fallback(
     *,
     stem: str,
     label: str,
+    headless: bool | None = None,
 ) -> dict[str, Any] | None:
     try:
-        cap = capture_evidence_screenshot(url, shot_dir, filename_stem=stem, label=label)
+        cap = capture_evidence_screenshot(url, shot_dir, filename_stem=stem, label=label, headless=headless)
         return cap.to_dict()
     except Exception as exc:
         logger.debug("Playwright screenshot failed for %s (%s); checking gowitness", url, exc)
@@ -600,11 +682,15 @@ def run_lock_first(
     team: str | None = None,
     contact: str | None = None,
     screenshots: bool = True,
+    headless: bool | None = None,
     dry_run: bool = False,
     wait_cooldown: bool = True,
     mark_v1_submitted: bool = False,
     enqueue: bool = True,
     outbox_root: Path | str | None = None,
+    exclude_admin_traps: bool | None = None,
+    trap_blocklist_path: Path | str | None = None,
+    rpm_limit: float = DEEPSEEK_SKILL_RPM_CAP,
     clock_fn: Callable[[], float] | None = None,
     sleep_fn: Callable[[float], None] | None = None,
 ) -> dict[str, Any]:
@@ -639,16 +725,28 @@ def run_lock_first(
     team_val = (team or "").strip() or os.getenv("H303_TEAM_NAME", "").strip() or settings.h303_team_name
     contact_val = (contact or "").strip() or os.getenv("H303_CONTACT_EMAIL", "").strip() or settings.h303_contact_email
     netra_key = os.getenv("NETRA_API_KEY", "").strip() or settings.netra_api_key
+    eff_exclude_traps = settings.h303_exclude_admin_traps if exclude_admin_traps is None else bool(exclude_admin_traps)
+    trap_blocklist = load_admin_trap_blocklist(trap_blocklist_path) if eff_exclude_traps else None
 
-    eligible_clusters = [
-        cl
-        for cl in (manifest.get("clusters") or [])
-        if cl.get("submission_eligible") and cl.get("seed_domain")
-    ]
+    eligible_clusters: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    for cl in manifest.get("clusters") or []:
+        if not (cl.get("submission_eligible", True) and cl.get("seed_domain")):
+            continue
+        if eff_exclude_traps and trap_blocklist is not None:
+            trap_check = check_cluster_for_admin_traps(cl, blocklist=trap_blocklist)
+            if trap_check["is_trap"]:
+                brands_str = ",".join(trap_check["matched_brands"] or ["BLOCKLISTED"])
+                skipped.append({
+                    "cluster_id": cl.get("cluster_id"),
+                    "seed_domain": cl.get("seed_domain"),
+                    "reason": f"ADMIN_TRAP_BRAND:{brands_str}",
+                })
+                continue
+        eligible_clusters.append(cl)
     selected = eligible_clusters[: max(1, int(top))]
 
     results: list[dict[str, Any]] = []
-    skipped: list[dict[str, Any]] = []
     warnings: list[str] = []
 
     if not netra_key:
@@ -719,20 +817,10 @@ def run_lock_first(
 
             if netra_key:
                 try:
-                    netra = NetraClient(api_key=netra_key)
-                    netra.extract_verified_evidence(
-                        _build_netra_context_blob(bundle),
-                        url=bundle.final_url or f"https://{seed}/",
-                        headers=bundle.http_headers,
-                        task_type="autopilot_lock_first",
-                    )
-                    audit_sum = netra.get_audit_summary()
-                    bundle.ai_used = list(audit_sum.get("ai_used") or bundle.ai_used)
-                    note = str(audit_sum.get("metode_summary_id") or "")
-                    if note and note not in bundle.ai_summary_notes:
-                        bundle.ai_summary_notes = (bundle.ai_summary_notes + "\n" + note).strip()
+                    router = DeepSeekSkillRouter(api_key=netra_key, rpm_limit=rpm_limit)
+                    router.analyze_cluster_and_triage(bundle)
                 except Exception as exc:
-                    warnings.append(f"Netra call failed for {seed}: {exc}")
+                    warnings.append(f"Netra DeepSeek skill call failed for {seed}: {exc}")
 
             if screenshots:
                 shot_dir = out_dir / "screenshots"
@@ -740,11 +828,17 @@ def run_lock_first(
                 cap1 = _capture_screenshot_with_fallback(
                     target_main,
                     shot_dir,
-                    stem="screenshot_01",
-                    label="Screenshot 01 | Halaman Utama",
+                    stem="before_live",
+                    label="BEFORE | Screenshot 01 | Halaman Utama (HTTP 200 OK)",
+                    headless=headless,
                 )
                 if cap1:
                     bundle.screenshots.append(cap1)
+                    bundle.before_evidence = {
+                        **cap1,
+                        "http_status": cap1.get("http_status") or bundle.http_status or 200,
+                        "note": "BEFORE live HTTP 200 OK evidence captured prior to v1 submission.",
+                    }
 
         ev_path = out_dir / "evidence.json"
         _atomic_write_json(ev_path, bundle.to_dict())
@@ -1040,4 +1134,385 @@ def run_monitor_effects(
         "nxdomain_or_5xx_count": sum(1 for c in checks if c.get("dns_nxdomain") or c.get("http_5xx_detected")),
         "block_detected_count": sum(1 for c in checks if c.get("block_id_detected")),
         "checks": checks,
+    }
+
+
+# --------------------------------------------------------------------------- Phase 4: 24-Hour Quality-First Orchestrator
+
+
+def load_quality_first_queue(
+    *,
+    priority_targets_path: Path | str = DEFAULT_PRIORITY_TARGETS_PATH,
+    expanded_clusters_path: Path | str = DEFAULT_EXPANDED_CLUSTERS_PATH,
+    exclude_admin_traps: bool = True,
+    trap_blocklist_path: Path | str | None = None,
+    quality_first: bool = True,
+) -> dict[str, Any]:
+    """Load deduplicated quality-first queue: Slots #1-#4 -> Slots #5-#60 -> verified overflow, excluding 33 admin traps."""
+    blocklist = load_admin_trap_blocklist(trap_blocklist_path) if exclude_admin_traps else None
+    ordered: list[dict[str, Any]] = []
+    excluded_traps: list[dict[str, Any]] = []
+    seen_cids: set[str] = set()
+    seen_seeds: set[str] = set()
+    tier_counts = {"top_4_full_weight": 0, "slots_5_to_60_half_weight": 0, "vault_overflow": 0}
+
+    def _add_candidate(raw_item: dict[str, Any], queue_tier: str) -> None:
+        seed = normalize_root_domain(str(raw_item.get("seed_domain") or ""))
+        cid = str(raw_item.get("cluster_id") or "").strip()
+        if not seed:
+            return
+        if seed in seen_seeds or (cid and cid in seen_cids):
+            return
+        if exclude_admin_traps and blocklist is not None:
+            chk = check_cluster_for_admin_traps(raw_item, blocklist=blocklist)
+            if chk["is_trap"]:
+                excluded_traps.append({
+                    "cluster_id": cid,
+                    "seed_domain": seed,
+                    "tier": queue_tier,
+                    "matched_brands": chk["matched_brands"],
+                })
+                return
+        normalized = dict(raw_item)
+        normalized["seed_domain"] = seed
+        normalized.setdefault("submission_eligible", True)
+        if not normalized.get("cluster_claim"):
+            normalized["cluster_claim"] = list(
+                normalized.get("cluster_members_sample") or [seed]
+            )
+        default_tier_label = {
+            "top_4_full_weight": "TOP_4_FULL_WEIGHT",
+            "slots_5_to_60_half_weight": "SLOTS_5_TO_60_HALF_WEIGHT",
+        }.get(queue_tier, "VAULT_OVERFLOW")
+        normalized.setdefault("slot_tier", default_tier_label)
+        normalized["_queue_source_tier"] = queue_tier
+        ordered.append(normalized)
+        seen_seeds.add(seed)
+        if cid:
+            seen_cids.add(cid)
+        tier_counts[queue_tier] += 1
+
+    pt_path = Path(priority_targets_path)
+    if pt_path.is_file():
+        pt = json.loads(pt_path.read_text(encoding="utf-8"))
+        top4 = list(pt.get("top_4_full_weight") or [])
+        s5_60 = list(pt.get("slots_5_to_60_half_weight") or [])
+        if not top4 and not s5_60:
+            pq = list(pt.get("priority_queue") or [])
+            top4 = pq[:4]
+            s5_60 = pq[4:60]
+        if quality_first:
+            top4.sort(key=lambda x: (-int(x.get("capped_points") or x.get("projected_score") or 0), int(x.get("queue_slot") or 999)))
+            s5_60.sort(key=lambda x: (-int(x.get("capped_points") or x.get("projected_score") or 0), int(x.get("queue_slot") or 999)))
+        for item in top4:
+            _add_candidate(item, "top_4_full_weight")
+        for item in s5_60:
+            _add_candidate(item, "slots_5_to_60_half_weight")
+
+    exp_path = Path(expanded_clusters_path)
+    if exp_path.is_file():
+        exp = json.loads(exp_path.read_text(encoding="utf-8"))
+        overflow = [
+            cl for cl in (exp.get("clusters") or [])
+            if cl.get("submission_eligible") and cl.get("seed_domain")
+        ]
+        if quality_first:
+            overflow.sort(key=lambda x: (-int(x.get("projected_score") or 0), -int(x.get("domain_count") or 0)))
+        for cl in overflow:
+            _add_candidate(cl, "vault_overflow")
+
+    return {
+        "queue": ordered,
+        "tier_counts": tier_counts,
+        "total_clean_candidates": len(ordered),
+        "excluded_admin_traps_count": len(excluded_traps),
+        "excluded_admin_traps": excluded_traps,
+        "exclude_admin_traps": exclude_admin_traps,
+        "quality_first": quality_first,
+    }
+
+
+def run_24h_orchestrator(
+    *,
+    priority_targets_path: Path | str = DEFAULT_PRIORITY_TARGETS_PATH,
+    expanded_clusters_path: Path | str = DEFAULT_EXPANDED_CLUSTERS_PATH,
+    submissions_dir: Path | str = DEFAULT_SUBMISSIONS_DIR,
+    outbox_root: Path | str | None = None,
+    state_path: Path | str = DEFAULT_AUTOPILOT_STATE_PATH,
+    profile_path: Path | str | None = None,
+    page_id: str = "",
+    portal_url: str = "",
+    max_hours: float = 24.0,
+    interval_sec: int = 310,
+    rpm_limit: float = DEEPSEEK_SKILL_RPM_CAP,
+    quality_first: bool = True,
+    exclude_admin_traps: bool = True,
+    trap_blocklist_path: Path | str | None = None,
+    post_v1_abuse: bool = True,
+    max_submissions: int = MAX_SUBMISSIONS_CAP,
+    category: str = "judol",
+    screenshots: bool = True,
+    headless: bool | None = None,
+    allow_ignored: bool = False,
+    dry_run: bool = False,
+    max_cycles: int = 0,
+    driver: Any = None,
+    clock_fn: Callable[[], float] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """24-hour resumable quality-first producer + Orca sequential submitter + post-v1 takedown loop."""
+    from r303.hackathon303.orca_submitter import (
+        DEFAULT_OUTBOX_ROOT,
+        DEFAULT_SUBMIT_PROFILE_PATH,
+        OrcaBrowserDriver,
+        ensure_portal_page,
+        list_queue,
+        submit_next,
+    )
+
+    eff_rpm = min(DEEPSEEK_SKILL_RPM_CAP, max(1.0, float(rpm_limit)))
+    eff_interval = max(SUBMISSION_COOLDOWN_SEC, int(interval_sec))
+    eff_max_hours = max(0.01, float(max_hours))
+    eff_max_subs = min(MAX_SUBMISSIONS_CAP, max(1, int(max_submissions)))
+    subs_root = Path(submissions_dir)
+    resolved_outbox = Path(outbox_root) if outbox_root is not None else DEFAULT_OUTBOX_ROOT
+    resolved_profile = Path(profile_path) if profile_path is not None else DEFAULT_SUBMIT_PROFILE_PATH
+    clock = clock_fn or time.time
+    sleeper = sleep_fn or time.sleep
+
+    plan = load_quality_first_queue(
+        priority_targets_path=priority_targets_path,
+        expanded_clusters_path=expanded_clusters_path,
+        exclude_admin_traps=exclude_admin_traps,
+        trap_blocklist_path=trap_blocklist_path,
+        quality_first=quality_first,
+    )
+    queue = plan["queue"]
+    state = AutopilotState(state_path, clock_fn=clock)
+
+    if dry_run:
+        # Run a zero-network deterministic dry-run plan + 1 sample dry-run bundle validation in an isolated preview dir
+        preview_targets = [
+            {
+                "slot": idx,
+                "cluster_id": cl.get("cluster_id"),
+                "seed_domain": cl.get("seed_domain"),
+                "slot_tier": cl.get("slot_tier"),
+                "projected_score": cl.get("capped_points") or cl.get("projected_score") or 0,
+            }
+            for idx, cl in enumerate(queue[:10], start=1)
+        ]
+        sample_validation: dict[str, Any] = {"tested": False}
+        if queue:
+            with tempfile.TemporaryDirectory(prefix="h303_run24h_dry_") as tmp_dir:
+                tmp_root = Path(tmp_dir)
+                sample_res = run_lock_first(
+                    clusters_manifest={"clusters": [queue[0]]},
+                    submissions_dir=tmp_root / "submissions",
+                    state_path=tmp_root / "state.json",
+                    top=1,
+                    category=category,
+                    screenshots=False,
+                    dry_run=True,
+                    wait_cooldown=False,
+                    mark_v1_submitted=False,
+                    enqueue=True,
+                    outbox_root=tmp_root / "outbox",
+                    exclude_admin_traps=exclude_admin_traps,
+                    trap_blocklist_path=trap_blocklist_path,
+                    rpm_limit=eff_rpm,
+                )
+                first_prep = (sample_res.get("results") or [{}])[0]
+                self_audit_dict: dict[str, Any] = {}
+                if first_prep.get("claims_path") and Path(first_prep["claims_path"]).is_file():
+                    claims_obj = json.loads(Path(first_prep["claims_path"]).read_text(encoding="utf-8"))
+                    self_audit_dict = audit_three_zero_score_traps(claims_obj).to_dict()
+                sample_validation = {
+                    "tested": True,
+                    "seed_domain": first_prep.get("seed_domain", ""),
+                    "lampiran_c_valid": bool(first_prep.get("lampiran_c_valid")),
+                    "enqueued": bool(first_prep.get("enqueued")),
+                    "score_capped": int(first_prep.get("score_capped") or 0),
+                    "self_audit_passed": bool(self_audit_dict.get("passed")),
+                }
+        return {
+            "mode": "run-24h",
+            "dry_run": True,
+            "ok": True,
+            "stopped_reason": "dry_run_plan_complete",
+            "started_at_wib": now_wib_iso(),
+            "max_hours": eff_max_hours,
+            "interval_sec": eff_interval,
+            "rpm_limit": eff_rpm,
+            "quality_first": quality_first,
+            "exclude_admin_traps": exclude_admin_traps,
+            "post_v1_abuse": post_v1_abuse,
+            "max_submissions": eff_max_subs,
+            "tier_counts": plan["tier_counts"],
+            "total_clean_candidates": plan["total_clean_candidates"],
+            "excluded_admin_traps_count": plan["excluded_admin_traps_count"],
+            "preview_top_10": preview_targets,
+            "sample_dry_run_validation": sample_validation,
+            "already_submitted_count": len(state.data.get("submissions") or {}),
+            "outbox_root": str(resolved_outbox),
+            "state_path": str(state.state_path),
+            "submit_v1_first_enforced": True,
+            "allow_ignored": allow_ignored,
+        }
+
+    # Live 24-hour resumable producer + single-tab Orca submitter + post-v1 takedown loop
+    browser_driver = driver or OrcaBrowserDriver()
+    resolved_page, page_source = ensure_portal_page(
+        browser_driver,
+        page_id=page_id.strip(),
+        portal_url=portal_url.strip() or None,
+        profile_path=resolved_profile,
+        open_if_missing=True,
+        focus=True,
+    )
+
+    start_ep = float(clock())
+    deadline_ep = start_ep + eff_max_hours * 3600.0
+    cycles = 0
+    prepared_total = 0
+    submitted_v1 = 0
+    submitted_updates = 0
+    post_v1_kits_generated = 0
+    stopped_reason = "completed"
+    ok = True
+    queue_cursor = 0
+
+    while True:
+        now_ep = float(clock())
+        if now_ep >= deadline_ep:
+            stopped_reason = "max_hours_reached"
+            break
+        if max_cycles > 0 and cycles >= max_cycles:
+            stopped_reason = "max_cycles_reached"
+            break
+
+        state = AutopilotState(state_path, clock_fn=clock)
+        submitted_v1_count = sum(
+            1 for entry in (state.data.get("submissions") or {}).values() if entry.get("v1_submitted")
+        )
+        if submitted_v1_count >= eff_max_subs:
+            stopped_reason = "max_submissions_reached"
+            break
+
+        cycles += 1
+        # 1. Producer step: ensure at least 1 validated v1 bundle is queued in outbox/pending
+        q_state = list_queue(resolved_outbox)
+        if not q_state["pending"] and not q_state["updates"] and queue_cursor < len(queue):
+            while queue_cursor < len(queue):
+                cand = queue[queue_cursor]
+                queue_cursor += 1
+                can_sub, _reason = state.can_submit_cluster(cand, ignore_cooldown=True)
+                if not can_sub:
+                    continue
+                prep = run_lock_first(
+                    clusters_manifest={"clusters": [cand]},
+                    submissions_dir=subs_root,
+                    state_path=state_path,
+                    top=1,
+                    category=category,
+                    screenshots=screenshots,
+                    headless=headless,
+                    dry_run=False,
+                    wait_cooldown=False,
+                    mark_v1_submitted=False,
+                    enqueue=True,
+                    outbox_root=resolved_outbox,
+                    exclude_admin_traps=exclude_admin_traps,
+                    trap_blocklist_path=trap_blocklist_path,
+                    rpm_limit=eff_rpm,
+                )
+                prepared_total += int(prep.get("prepared_count") or 0)
+                if prep.get("enqueued_count"):
+                    break
+
+        # 2. Submitter step: submit next pending/update bundle via single Orca Browser tab
+        sub_res = submit_next(
+            resolved_page,
+            outbox_root=resolved_outbox,
+            profile_path=resolved_profile,
+            state_path=state_path,
+            driver=browser_driver,
+            dry_run=False,
+            check_live_http=True,
+            cooldown_sec=eff_interval,
+            max_submissions=eff_max_subs,
+            allow_ignored=allow_ignored,
+            clock_fn=clock,
+        )
+        st_name = str(sub_res.get("status") or "")
+        if on_event is not None:
+            on_event({"cycle": cycles, "submit_result": sub_res})
+
+        if st_name == "human_action_required":
+            stopped_reason = f"human_action_required:{(sub_res.get('blocker') or {}).get('blocker_type', 'BLOCKER')}"
+            ok = False
+            break
+        if st_name == "preview_has_ignored_items":
+            stopped_reason = "preview_has_ignored_items"
+            ok = False
+            break
+        if st_name == "form_locked":
+            sleeper(min(60.0, float(eff_interval)))
+            continue
+        if st_name == "submitted":
+            if sub_res.get("mode") == "update":
+                submitted_updates += 1
+            else:
+                submitted_v1 += 1
+                # 3. Post-v1 legal abuse kit drafting (STRICTLY after v1_submitted=True is confirmed!)
+                if post_v1_abuse:
+                    sub_id = str(sub_res.get("submission_id") or "")
+                    state_fresh = AutopilotState(state_path, clock_fn=clock)
+                    entry = (state_fresh.data.get("submissions") or {}).get(sub_id)
+                    if entry and entry.get("v1_submitted"):
+                        out_dir = Path(str(entry.get("out_dir") or ""))
+                        ev_path = out_dir / "evidence.json"
+                        if ev_path.is_file():
+                            try:
+                                b = EvidenceBundle.from_dict(json.loads(ev_path.read_text(encoding="utf-8")))
+                                generate_abuse_kit(
+                                    b,
+                                    out_dir,
+                                    v1_submitted=True,
+                                    reporter_team=settings.h303_team_name,
+                                    reporter_contact=settings.h303_contact_email,
+                                )
+                                post_v1_kits_generated += 1
+                            except Exception as exc:
+                                logger.debug("Post-v1 abuse kit generation warning for %s: %s", sub_id, exc)
+            continue
+        if st_name == "cooldown_wait":
+            rem = float(sub_res.get("remaining_sec") or 10.0)
+            sleeper(max(1.0, min(rem, max(1.0, deadline_ep - float(clock())))))
+            continue
+        if st_name == "queue_empty":
+            if queue_cursor >= len(queue):
+                stopped_reason = "queue_exhausted"
+                break
+            sleeper(min(15.0, max(1.0, deadline_ep - float(clock()))))
+
+    return {
+        "mode": "run-24h",
+        "dry_run": False,
+        "ok": ok,
+        "stopped_reason": stopped_reason,
+        "page_id": resolved_page,
+        "page_source": page_source,
+        "cycles_run": cycles,
+        "prepared_total": prepared_total,
+        "submitted_v1": submitted_v1,
+        "submitted_updates": submitted_updates,
+        "post_v1_kits_generated": post_v1_kits_generated,
+        "tier_counts": plan["tier_counts"],
+        "excluded_admin_traps_count": plan["excluded_admin_traps_count"],
+        "interval_sec": eff_interval,
+        "rpm_limit": eff_rpm,
+        "outbox_root": str(resolved_outbox),
+        "state_path": str(state_path),
     }

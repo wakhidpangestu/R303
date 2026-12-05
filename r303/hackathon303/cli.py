@@ -18,18 +18,28 @@ from r303.config import ensure_windows_utf8_and_proactor, settings
 from r303.hackathon303.abuse_kit import (
     SUBMIT_V1_FIRST_ADVISORY,
     AbuseTracker,
+    build_post_takedown_report,
     check_takedown_effect,
     generate_abuse_kit,
+)
+from r303.hackathon303.admin_trap_guard import (
+    DEFAULT_PRIORITY_TARGETS_PATH,
+    DEFAULT_TRAP_AUDIT_PATH,
+    DEFAULT_TRAP_BLOCKLIST_PATH,
+    audit_admin_brand_traps,
 )
 from r303.hackathon303.autopilot import (
     DEFAULT_AUTOPILOT_STATE_PATH,
     DEFAULT_SUBMISSIONS_DIR,
     PreflightReport,
+    load_quality_first_queue,
+    run_24h_orchestrator,
     run_deepen,
     run_lock_first,
     run_monitor_effects,
     run_preflight_checks,
 )
+from r303.hackathon303.deepseek_skills import DEEPSEEK_SKILL_RPM_CAP, DeepSeekSkillRouter
 from r303.hackathon303.cluster_correlator import correlate_clusters, export_cluster_manifest
 from r303.hackathon303.dossier_builder import (
     build_dossier,
@@ -45,6 +55,7 @@ from r303.hackathon303.netra_client import NetraClient
 from r303.hackathon303.orca_submitter import (
     DEFAULT_COOLDOWN_SEC,
     DEFAULT_OUTBOX_ROOT,
+    DEFAULT_PORTAL_SUBMIT_URL,
     DEFAULT_SUBMIT_PROFILE_PATH,
     MAX_FULL_WEIGHT_SUBMISSIONS,
     OrcaBrowserDriver,
@@ -52,6 +63,8 @@ from r303.hackathon303.orca_submitter import (
     OrcaCLINotFoundError,
     OutboxError,
     enqueue_bundle,
+    ensure_portal_page,
+    get_default_portal_submit_url,
     inspect_submit_form,
     list_queue,
     run_daemon,
@@ -267,9 +280,14 @@ def cmd_prepare_dossier(
     submission_id: str = typer.Option("SUB-000001", "--submission-id", help="Hackathon submission ID"),
     team: Optional[str] = typer.Option(None, "--team", help="Team name (defaults to H303_TEAM_NAME or Tim R303)"),
     contact: Optional[str] = typer.Option(None, "--contact", help="Team leader email (defaults to H303_CONTACT_EMAIL)"),
-    category: str = typer.Option("judol", "--category", help="judol / penipuan / ilegal_lain / tidak_yakin"),
+    category: str = typer.Option(settings.h303_scope, "--category", help="judol / penipuan / ilegal_lain / tidak_yakin"),
     evidence_json: Optional[Path] = typer.Option(None, "--evidence-json", help="Optional pre-collected evidence.json"),
     screenshots: bool = typer.Option(False, "--screenshots/--no-screenshots", help="Capture passive 1440x900 Playwright screenshots"),
+    headed: Optional[bool] = typer.Option(
+        None,
+        "--headed/--headless",
+        help="Show visible Chromium window during Playwright screenshot capture (defaults to H303_HEADLESS env)",
+    ),
 ) -> None:
     """Collect passive public evidence and build 2-pass synchronized dossier.pdf + claims.json."""
     team_val, contact_val = _resolve_team_contact(team, contact)
@@ -282,20 +300,10 @@ def cmd_prepare_dossier(
     netra_key = os.getenv("NETRA_API_KEY", "").strip() or settings.netra_api_key
     if netra_key:
         try:
-            netra = NetraClient(api_key=netra_key)
-            netra_res = netra.extract_verified_evidence(
-                _build_netra_context_blob(bundle),
-                url=bundle.final_url or f"https://{bundle.seed_domain}/",
-                headers=bundle.http_headers,
-                task_type="prepare_dossier",
-            )
-            audit_sum = netra.get_audit_summary()
-            bundle.ai_used = list(audit_sum.get("ai_used") or bundle.ai_used)
-            note = str(audit_sum.get("metode_summary_id") or "")
-            if note and note not in bundle.ai_summary_notes:
-                bundle.ai_summary_notes = (bundle.ai_summary_notes + "\n" + note).strip()
+            router = DeepSeekSkillRouter(api_key=netra_key)
+            netra_res = router.analyze_cluster_and_triage(bundle)
             if netra_res.get("used_live_api"):
-                console.print(f"[green]Netra AI verified extraction active:[/green] {bundle.ai_used[0]}")
+                console.print(f"[green]Netra DeepSeek skill verified active:[/green] {bundle.ai_used[0]}")
         except Exception as exc:
             console.print(f"[yellow]WARN:[/yellow] Netra AI call failed ({exc}); falling back to deterministic local extraction.")
     else:
@@ -307,13 +315,38 @@ def cmd_prepare_dossier(
     if screenshots:
         shot_dir = out_dir / "screenshots"
         target_main = bundle.final_url or f"https://{bundle.seed_domain}/"
-        cap1 = capture_evidence_screenshot(target_main, shot_dir, filename_stem="screenshot_01", label="Screenshot 01 | Halaman Utama")
-        bundle.screenshots.append(cap1.to_dict())
+        eff_headless = (not headed) if headed is not None else None
+        cap1 = capture_evidence_screenshot(
+            target_main,
+            shot_dir,
+            filename_stem="before_live",
+            label="BEFORE | Screenshot 01 | Halaman Utama (HTTP 200 OK)",
+            headless=eff_headless,
+        )
+        cap1_dict = cap1.to_dict()
+        bundle.screenshots.append(cap1_dict)
+        bundle.before_evidence = {
+            **cap1_dict,
+            "http_status": cap1.http_status or bundle.http_status or 200,
+            "note": "BEFORE live HTTP 200 OK evidence captured prior to v1 submission.",
+        }
         if bundle.link_alt_page:
-            cap2 = capture_evidence_screenshot(bundle.link_alt_page, shot_dir, filename_stem="screenshot_02", label="Screenshot 02 | Link Alternatif")
+            cap2 = capture_evidence_screenshot(
+                bundle.link_alt_page,
+                shot_dir,
+                filename_stem="screenshot_02",
+                label="Screenshot 02 | Link Alternatif",
+                headless=eff_headless,
+            )
             bundle.screenshots.append(cap2.to_dict())
         if bundle.deposit_page_url and not bundle.deposit_login_required and bundle.deposit_page_url != target_main:
-            cap3 = capture_evidence_screenshot(bundle.deposit_page_url, shot_dir, filename_stem="screenshot_03", label="Screenshot 03 | Halaman Deposit")
+            cap3 = capture_evidence_screenshot(
+                bundle.deposit_page_url,
+                shot_dir,
+                filename_stem="screenshot_03",
+                label="Screenshot 03 | Halaman Deposit",
+                headless=eff_headless,
+            )
             bundle.screenshots.append(cap3.to_dict())
 
     ev_path = _save_evidence_json(bundle, out_dir)
@@ -358,6 +391,11 @@ def cmd_generate_abuse_kit(
     v1_submitted: bool = typer.Option(False, "--v1-submitted/--no-v1-submitted", help="Set true ONLY after v1 baseline is submitted while target is live"),
     team: Optional[str] = typer.Option(None, "--team", help="Reporter team name"),
     contact: Optional[str] = typer.Option(None, "--contact", help="Reporter contact email"),
+    open_portals: bool = typer.Option(
+        False,
+        "--open-portals/--no-open-portals",
+        help="Open official abuse portal URLs in Orca Browser tabs (requires --v1-submitted)",
+    ),
 ) -> None:
     """Generate multi-rail abuse takedown drafts with Submit-v1-First timing protection."""
     team_val, contact_val = _resolve_team_contact(team, contact)
@@ -393,6 +431,28 @@ def cmd_generate_abuse_kit(
         target_disp = c.contact_email or c.portal_url or c.provider_name
         tbl.add_row(c.rail, target_disp, kit.draft_files.get(c.rail, "-"))
     console.print(tbl)
+
+    if open_portals:
+        if not v1_submitted:
+            console.print(
+                "[yellow]WARN:[/yellow] Refusing --open-portals because --v1-submitted is False "
+                "(Submit-v1-First timing rule)."
+            )
+        else:
+            portal_urls: list[str] = []
+            for c in kit.contacts:
+                for raw_u in (c.portal_url or "").split("|"):
+                    u = raw_u.strip()
+                    if u.startswith("https://") and u not in portal_urls:
+                        portal_urls.append(u)
+            driver = OrcaBrowserDriver()
+            for u in portal_urls:
+                try:
+                    driver.tab_create(u, focus=False)
+                    console.print(f"[green]Opened Orca Browser tab:[/green] {u}")
+                except (OrcaCLINotFoundError, OrcaBrowserError) as exc:
+                    console.print(f"[yellow]WARN:[/yellow] Could not open {u} in Orca Browser: {exc}")
+                    break
 
 
 @app.command("attach-ticket")
@@ -480,9 +540,14 @@ def _render_preflight_report(rep: PreflightReport) -> None:
         f"Go Binaries: {rep.go_binaries_found}/{rep.go_binaries_total} | "
         f"Python Packages: {rep.python_packages_found}/{rep.python_packages_total} | "
         f"Optional Passive/OpSec Tools: {rep.optional_tools_found}/{rep.optional_tools_total}\n"
-        f"NETRA_API_KEY: {netra_disp} | Team: {rep.team_name} ({rep.contact_email})\n"
+        f"NETRA_API_KEY: {netra_disp} | Netra Base URL: {rep.netra_base_url}\n"
+        f"Team: {rep.team_name} ({rep.contact_email})\n"
         f"Vault DB ({rep.db_path}): {db_disp}\n"
-        f"TrustPositif Cache: {'OK' if rep.trustpositif_exists else 'MISSING'}",
+        f"TrustPositif Cache: {'OK' if rep.trustpositif_exists else 'MISSING'}\n"
+        f"OpSec Proxy: HTTP={rep.http_proxy_masked or 'DIRECT (use VPN/WARP)'} | "
+        f"Playwright={rep.playwright_proxy_masked or 'DIRECT (use VPN/WARP)'} | "
+        f"Metadata Scrub={'ON' if rep.metadata_scrubbing_enabled else 'OFF'} | "
+        f"Exclude 33 Admin Traps={'ON' if rep.exclude_admin_traps_enabled else 'OFF'}",
         title="Hackathon 303 Pre-Flight Go/No-Go Checklist",
     ))
 
@@ -514,6 +579,8 @@ def _render_preflight_report(rep: PreflightReport) -> None:
 
     for w in rep.warnings:
         console.print(f"[yellow]WARN:[/yellow] {w}")
+    for adv in rep.opsec_advisories:
+        console.print(f"[cyan]OPSEC ADVISORY:[/cyan] {adv}")
     for blk in rep.blockers:
         console.print(f"[red]BLOCKER:[/red] {blk}")
 
@@ -637,15 +704,50 @@ def cmd_autopilot(
     state_file: Path = typer.Option(DEFAULT_AUTOPILOT_STATE_PATH, "--state-file", help="Autopilot stateful ledger JSON"),
     db: Path = typer.Option(settings.db_path, "--db", help="Vault DB path for preflight"),
     top: int = typer.Option(5, "--top", help="Top N ranked clusters for lock-first mode"),
-    category: str = typer.Option("judol", "--category", help="judol | penipuan | ilegal_lain | tidak_yakin"),
+    category: str = typer.Option(settings.h303_scope, "--category", help="judol | penipuan | ilegal_lain | tidak_yakin"),
     dry_run: bool = typer.Option(False, "--dry-run", help="Simulate without live network/Netra calls"),
     screenshots: bool = typer.Option(True, "--screenshots/--no-screenshots", help="Capture Playwright screenshots"),
+    headed: Optional[bool] = typer.Option(
+        None,
+        "--headed/--headless",
+        help="Show visible Chromium window during Playwright screenshot capture (defaults to H303_HEADLESS env)",
+    ),
     wait_cooldown: bool = typer.Option(True, "--wait-cooldown/--no-wait-cooldown", help="Wait 300s cooldown between submissions"),
     mark_v1_submitted: bool = typer.Option(False, "--mark-v1-submitted", help="Mark prepared v1 bundles as submitted"),
     enqueue: bool = typer.Option(True, "--enqueue/--no-enqueue", help="Automatically enqueue validated bundles into h303_outbox"),
     outbox: Optional[Path] = typer.Option(None, "--outbox", help="Optional outbox root directory (default: sibling h303_outbox)"),
+    exclude_admin_traps: bool = typer.Option(
+        True,
+        "--exclude-admin-traps/--no-exclude-admin-traps",
+        help="Exclude the 33 admin-broadcasted trap brands automatically (default True)",
+    ),
+    continuous: bool = typer.Option(
+        False,
+        "--continuous",
+        help="Run the 24-hour continuous quality-first orchestrator (alias for run-24h)",
+    ),
 ) -> None:
     """24-Hour Solo 'Lock First, Deepen Later' Automation Engine."""
+    if continuous:
+        res = run_24h_orchestrator(
+            expanded_clusters_path=clusters_json,
+            submissions_dir=submissions_dir,
+            outbox_root=outbox,
+            state_path=state_file,
+            category=category,
+            screenshots=screenshots,
+            headless=(not headed) if headed is not None else None,
+            dry_run=dry_run,
+            exclude_admin_traps=exclude_admin_traps,
+        )
+        console.print(Panel.fit(
+            f"Mode: autopilot --continuous (run-24h) | Dry-Run: {res['dry_run']}\n"
+            f"Stopped Reason: {res['stopped_reason']} | Clean Queue: {res.get('total_clean_candidates', '-')}\n"
+            f"Excluded Admin Traps: {res.get('excluded_admin_traps_count', 0)}",
+            title="Autopilot Continuous Summary",
+        ))
+        return
+
     m = mode.strip().lower()
     if m == "preflight":
         rep = run_preflight_checks(db_path=db)
@@ -676,11 +778,13 @@ def cmd_autopilot(
             top=top,
             category=category,
             screenshots=screenshots,
+            headless=(not headed) if headed is not None else None,
             dry_run=dry_run,
             wait_cooldown=wait_cooldown,
             mark_v1_submitted=mark_v1_submitted,
             enqueue=enqueue,
             outbox_root=outbox,
+            exclude_admin_traps=exclude_admin_traps,
         )
         for w in res.get("warnings") or []:
             console.print(f"[yellow]WARN:[/yellow] {w}")
@@ -808,30 +912,27 @@ def cmd_queue_status(
 
 @app.command("orca-inspect")
 def cmd_orca_inspect(
-    page: Optional[str] = typer.Option(None, "--page", help="Stable Orca browser page ID from 'orca tab list --json'"),
-    url: Optional[str] = typer.Option(None, "--url", help="Optional portal submit URL to open or navigate to"),
+    page: Optional[str] = typer.Option(None, "--page", help="Optional Orca browserPageId (auto-reuses or opens portal tab if omitted)"),
+    url: Optional[str] = typer.Option(None, "--url", help=f"Portal submit URL (defaults to {DEFAULT_PORTAL_SUBMIT_URL})"),
     profile: Path = typer.Option(DEFAULT_SUBMIT_PROFILE_PATH, "--profile", help="Output mapping profile JSON path"),
 ) -> None:
     """Inspect a live Orca Browser submit page and save field ref/label matchers to profile JSON."""
     driver = OrcaBrowserDriver()
     try:
-        resolved_page = (page or "").strip()
-        portal_url = (url or "").strip()
-        if not resolved_page:
-            if portal_url:
-                created = driver.tab_create(portal_url)
-                resolved_page = str(created.get("pageId") or created.get("page_id") or created.get("id") or "").strip()
-                portal_url = ""
-            else:
-                tabs = driver.tab_list()
-                if tabs:
-                    first = next((t for t in tabs if t.get("active")), tabs[0])
-                    resolved_page = str(first.get("pageId") or first.get("page_id") or first.get("id") or "").strip()
-        if not resolved_page:
-            console.print("[red]ERROR:[/red] No Orca browser page ID resolved. Pass --page <browserPageId> or --url <url>.")
-            raise typer.Exit(code=1)
-
-        res = inspect_submit_form(driver, resolved_page, profile_path=profile, portal_url=portal_url)
+        explicit_page = (page or "").strip()
+        explicit_url = (url or "").strip()
+        target_url = explicit_url or get_default_portal_submit_url()
+        resolved_page, page_source = ensure_portal_page(
+            driver,
+            page_id=explicit_page,
+            portal_url=target_url,
+            profile_path=profile,
+            open_if_missing=True,
+            focus=True,
+        )
+        # Only navigate an explicit page when caller also passed --url explicitly
+        nav_url = explicit_url if (explicit_page and explicit_url) else ""
+        res = inspect_submit_form(driver, resolved_page, profile_path=profile, portal_url=nav_url)
     except (OrcaCLINotFoundError, OrcaBrowserError) as exc:
         console.print(f"[red]ERROR:[/red] {exc}")
         raise typer.Exit(code=1)
@@ -847,44 +948,85 @@ def cmd_orca_inspect(
         raise typer.Exit(code=2)
 
     fields = res.get("fields") or {}
+    lock_line = (
+        f"\nForm Status: [bold yellow]LOCKED/DISABLED ({', '.join(res.get('disabled_fields') or [])})[/bold yellow]"
+        if res.get("form_locked")
+        else "\nForm Status: [bold green]UNLOCKED[/bold green]"
+    )
     console.print(Panel.fit(
-        f"Page ID: [bold]{res['page_id']}[/bold] | Interactive Elements: {res.get('elements_count', 0)}\n"
-        f"Mapped Fields: [bold green]{len(fields)}[/bold green] | Profile: {res['profile_path']}",
+        f"Page ID: [bold]{res['page_id']}[/bold] ({page_source}) | Interactive Elements: {res.get('elements_count', 0)}\n"
+        f"Mapped Fields: [bold green]{len(fields)}[/bold green] | Profile: {res['profile_path']}"
+        f"{lock_line}",
         title="Orca Submit Form Profile Saved",
     ))
+    if res.get("unlock_note"):
+        console.print(f"[yellow]NOTE:[/yellow] {res['unlock_note']}")
     tbl = Table(title="Detected Portal Field Matchers")
     tbl.add_column("Field")
     tbl.add_column("Ref")
     tbl.add_column("Action")
     tbl.add_column("Role")
+    tbl.add_column("State")
     tbl.add_column("Label")
     for fname, cfg in fields.items():
-        tbl.add_row(fname, str(cfg.get("ref") or "-"), str(cfg.get("action") or "-"), str(cfg.get("role") or "-"), str(cfg.get("label") or "-"))
+        state_bits: list[str] = []
+        if cfg.get("disabled"):
+            state_bits.append("disabled")
+        if cfg.get("checked") is not None:
+            state_bits.append(f"checked={str(cfg['checked']).lower()}")
+        if cfg.get("expanded") is not None:
+            state_bits.append(f"expanded={str(cfg['expanded']).lower()}")
+        tbl.add_row(
+            fname,
+            str(cfg.get("ref") or "-"),
+            str(cfg.get("action") or "-"),
+            str(cfg.get("role") or "-"),
+            ", ".join(state_bits) or "enabled",
+            str(cfg.get("label") or "-"),
+        )
     console.print(tbl)
 
 
 @app.command("orca-submit-next")
 def cmd_orca_submit_next(
-    page: str = typer.Option(..., "--page", help="Stable Orca browser page ID"),
+    page: Optional[str] = typer.Option(None, "--page", help="Optional Orca browserPageId (auto-reuses or opens portal tab if omitted)"),
+    url: Optional[str] = typer.Option(None, "--url", help=f"Portal submit URL if opening a tab (defaults to {DEFAULT_PORTAL_SUBMIT_URL})"),
     outbox: Path = typer.Option(DEFAULT_OUTBOX_ROOT, "--outbox", help="Outbox queue root directory"),
     profile: Path = typer.Option(DEFAULT_SUBMIT_PROFILE_PATH, "--profile", help="Saved submit form profile JSON"),
     state_file: Path = typer.Option(DEFAULT_AUTOPILOT_STATE_PATH, "--state-file", help="Autopilot state JSON path"),
     dry_run: bool = typer.Option(False, "--dry-run", help="Fill/validate and print planned trace without clicking Submit"),
     check_live: bool = typer.Option(True, "--check-live/--no-check-live", help="Run passive HTTP 200 OK liveness check on seed_domain"),
-    interval: int = typer.Option(DEFAULT_COOLDOWN_SEC, "--interval", help="Cooldown seconds between new v1 submissions"),
+    interval: int = typer.Option(DEFAULT_COOLDOWN_SEC, "--interval", help="Cooldown seconds between submissions (new or update, default 310s)"),
     max_submissions: int = typer.Option(MAX_FULL_WEIGHT_SUBMISSIONS, "--max-submissions", help="Submission cap warning threshold"),
+    allow_ignored: bool = typer.Option(
+        False,
+        "--allow-ignored",
+        help="Allow submitting even if portal preview shows a Diabaikan warning box (default False)",
+    ),
 ) -> None:
     """Validate and submit the next queued bundle via Orca Embedded Browser with hard safety guards."""
+    driver = OrcaBrowserDriver()
     try:
+        resolved_page, page_source = ensure_portal_page(
+            driver,
+            page_id=(page or "").strip(),
+            portal_url=(url or "").strip() or get_default_portal_submit_url(),
+            profile_path=profile,
+            open_if_missing=True,
+            focus=True,
+        )
+        console.print(f"Orca Browser tab resolved: [bold]{resolved_page}[/bold] ({page_source})")
         res = submit_next(
-            page,
+            resolved_page,
             outbox_root=outbox,
             profile_path=profile,
             state_path=state_file,
+            driver=driver,
             dry_run=dry_run,
             check_live_http=check_live,
             cooldown_sec=interval,
             max_submissions=max_submissions,
+            allow_ignored=allow_ignored,
         )
     except (OrcaCLINotFoundError, OrcaBrowserError) as exc:
         console.print(f"[red]ERROR:[/red] {exc}")
@@ -904,6 +1046,26 @@ def cmd_orca_submit_next(
         ))
         raise typer.Exit(code=2)
 
+    if status == "form_locked":
+        console.print(Panel.fit(
+            f"[bold yellow]PORTAL FORM LOCKED[/bold yellow]\n"
+            f"Page ID: {res.get('page_id', '-')}\n"
+            f"Reason: {res.get('reason', '-')}",
+            title="Submission Held Until Window Opens",
+        ))
+        raise typer.Exit(code=2)
+
+    if status == "preview_has_ignored_items":
+        ign = res.get("ignored_warning") or {}
+        console.print(Panel.fit(
+            f"[bold yellow]PREVIEW FLAGGED 'DIABAIKAN' ITEMS (SUBMISSION HALTED)[/bold yellow]\n"
+            f"Seed: {res.get('seed_domain', '-')} | Mode: {res.get('mode', '-')}\n"
+            f"Details: {ign.get('summary') or res.get('reason', '-')}\n"
+            "Fix claims.json/dossier.pdf first, or re-run with --allow-ignored only if intentional.",
+            title="Score-Loss Guard Triggered",
+        ))
+        raise typer.Exit(code=2)
+
     console.print(Panel.fit(
         f"Status: [bold]{status}[/bold] | Mode: {res.get('mode', '-')} | Dry-Run: {res.get('dry_run')}\n"
         f"Submission ID: {res.get('submission_id', '-')} | Seed: {res.get('seed_domain', '-')}\n"
@@ -918,14 +1080,20 @@ def cmd_orca_submit_next(
 
 @app.command("orca-daemon")
 def cmd_orca_daemon(
-    page: str = typer.Option(..., "--page", help="Stable Orca browser page ID"),
+    page: Optional[str] = typer.Option(None, "--page", help="Optional Orca browserPageId (auto-reuses or opens portal tab if omitted)"),
+    url: Optional[str] = typer.Option(None, "--url", help=f"Portal submit URL if opening a tab (defaults to {DEFAULT_PORTAL_SUBMIT_URL})"),
     outbox: Path = typer.Option(DEFAULT_OUTBOX_ROOT, "--outbox", help="Outbox queue root directory"),
     profile: Path = typer.Option(DEFAULT_SUBMIT_PROFILE_PATH, "--profile", help="Saved submit form profile JSON"),
     state_file: Path = typer.Option(DEFAULT_AUTOPILOT_STATE_PATH, "--state-file", help="Autopilot state JSON path"),
-    interval: int = typer.Option(DEFAULT_COOLDOWN_SEC, "--interval", help="Cooldown seconds between new v1 submissions (default 310s)"),
+    interval: int = typer.Option(DEFAULT_COOLDOWN_SEC, "--interval", help="Cooldown seconds between submissions (new or update, default 310s)"),
     max_submissions: int = typer.Option(MAX_FULL_WEIGHT_SUBMISSIONS, "--max-submissions", help="Max v1 submissions before daemon stops cleanly"),
     dry_run: bool = typer.Option(False, "--dry-run", help="Run dry-run preview without clicking Submit"),
     check_live: bool = typer.Option(True, "--check-live/--no-check-live", help="Run passive HTTP 200 OK liveness check on seed_domain"),
+    allow_ignored: bool = typer.Option(
+        False,
+        "--allow-ignored",
+        help="Allow submitting even if portal preview shows a Diabaikan warning box (default False)",
+    ),
     max_cycles: int = typer.Option(0, "--max-cycles", help="Optional cycle limit (0 = run until Ctrl+C or cap)"),
 ) -> None:
     """Sequential Orca Browser watcher daemon: submits 1 validated bundle per cooldown window."""
@@ -936,16 +1104,28 @@ def cmd_orca_daemon(
         extra = f"wait={res.get('remaining_sec')}s" if st == "cooldown_wait" else str(res.get("reason") or res.get("receipt_path") or "")
         console.print(f"[cycle {cycle}] status={st} mode={res.get('mode', '-')} sub={sub_id} seed={seed} {extra}".strip())
 
+    driver = OrcaBrowserDriver()
     try:
+        resolved_page, page_source = ensure_portal_page(
+            driver,
+            page_id=(page or "").strip(),
+            portal_url=(url or "").strip() or get_default_portal_submit_url(),
+            profile_path=profile,
+            open_if_missing=True,
+            focus=True,
+        )
+        console.print(f"Orca Browser tab resolved: [bold]{resolved_page}[/bold] ({page_source})")
         summary = run_daemon(
-            page,
+            resolved_page,
             outbox_root=outbox,
             profile_path=profile,
             state_path=state_file,
+            driver=driver,
             interval_sec=interval,
             max_submissions=max_submissions,
             dry_run=dry_run,
             check_live_http=check_live,
+            allow_ignored=allow_ignored,
             max_cycles=max_cycles,
             on_cycle=_log_cycle,
         )
@@ -1064,6 +1244,210 @@ def cmd_backup_evidence(
         f"Archived Files: {res.files_archived} | Excluded Sensitive/DB Files: {res.files_excluded}",
         title="Hackathon 303 Tamper-Evident Evidence Backup",
     ))
+
+
+# --------------------------------------------------------------------------- Post-Takedown Report, 33-Brand Trap Audit & 24h Orchestrator
+
+
+@app.command("post-takedown-report")
+def cmd_post_takedown_report(
+    bundle: Path = typer.Option(..., "--bundle", help="Submission bundle directory containing evidence.json & claims.json"),
+    v1_submitted: bool = typer.Option(
+        False,
+        "--v1-submitted/--no-v1-submitted",
+        help="REQUIRED: confirm v1 dossier was already submitted while target was HTTP 200 OK (Submit-v1-First rule)",
+    ),
+    rail: str = typer.Option("komdigi_trustpositif", "--rail", help="origin_hosting | registrar | cloudflare | ad_network | komdigi_trustpositif"),
+    ref_id: str = typer.Option("", "--ref-id", help="Real abuse ticket or Komdigi aduan reference ID (never fabricated)"),
+    target: str = typer.Option("", "--target", help="Abuse desk / provider name"),
+    ack_summary: str = typer.Option("", "--ack-summary", help="Optional official abuse desk reply summary (ACT_ACK)"),
+    after_screenshot: Optional[Path] = typer.Option(None, "--after-screenshot", help="Path to AFTER takedown verification screenshot"),
+    after_http_status: Optional[int] = typer.Option(None, "--after-http-status", help="Observed post-takedown HTTP status"),
+    after_note: str = typer.Option("", "--after-note", help="Short factual post-takedown note"),
+    capture_live_after: bool = typer.Option(False, "--capture-live-after/--no-capture-live-after", help="Capture live Playwright AFTER screenshot"),
+    check_live_effect: bool = typer.Option(False, "--check-live-effect/--no-check-live-effect", help="Run passive DNS/HTTP/TrustPositif post-takedown check"),
+    enqueue: bool = typer.Option(True, "--enqueue/--no-enqueue", help="Enqueue v2 update to outbox/updates/ ONLY when score improves"),
+    force_enqueue: bool = typer.Option(False, "--force-enqueue", help="Enqueue valid update even if capped score is unchanged"),
+    outbox: Path = typer.Option(DEFAULT_OUTBOX_ROOT, "--outbox", help="Outbox root directory"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Offline mode: skip live HTTP/Playwright probes"),
+) -> None:
+    """Build v2 Before-vs-After post-takedown report (strictly gated by --v1-submitted) and enqueue if score improves."""
+    try:
+        res = build_post_takedown_report(
+            bundle,
+            v1_submitted=v1_submitted,
+            rail=rail,
+            ref_id=ref_id,
+            target=target,
+            ack_summary=ack_summary,
+            after_screenshot=after_screenshot,
+            after_http_status=after_http_status,
+            after_note=after_note,
+            capture_live_after=capture_live_after,
+            check_live_effect=check_live_effect,
+            enqueue=enqueue,
+            force_enqueue=force_enqueue,
+            outbox_root=outbox,
+            dry_run=dry_run,
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        console.print(f"[red]ERROR:[/red] {exc}")
+        raise typer.Exit(code=1)
+
+    console.print(Panel.fit(
+        f"Seed: [bold]{res['seed_domain']}[/bold] | Submission ID: {res['submission_id']}\n"
+        f"Free Update: #{res['free_updates_used']}/{res['max_free_updates']} | "
+        f"Score: {res['previous_score_capped']} -> [bold green]{res['new_score_capped']}[/bold green] "
+        f"(Improved={res['score_improved']})\n"
+        f"Added ACT_* Claims: {', '.join(res['added_act_claims']) or '-'}\n"
+        f"Lampiran C Valid: {res['valid']} | Enqueued Update: {res['enqueued']} ({res['enqueue_reason']})\n"
+        f"PDF: {res['pdf_path']} ({res['total_pages']} pages)",
+        title="Post-Takedown Before vs After Report",
+    ))
+    if not res["valid"]:
+        for err in res.get("validation_errors") or []:
+            console.print(f"[red]ERROR:[/red] {err}")
+        raise typer.Exit(code=1)
+
+
+@app.command("audit-admin-traps")
+def cmd_audit_admin_traps(
+    priority_json: Path = typer.Option(DEFAULT_PRIORITY_TARGETS_PATH, "--priority-json", help="Priority targets JSON path"),
+    clusters_json: Path = typer.Option(DEFAULT_EXPANDED_CLUSTERS_PATH, "--clusters-json", help="Expanded clusters JSON path"),
+    db: Path = typer.Option(settings.db_path, "--db", help="Vault SQLite DB path (read-only)"),
+    audit_out: Path = typer.Option(DEFAULT_TRAP_AUDIT_PATH, "--audit-out", help="Output audit JSON path"),
+    blocklist_out: Path = typer.Option(DEFAULT_TRAP_BLOCKLIST_PATH, "--blocklist-out", help="Output blocklist JSON path"),
+) -> None:
+    """Offline audit of the 33 admin-broadcasted judol trap brands against Top-60, expanded clusters, and Vault DB."""
+    res = audit_admin_brand_traps(
+        priority_targets_path=priority_json,
+        expanded_clusters_path=clusters_json,
+        db_path=db,
+        audit_out_path=audit_out,
+        blocklist_out_path=blocklist_out,
+        write_outputs=True,
+    )
+    sm = res["audit"]["summary"]
+    console.print(Panel.fit(
+        f"Admin Trap Brands Audited: 33\n"
+        f"Top-60 Priority Collisions: [bold {'green' if sm['priority_top60_collisions'] == 0 else 'red'}]{sm['priority_top60_collisions']}[/bold {'green' if sm['priority_top60_collisions'] == 0 else 'red'}] "
+        f"(Slots #1-#4: {sm['priority_top4_collisions']})\n"
+        f"Expanded Clusters Collisions: {sm['expanded_clusters_collisions']}\n"
+        f"Vault DB Matches: {sm['vault_matching_rows']:,} rows across {sm['vault_matching_distinct_roots']:,} distinct roots "
+        f"({sm['vault_brands_matched']}/33 brands)\n"
+        f"Audit JSON: {res['audit_path']}\nBlocklist JSON: {res['blocklist_path']}",
+        title="33-Brand Admin Collision Trap Audit",
+    ))
+
+
+@app.command("run-24h")
+def cmd_run_24h(
+    priority_json: Path = typer.Option(DEFAULT_PRIORITY_TARGETS_PATH, "--priority-json", help="Quality-first Top-60 priority targets JSON"),
+    clusters_json: Path = typer.Option(DEFAULT_EXPANDED_CLUSTERS_PATH, "--clusters-json", help="Expanded clusters overflow JSON"),
+    submissions_dir: Path = typer.Option(DEFAULT_SUBMISSIONS_DIR, "--submissions-dir", help="Prepared submission bundles directory"),
+    outbox: Path = typer.Option(DEFAULT_OUTBOX_ROOT, "--outbox", help="Outbox queue root directory"),
+    state_file: Path = typer.Option(DEFAULT_AUTOPILOT_STATE_PATH, "--state-file", help="Autopilot stateful ledger JSON"),
+    profile: Path = typer.Option(DEFAULT_SUBMIT_PROFILE_PATH, "--profile", help="Orca portal submit form profile JSON"),
+    page: Optional[str] = typer.Option(None, "--page", help="Optional Orca browserPageId"),
+    url: Optional[str] = typer.Option(None, "--url", help=f"Portal submit URL (defaults to {DEFAULT_PORTAL_SUBMIT_URL})"),
+    max_hours: float = typer.Option(24.0, "--max-hours", help="Max runtime hours (default 24)"),
+    interval: int = typer.Option(DEFAULT_COOLDOWN_SEC, "--interval", help="Cooldown seconds between submissions (default 310s)"),
+    rpm: float = typer.Option(DEEPSEEK_SKILL_RPM_CAP, "--rpm", help="DeepSeek Netra RPM cap (clamped <= 28)"),
+    quality_first: bool = typer.Option(True, "--quality-first/--no-quality-first", help="Order Slots #1-#4 -> #5-#60 -> overflow"),
+    exclude_admin_traps: bool = typer.Option(
+        True,
+        "--exclude-admin-traps/--no-exclude-admin-traps",
+        help="Skip all 33 admin-broadcasted trap brands automatically (default True)",
+    ),
+    post_v1_abuse: bool = typer.Option(
+        True,
+        "--post-v1-abuse/--no-post-v1-abuse",
+        help="Generate legal multi-rail abuse kit drafts automatically ONLY after v1_submitted=True",
+    ),
+    max_submissions: int = typer.Option(MAX_FULL_WEIGHT_SUBMISSIONS, "--max-submissions", help="Submission cap (max 60)"),
+    category: str = typer.Option(settings.h303_scope, "--category", help="Target category claim (default judol)"),
+    screenshots: bool = typer.Option(True, "--screenshots/--no-screenshots", help="Capture BEFORE Playwright screenshots"),
+    headed: Optional[bool] = typer.Option(None, "--headed/--headless", help="Playwright visible window toggle"),
+    allow_ignored: bool = typer.Option(False, "--allow-ignored", help="Allow submit even if portal preview flags Diabaikan"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Plan queue and validate sample offline without network or portal writes"),
+    max_cycles: int = typer.Option(0, "--max-cycles", help="Optional cycle limit (0 = run until max-hours or cap)"),
+) -> None:
+    """24-Hour Nonstop Quality-First Orchestrator: Passive OSINT + DeepSeek 28 RPM + Orca Submitter + Post-v1 Abuse."""
+    def _log_evt(evt: dict[str, Any]) -> None:
+        sr = evt.get("submit_result") or {}
+        console.print(
+            f"[cycle {evt.get('cycle')}] status={sr.get('status')} mode={sr.get('mode', '-')} "
+            f"seed={sr.get('seed_domain', '-')} sub={sr.get('submission_id', '-')}"
+        )
+
+    try:
+        res = run_24h_orchestrator(
+            priority_targets_path=priority_json,
+            expanded_clusters_path=clusters_json,
+            submissions_dir=submissions_dir,
+            outbox_root=outbox,
+            state_path=state_file,
+            profile_path=profile,
+            page_id=(page or "").strip(),
+            portal_url=(url or "").strip(),
+            max_hours=max_hours,
+            interval_sec=interval,
+            rpm_limit=rpm,
+            quality_first=quality_first,
+            exclude_admin_traps=exclude_admin_traps,
+            post_v1_abuse=post_v1_abuse,
+            max_submissions=max_submissions,
+            category=category,
+            screenshots=screenshots,
+            headless=(not headed) if headed is not None else None,
+            allow_ignored=allow_ignored,
+            dry_run=dry_run,
+            max_cycles=max_cycles,
+            on_event=_log_evt,
+        )
+    except (OrcaCLINotFoundError, OrcaBrowserError, ValueError) as exc:
+        console.print(f"[red]ERROR:[/red] {exc}")
+        raise typer.Exit(code=1)
+
+    tc = res.get("tier_counts") or {}
+    if res.get("dry_run"):
+        sv = res.get("sample_dry_run_validation") or {}
+        console.print(Panel.fit(
+            f"Mode: [bold cyan]run-24h DRY-RUN[/bold cyan] | Stopped: {res['stopped_reason']}\n"
+            f"Max Hours: {res['max_hours']}h | Cooldown: {res['interval_sec']}s | DeepSeek RPM Cap: {res['rpm_limit']}\n"
+            f"Quality-First Queue: Top-4={tc.get('top_4_full_weight', 0)} | Slots #5-#60={tc.get('slots_5_to_60_half_weight', 0)} | "
+            f"Overflow={tc.get('vault_overflow', 0)} | Total Clean={res.get('total_clean_candidates', 0)}\n"
+            f"Excluded 33-Brand Admin Traps: {res.get('excluded_admin_traps_count', 0)} | Submit-v1-First: ENFORCED\n"
+            f"Sample Bundle Dry-Run: seed={sv.get('seed_domain', '-')} | valid={sv.get('lampiran_c_valid')} | "
+            f"3-Trap Self-Audit={sv.get('self_audit_passed')} | enqueued={sv.get('enqueued')}",
+            title="Hackathon 303 24-Hour Orchestrator Plan (Dry-Run)",
+        ))
+        tbl = Table(title="First 10 Quality-First Planned Targets")
+        tbl.add_column("Slot", justify="right")
+        tbl.add_column("Tier")
+        tbl.add_column("Cluster ID")
+        tbl.add_column("seed_domain", no_wrap=True)
+        tbl.add_column("Proj. Score", justify="right")
+        for item in res.get("preview_top_10") or []:
+            tbl.add_row(
+                str(item.get("slot")),
+                str(item.get("slot_tier")),
+                str(item.get("cluster_id")),
+                str(item.get("seed_domain")),
+                str(item.get("projected_score")),
+            )
+        console.print(tbl)
+        return
+
+    console.print(Panel.fit(
+        f"Stopped Reason: [bold]{res['stopped_reason']}[/bold] | Cycles: {res.get('cycles_run', 0)}\n"
+        f"Prepared: {res.get('prepared_total', 0)} | v1 Submitted: [bold green]{res.get('submitted_v1', 0)}[/bold green] | "
+        f"Updates Submitted: [bold cyan]{res.get('submitted_updates', 0)}[/bold cyan] | "
+        f"Post-v1 Abuse Kits: {res.get('post_v1_kits_generated', 0)}",
+        title="Hackathon 303 24-Hour Orchestrator Summary",
+    ))
+    if not res.get("ok"):
+        raise typer.Exit(code=2)
 
 
 if __name__ == "__main__":

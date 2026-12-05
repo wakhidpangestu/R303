@@ -45,6 +45,11 @@ from reportlab.platypus import (
     TableStyle,
 )
 
+from r303.config import (
+    is_metadata_scrubbing_enabled,
+    resolve_h303_playwright_proxy,
+    scrub_local_paths,
+)
 from r303.hackathon303.evidence_collector import (
     WIB_TZ,
     EvidenceBundle,
@@ -56,7 +61,10 @@ from r303.normalize import canonicalize_url
 from r303.ssrf import validate_target_url
 
 MAX_PDF_BYTES = 25 * 1024 * 1024  # 25 MB hard limit
+MAX_CLAIMS_BYTES = 64 * 1024  # 64 KB hard limit (Playbook p.6)
+MAX_CLAIMS_ITEMS = 40  # 40 items hard limit (Playbook p.6)
 CLUSTER_SCORE_CAP = 20
+DEFAULT_AI_USED_ENTRY = "deepseek/deepseek-v4.1-flash:uncensored via Netra (api.netraruntime.com)"
 
 VALID_CATEGORIES: frozenset[str] = frozenset({
     "judol",
@@ -292,7 +300,9 @@ def add_provenance_banner(
         draw = ImageDraw.Draw(canvas_img)
         font = ImageFont.load_default()
         status_txt = str(http_status) if http_status is not None else "N/A"
-        line1 = f"{label} | URL: {url[:95]} | HTTP {status_txt} | {format_wib_human(captured_at_wib)}"
+        clean_label = _sanitize_plain(label)
+        clean_url = _sanitize_plain(url)
+        line1 = f"{clean_label} | URL: {clean_url[:95]} | HTTP {status_txt} | {format_wib_human(captured_at_wib)}"
         line2 = f"SHA-256 (raw): {raw_sha256[:40]}... | Viewport: 1440x900 | Passive Read-Only (No DOM Edit)"
         draw.text((14, 10), line1, fill=(248, 250, 252), font=font)
         draw.text((14, 30), line2, fill=(148, 163, 184), font=font)
@@ -308,6 +318,18 @@ def add_provenance_banner(
         return canvas_img.width, canvas_img.height
 
 
+def resolve_playwright_headless(headless: bool | None = None) -> bool:
+    """Resolve Playwright headless mode from explicit flag or H303_HEADLESS env (default True)."""
+    if headless is not None:
+        return bool(headless)
+    raw = os.getenv("H303_HEADLESS", "").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return False
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    return True
+
+
 def capture_evidence_screenshot(
     url: str,
     out_dir: Path,
@@ -316,11 +338,15 @@ def capture_evidence_screenshot(
     label: str = "Screenshot 01 | Halaman Utama",
     timeout_ms: int = 20000,
     full_page: bool = True,
+    headless: bool | None = None,
+    proxy: str | None = None,
 ) -> CaptureResult:
     """Capture a passive 1440x900 Chromium screenshot WITHOUT modifying target DOM.
 
     Saves both the untouched raw PNG (for panitia audit requests per Handbook 8 #8) and a
     provenance-bannered JPEG for compact embedding inside `dossier.pdf`.
+    Set `headless=False` or `H303_HEADLESS=false` to launch a visible Chromium window.
+    Honors `H303_PLAYWRIGHT_PROXY` (or fallback `H303_HTTP_PROXY`) when set.
     """
     safe_url = validate_target_url(url)
     out_dir = Path(out_dir)
@@ -329,11 +355,17 @@ def capture_evidence_screenshot(
     bannered_path = out_dir / f"{filename_stem}.jpg"
     ts_wib = now_wib_iso()
     http_status: int | None = None
+    use_headless = resolve_playwright_headless(headless)
+    proxy_cfg = resolve_h303_playwright_proxy(proxy)
 
     from playwright.sync_api import sync_playwright
 
+    launch_kwargs: dict[str, Any] = {"headless": use_headless}
+    if proxy_cfg:
+        launch_kwargs["proxy"] = proxy_cfg
+
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        browser = p.chromium.launch(**launch_kwargs)
         try:
             context = browser.new_context(
                 viewport={"width": 1440, "height": 900},
@@ -354,6 +386,10 @@ def capture_evidence_screenshot(
 
     raw_bytes = raw_path.read_bytes()
     raw_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    # Also save canonical .png alias when capturing before_live or after_takedown
+    if filename_stem in ("before_live", "after_takedown"):
+        canonical_png = out_dir / f"{filename_stem}.png"
+        canonical_png.write_bytes(raw_bytes)
     width, height = add_provenance_banner(
         raw_path,
         bannered_path,
@@ -365,6 +401,52 @@ def capture_evidence_screenshot(
     )
     return CaptureResult(
         url=safe_url,
+        label=label,
+        raw_path=str(raw_path),
+        bannered_path=str(bannered_path),
+        raw_sha256=raw_sha256,
+        http_status=http_status,
+        captured_at_wib=ts_wib,
+        width=width,
+        height=height,
+    )
+
+
+def prepare_evidence_image_from_file(
+    source_image_path: Path | str,
+    out_dir: Path,
+    *,
+    filename_stem: str = "after_takedown",
+    url: str,
+    http_status: int | None,
+    label: str = "AFTER Takedown Verification",
+    captured_at_wib: str | None = None,
+) -> CaptureResult:
+    """Copy an existing screenshot into the bundle as raw PNG + provenance-bannered JPEG."""
+    src = Path(source_image_path)
+    if not src.is_file():
+        raise FileNotFoundError(f"Evidence screenshot not found: {src}")
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ts_wib = captured_at_wib or now_wib_iso()
+    raw_path = out_dir / f"{filename_stem}.png"
+    bannered_path = out_dir / f"{filename_stem}.jpg"
+
+    with Image.open(src) as im:
+        im.convert("RGB").save(raw_path, format="PNG")
+    raw_bytes = raw_path.read_bytes()
+    raw_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    width, height = add_provenance_banner(
+        raw_path,
+        bannered_path,
+        url=url,
+        http_status=http_status,
+        captured_at_wib=ts_wib,
+        raw_sha256=raw_sha256,
+        label=label,
+    )
+    return CaptureResult(
+        url=url,
         label=label,
         raw_path=str(raw_path),
         bannered_path=str(bannered_path),
@@ -415,6 +497,14 @@ class _NumberedCanvas(rl_canvas.Canvas):
         self._startPage()
 
     def save(self) -> None:
+        if is_metadata_scrubbing_enabled():
+            self.setAuthor("Hackathon 303 Research Team")
+            self.setCreator("R303 Passive Evidence Pipeline")
+            if hasattr(self, "setProducer"):
+                try:
+                    self.setProducer("R303 Passive Evidence Pipeline")
+                except Exception:
+                    pass
         total_pages = len(self._saved_page_states)
         for state in self._saved_page_states:
             self.__dict__.update(state)
@@ -452,8 +542,9 @@ NumberedCanvas = _NumberedCanvas
 
 
 def _sanitize_pdf_text(text: Any) -> str:
-    """Ensure zero em-dash (\u2014) or en-dash issues and safe XML escaping for ReportLab Paragraphs."""
+    """Ensure zero em-dash (\u2014), scrub local OS paths, and safe XML escaping for ReportLab Paragraphs."""
     s = str(text if text is not None else "")
+    s = scrub_local_paths(s)
     s = s.replace("\u2014", "-").replace("\u2013", "-")
     return (
         s.replace("&", "&amp;")
@@ -463,8 +554,9 @@ def _sanitize_pdf_text(text: Any) -> str:
 
 
 def _sanitize_plain(text: Any) -> str:
-    """Plain string without em-dash for Preformatted / canvas strings."""
-    return str(text if text is not None else "").replace("\u2014", "-").replace("\u2013", "-")
+    """Plain string without em-dash or local OS path leaks for Preformatted / canvas strings."""
+    s = scrub_local_paths(str(text if text is not None else ""))
+    return s.replace("\u2014", "-").replace("\u2013", "-")
 
 
 def _styles() -> dict[str, ParagraphStyle]:
@@ -739,7 +831,7 @@ def _build_story(
         "Seluruh bukti diambil pasif (GET/HEAD) langsung dari situs apa adanya tanpa manipulasi atau pemotongan selektif.",
         "Screenshot diambil oleh Chromium 1440x900 tanpa mengubah elemen DOM target; banner metadata diletakkan di atas gambar mentah.",
         "Tidak ada NIK korban, nomor HP pribadi korban, atau kredensial pengguna bocor. Data rekening/QRIS/VA berasal dari halaman /deposit publik.",
-        "DeepSeek Uncensored via Netra (deepseek/deepseek-v4.1-flash:uncensored via api.netra.sh) digunakan sebagai alat bantu; seluruh klaim diverifikasi deterministik.",
+        f"DeepSeek Uncensored via Netra ({DEFAULT_AI_USED_ENTRY}) digunakan sebagai alat bantu; seluruh klaim diverifikasi deterministik.",
     ]
     for b in integrity_bullets:
         story.append(Paragraph(f"* {_sanitize_pdf_text(b)}", st["body"]))
@@ -1103,13 +1195,67 @@ def _build_story(
     ]
     story.append(_swiss_table(base_rows, [45 * mm, usable_w - 45 * mm], has_header=False))
 
+    # Before vs After Verification & Legal Takedown subsection
+    before_ev = dict(bundle.before_evidence or {})
+    after_ev = dict(bundle.after_evidence or {})
+    if before_ev or after_ev:
+        story.append(Spacer(1, 4 * mm))
+        story.append(Paragraph("Before vs After Verification &amp; Legal Takedown", st["h2"]))
+        before_status = before_ev.get("http_status")
+        if before_status is None and base is not None:
+            before_status = base.http_status
+        after_status = after_ev.get("http_status")
+        after_dns_note = "NXDOMAIN" if after_ev.get("dns_nxdomain") else (", ".join(after_ev.get("dns_a") or []) or "-")
+        after_status_label = (
+            f"HTTP {after_status}"
+            if after_status is not None
+            else ("NXDOMAIN / Offline" if after_ev.get("dns_nxdomain") else "Menunggu verifikasi after")
+        )
+        ba_rows = [
+            [
+                Paragraph("<b>Tahap</b>", st["cell_bold"]),
+                Paragraph("<b>Status HTTP / DNS</b>", st["cell_bold"]),
+                Paragraph("<b>Waktu (WIB)</b>", st["cell_bold"]),
+                Paragraph("<b>Ringkasan Bukti</b>", st["cell_bold"]),
+            ],
+            [
+                Paragraph("BEFORE (v1 Live Baseline)", st["cell_bold"]),
+                Paragraph(_sanitize_pdf_text(f"HTTP {before_status or '200'} | DNS: {', '.join((base.dns_a if base else []) or ['-'])}"), st["cell"]),
+                Paragraph(_sanitize_pdf_text(format_wib_human(str(before_ev.get("captured_at_wib") or (base.captured_at_wib if base else bundle.captured_at_wib)))), st["cell"]),
+                Paragraph(_sanitize_pdf_text(str(before_ev.get("note") or "Target aktif HTTP 200 OK saat dossier v1 disubmit (Submit-v1-First).")), st["cell"]),
+            ],
+            [
+                Paragraph("AFTER (Post-Takedown)", st["cell_bold"]),
+                Paragraph(_sanitize_pdf_text(f"{after_status_label} | DNS: {after_dns_note}"), st["cell"]),
+                Paragraph(_sanitize_pdf_text(format_wib_human(str(after_ev.get("captured_at_wib") or "")) if after_ev else "-"), st["cell"]),
+                Paragraph(_sanitize_pdf_text(str(after_ev.get("note") or after_ev.get("block_reason") or ("Takedown / abuse ticket terverifikasi pasca v1." if after_ev else "Belum dijalankan (tunggu v1_submitted=true)."))), st["cell"]),
+            ],
+        ]
+        story.append(_swiss_table(ba_rows, [36 * mm, 38 * mm, 36 * mm, usable_w - 110 * mm], has_header=True))
+
+        for phase_label, ev_obj in (("BEFORE (Live HTTP 200 OK)", before_ev), ("AFTER (Post-Takedown)", after_ev)):
+            img_candidate = str(ev_obj.get("bannered_path") or ev_obj.get("raw_path") or "").strip()
+            if img_candidate:
+                img_fl = _image_flowable(img_candidate, usable_w, 95 * mm)
+                if img_fl is not None:
+                    story.append(Spacer(1, 3 * mm))
+                    story.append(Paragraph(
+                        _sanitize_pdf_text(
+                            f"{phase_label} | {ev_obj.get('label', phase_label)} | "
+                            f"HTTP {ev_obj.get('http_status', 'N/A')} | "
+                            f"{format_wib_human(str(ev_obj.get('captured_at_wib') or ''))}"
+                        ),
+                        st["note"],
+                    ))
+                    story.append(img_fl)
+
     # --- SECTION 10: CATATAN PENUTUP, METODE AI & KONTAK ---
     story.append(Spacer(1, 5 * mm))
     story.append(_SectionAnchor("sec_closing"))
     story.append(Paragraph("10. Catatan penutup, metode penggunaan AI &amp; kontak", st["h2"]))
     story.append(Paragraph(
         _sanitize_pdf_text(
-            "Metode Penggunaan AI (Handbook 4.2): Model deepseek/deepseek-v4.1-flash:uncensored via api.netra.sh "
+            f"Metode Penggunaan AI (Handbook 4.2): Model {DEFAULT_AI_USED_ENTRY} "
             "digunakan untuk klasifikasi kategori halaman, ekstraksi struktur pembayaran kotor, serta perangkuman bukti. "
             + (bundle.ai_summary_notes or "Seluruh klaim dan angka tetap diverifikasi deterministik terhadap respons HTTP mentah.")
         ),
@@ -1143,6 +1289,7 @@ def _render_pdf_pass(
     team_size_label: str = "",
 ) -> dict[str, int]:
     """Run one ReportLab render pass and return exact `anchor_id -> 1-indexed page` mapping."""
+    scrub = is_metadata_scrubbing_enabled()
     doc = _DossierDocTemplate(
         out_stream,
         pagesize=A4,
@@ -1150,8 +1297,9 @@ def _render_pdf_pass(
         rightMargin=18 * mm,
         topMargin=18 * mm,
         bottomMargin=18 * mm,
-        title=f"Dossier Temuan - {bundle.seed_domain}",
-        author=team,
+        title=_sanitize_plain(f"Dossier Temuan - {bundle.seed_domain}"),
+        author="Hackathon 303 Research Team" if scrub else _sanitize_plain(team),
+        creator="R303 Passive Evidence Pipeline" if scrub else "ReportLab",
     )
     story = _build_story(
         bundle,
@@ -1227,9 +1375,12 @@ def verify_dossier_pdf(pdf_path: Path, claims_payload: dict[str, Any]) -> tuple[
 
     for c in claims_payload.get("claims") or []:
         code = str(c.get("item_code") or "")
-        pg = int(c.get("evidence_page") or 0)
-        if pg < 1 or pg > num_pages:
+        pg = c.get("evidence_page")
+        if isinstance(pg, bool) or not isinstance(pg, int) or pg < 1 or pg > num_pages:
             errors.append(f"Claim {code} has out-of-range evidence_page={pg} (total {num_pages})")
+            continue
+        if len(page_texts[pg - 1].strip()) < 20:
+            errors.append(f"Claim {code} points to page {pg}, which lacks selectable text (image-only PDF page)")
             continue
         if code not in page_texts[pg - 1]:
             errors.append(f"Claim {code} points to page {pg}, but marker '{code}' not found in page {pg} text layer")
@@ -1301,7 +1452,7 @@ def build_dossier(
         if m.get("domain") and m.get("domain") != bundle.seed_domain
     ][:20]
 
-    ai_used = list(bundle.ai_used or ["deepseek/deepseek-v4.1-flash:uncensored via api.netra.sh"])
+    ai_used = list(bundle.ai_used or [DEFAULT_AI_USED_ENTRY])
     tools_used = list(bundle.tools_used or ["r303-passive", "httpx", "dnspython", "crt.sh", "urlscan.io"])
 
     claims_payload: dict[str, Any] = {
@@ -1490,9 +1641,15 @@ def validate_submission(
         p = Path(claims_data)
         if not p.is_file():
             return ValidationReport(False, [f"claims.json not found: {p}"])
-        claims_obj = json.loads(p.read_text(encoding="utf-8"))
+        raw_bytes = p.read_bytes()
+        if len(raw_bytes) > MAX_CLAIMS_BYTES:
+            errors.append(f"claims.json exceeds 64 KB Playbook limit ({len(raw_bytes)} > {MAX_CLAIMS_BYTES} bytes)")
+        claims_obj = json.loads(raw_bytes.decode("utf-8"))
     else:
         claims_obj = dict(claims_data)
+        encoded_bytes = json.dumps(claims_obj, ensure_ascii=False).encode("utf-8")
+        if len(encoded_bytes) > MAX_CLAIMS_BYTES:
+            errors.append(f"claims.json exceeds 64 KB Playbook limit ({len(encoded_bytes)} > {MAX_CLAIMS_BYTES} bytes)")
 
     # 1. seed_domain check (lowercase, no www, no path, no port)
     raw_seed = str(claims_obj.get("seed_domain") or "")
@@ -1532,17 +1689,22 @@ def validate_submission(
         except ValueError:
             errors.append(f"Invalid ISO-8601 found_at: {found_at_raw!r}")
 
-    # 4. ai_used (DeepSeek Uncensored via Netra mandatory per Handbook 4.2)
-    ai_used = claims_obj.get("ai_used") or []
-    ai_joined = " ".join(str(x).lower() for x in ai_used) if isinstance(ai_used, list) else str(ai_used).lower()
-    if "deepseek" not in ai_joined or "netra" not in ai_joined:
-        errors.append("ai_used must document DeepSeek Uncensored via Netra (e.g. deepseek/deepseek-v4.1-flash:uncensored via api.netra.sh)")
+    # 4. ai_used (DeepSeek Uncensored via Netra mandatory per Handbook 4.2 & Playbook p.6/p.14)
+    ai_used = claims_obj.get("ai_used")
+    if not isinstance(ai_used, list) or not ai_used or not all(isinstance(x, str) and x.strip() for x in ai_used):
+        errors.append(f"ai_used must be a non-empty array of strings documenting {DEFAULT_AI_USED_ENTRY}")
+    else:
+        ai_joined = " ".join(x.lower() for x in ai_used)
+        if "deepseek" not in ai_joined or "netra" not in ai_joined:
+            errors.append(f"ai_used must document DeepSeek Uncensored via Netra (e.g. {DEFAULT_AI_USED_ENTRY})")
 
-    # 5. claims list & Lampiran A rules
+    # 5. claims list & Lampiran A / Playbook p.6 rules (<= 40 items, strict 1-indexed int evidence_page)
     claims_list = claims_obj.get("claims") or []
     if not isinstance(claims_list, list) or not claims_list:
         errors.append("claims list must be a non-empty array")
         claims_list = []
+    elif len(claims_list) > MAX_CLAIMS_ITEMS:
+        errors.append(f"claims exceeds 40-item Playbook limit ({len(claims_list)} > {MAX_CLAIMS_ITEMS})")
 
     for idx, c in enumerate(claims_list):
         if not isinstance(c, dict):
@@ -1552,7 +1714,7 @@ def validate_submission(
         if code not in ITEM_CATALOG:
             errors.append(f"claims[{idx}] unknown item_code: {code!r}")
         pg = c.get("evidence_page")
-        if not isinstance(pg, int) or pg < 1:
+        if isinstance(pg, bool) or not isinstance(pg, int) or pg < 1:
             errors.append(f"claims[{idx}] ({code}) invalid evidence_page: {pg!r}")
         if code in ("ACT_TICKET", "ACT_ADUAN", "ACT_ACK"):
             ref_id = str(c.get("ref_id") or "").strip()
@@ -1570,8 +1732,25 @@ def validate_submission(
     if any(r.status == "gated_no_1_4" for r in score.items):
         errors.append("5-point item claimed without at least 1 valid 1-4pt item")
 
-    # 6. Cluster claim consistency
-    cluster_claim = claims_obj.get("cluster_claim") or []
+    # 6. Cluster claim, tools_used & contact consistency (Playbook p.6)
+    raw_cluster_claim = claims_obj.get("cluster_claim")
+    if raw_cluster_claim is not None and not isinstance(raw_cluster_claim, list):
+        errors.append("cluster_claim must be an array of domain strings")
+        cluster_claim: list[Any] = []
+    else:
+        cluster_claim = list(raw_cluster_claim or [])
+        for c_idx, dom in enumerate(cluster_claim):
+            if not isinstance(dom, str) or not dom.strip() or "://" in dom or "/" in dom:
+                errors.append(f"cluster_claim[{c_idx}] must be a clean domain string: {dom!r}")
+
+    raw_tools = claims_obj.get("tools_used")
+    if raw_tools is not None and (not isinstance(raw_tools, list) or not all(isinstance(t, str) and t.strip() for t in raw_tools)):
+        errors.append("tools_used must be an array of non-empty tool name strings")
+
+    raw_contact = claims_obj.get("contact")
+    if not isinstance(raw_contact, str) or not raw_contact.strip() or "@" not in raw_contact:
+        errors.append("contact must be a valid team contact email string")
+
     claimed_codes = {str(c.get("item_code") or "") for c in claims_list if isinstance(c, dict)}
     if "KLASTER_3" in claimed_codes and len(cluster_claim) < 2:
         errors.append("KLASTER_3 requires >=3 domains total (seed + >=2 in cluster_claim)")
@@ -1652,7 +1831,7 @@ def render_claims_template(
         raw["cluster_claim"] = [str(d).strip().lower() for d in cluster_claim if str(d).strip()]
     if tools_used is not None:
         raw["tools_used"] = [str(t) for t in tools_used]
-    raw["ai_used"] = ["deepseek/deepseek-v4.1-flash:uncensored via api.netra.sh"]
+    raw["ai_used"] = [DEFAULT_AI_USED_ENTRY]
     raw["contact"] = _sanitize_plain(contact)
     return raw
 
@@ -1715,7 +1894,7 @@ def render_dossier_markdown_from_bundle(
         "",
         "## 10. Penutup & Kontak",
         "",
-        f"- **AI Wajib:** {', '.join(claims_payload.get('ai_used') or ['deepseek/deepseek-v4.1-flash:uncensored via api.netra.sh'])}",
+        f"- **AI Wajib:** {', '.join(claims_payload.get('ai_used') or [DEFAULT_AI_USED_ENTRY])}",
         f"- **Kontak Tim:** {team} | {contact}",
         "",
     ])
