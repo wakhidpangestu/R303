@@ -1,0 +1,1149 @@
+"""FastAPI Enterprise Threat Intelligence Workbench for R303 OS // v3.2 (WebGL Three.js 3D Unified Network + Asyncio Instant-Cancel)."""
+
+from __future__ import annotations
+
+import asyncio
+import csv
+import io
+import json
+import threading
+import time
+from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse, PlainTextResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from r303 import pipeline
+from r303.ai_verifier import run_deep_forensic_second_opinion, test_second_opinion_health
+from r303.arsenal import (
+    build_deep_osint_dossier,
+    get_arsenal_status,
+    run_arsenal_tool,
+)
+from r303.autosubmitter import AutosubmitController, SubmitFormConfig
+from r303.config import (
+    ensure_windows_utf8_and_proactor,
+    kill_active_job_subprocesses,
+    settings,
+)
+from r303.db import VaultDB
+from r303.engines.feed_harvester import run_feed_harvester
+from r303.engines.goldmine_pivots import run_goldmine_pivots
+from r303.engines.gov_edu_hunter import run_gov_edu_hunter
+from r303.engines.mirror_expander import run_mirror_expander
+from r303.engines.verifier import run_multipass_verification, run_verifier
+from r303.telemetry import clear_logs, emit_log, get_logs_since
+from r303.trustpositif import TrustPositifCache
+from r303.workbench_ui import WORKBENCH_HTML
+
+ensure_windows_utf8_and_proactor()
+
+
+class BatchCreateRequest(BaseModel):
+    size: int = 20
+    tier: int | None = None
+    category: str | None = "ALL"
+    only_bounty_locked: bool = False
+
+
+class BatchStatusRequest(BaseModel):
+    status: str
+
+
+class UrlStatusRequest(BaseModel):
+    canonical_key: str
+    status: str
+
+
+class BulkUrlsRequest(BaseModel):
+    action: str
+    canonical_keys: list[str]
+
+
+class TargetPivotRequest(BaseModel):
+    canonical_key: str
+    action: str
+
+
+class EngineRunRequest(BaseModel):
+    limit: int = 120
+    use_stealth: bool = False
+    use_ai: bool = True
+
+
+class ArsenalRunRequest(BaseModel):
+    tool_id: str
+    target: str = ""
+    ingest_to_vault: bool = True
+
+
+class ValidateUrlsRequest(BaseModel):
+    raw_text: str
+    auto_verify_3x: bool = True
+
+
+class SettingsUpdateRequest(BaseModel):
+    updates: dict[str, str]
+
+
+class AutosubmitStartRequest(BaseModel):
+    duration_minutes: float = 24 * 60
+    form_action: str = ""
+    links_field: str = "links"
+    submit_field: str = ""
+    submit_value: str = ""
+    link_separator: str = "\n"
+    note_field: str = ""
+    cookie: str = ""
+    referer: str = ""
+
+
+_JOB_LOCK = threading.Lock()
+_JOB_SEQ = 0
+_CURRENT_STOP: threading.Event | None = None
+_JOB_STATE: dict[str, Any] = {
+    "job_id": 0,
+    "task": None,
+    "running": False,
+    "engine": None,
+    "stage": 5,
+    "started_at": None,
+    "finished_at": None,
+    "last_result": None,
+    "error": None,
+}
+
+DASHBOARD_HTML = WORKBENCH_HTML
+
+
+def _public_job_view() -> dict[str, Any]:
+    with _JOB_LOCK:
+        return {
+            "running": _JOB_STATE["running"],
+            "engine": _JOB_STATE["engine"],
+            "stage": _JOB_STATE["stage"],
+            "started_at": _JOB_STATE["started_at"],
+            "finished_at": _JOB_STATE["finished_at"],
+            "last_result": _JOB_STATE["last_result"],
+            "error": _JOB_STATE["error"],
+        }
+
+
+def _set_job_stage(job_id: int, stage: int) -> None:
+    with _JOB_LOCK:
+        if _JOB_STATE.get("job_id") == job_id and _JOB_STATE["running"]:
+            _JOB_STATE["stage"] = stage
+
+
+async def _run_bounded_step(
+    step_label: str,
+    step_stop: threading.Event,
+    step_timeout_sec: float,
+    step_fn: Callable[..., Any],
+    /,
+    *args: Any,
+    **kwargs: Any,
+) -> Any:
+    """Run a sync engine function in a worker thread with strict asyncio.wait_for timeout and instant cancellation."""
+    if step_stop.is_set():
+        raise asyncio.CancelledError()
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(step_fn, *args, **kwargs), timeout=step_timeout_sec)
+    except asyncio.TimeoutError:
+        emit_log("system", f"Step '{step_label}' reached {step_timeout_sec:.0f}s time budget; advancing cleanly.", "WARN")
+        return {"found": 0, "inserted": 0, "timed_out": True}
+
+
+def _start_async_job(
+    name: str,
+    initial_stage: int,
+    coro_builder: Callable[[int, threading.Event], Awaitable[Any]],
+) -> dict[str, Any]:
+    global _JOB_SEQ, _CURRENT_STOP
+    with _JOB_LOCK:
+        if _JOB_STATE["running"]:
+            raise HTTPException(status_code=409, detail=f"Task sedang berjalan: {_JOB_STATE['engine']}")
+        _JOB_SEQ += 1
+        my_job_id = _JOB_SEQ
+        stop_ev = threading.Event()
+        _CURRENT_STOP = stop_ev
+        _JOB_STATE.update({
+            "job_id": my_job_id,
+            "task": None,
+            "running": True,
+            "engine": name,
+            "stage": initial_stage,
+            "started_at": datetime.now(timezone.utc).isoformat(),
+            "finished_at": None,
+            "last_result": None,
+            "error": None,
+        })
+
+    async def _runner() -> None:
+        ensure_windows_utf8_and_proactor()
+        try:
+            res = await coro_builder(my_job_id, stop_ev)
+            with _JOB_LOCK:
+                if _JOB_STATE.get("job_id") == my_job_id:
+                    _JOB_STATE["last_result"] = res
+                    _JOB_STATE["stage"] = 5
+            emit_log("system", f"Task '{name}' selesai dengan sukses.", "LOCK")
+        except asyncio.CancelledError:
+            stop_ev.set()
+            kill_active_job_subprocesses()
+            with _JOB_LOCK:
+                if _JOB_STATE.get("job_id") == my_job_id:
+                    _JOB_STATE["running"] = False
+                    _JOB_STATE["stage"] = 0
+                    _JOB_STATE["finished_at"] = datetime.now(timezone.utc).isoformat()
+            emit_log("autopilot", "[autopilot] Task cancelled immediately by user.", "WARN")
+            raise
+        except Exception as exc:
+            emit_log("system", f"Background task {name} error: {exc}", "WARN")
+            with _JOB_LOCK:
+                if _JOB_STATE.get("job_id") == my_job_id:
+                    _JOB_STATE["error"] = str(exc)
+        finally:
+            with _JOB_LOCK:
+                if _JOB_STATE.get("job_id") == my_job_id and _JOB_STATE["running"]:
+                    _JOB_STATE["running"] = False
+                    _JOB_STATE["stage"] = 5
+                    _JOB_STATE["finished_at"] = datetime.now(timezone.utc).isoformat()
+
+    task = asyncio.get_running_loop().create_task(_runner())
+    with _JOB_LOCK:
+        if _JOB_STATE.get("job_id") == my_job_id:
+            _JOB_STATE["task"] = task
+
+    return {"ok": True, "started": True, "engine": name}
+
+
+# ---------------------------------------------------------------------------
+# Realtime server-push plumbing for /ws/live
+#
+# The dashboard used to poll /api/stats, /api/logs and /api/jobs on short timers.
+# /api/stats alone rebuilds the whole 3D graph (1.6-2.0s on the demo vault), so the
+# requests queued up during a live demo. The socket below pushes one compact frame
+# per tick instead, and the expensive stats build is cached so REST clients rarely
+# pay for it either.
+# ---------------------------------------------------------------------------
+
+_LIVE_TICK_SECONDS = 1.75
+_LIVE_FRAME_NODE_LIMIT = 80
+_STATS_CACHE_TTL_SECONDS = 10.0
+
+# Dedicated pool for the ~10ms live-counter queries. Kept separate from the
+# default executor, which the discovery pipeline saturates with scrapers.
+_LIVE_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="r303-live")
+
+_STATS_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_STATS_CACHE_LOCK = threading.Lock()
+_STATS_BUILD_LOCK = threading.Lock()
+
+
+def _cached_full_stats(vault: VaultDB, ttl: float = _STATS_CACHE_TTL_SECONDS) -> dict[str, Any]:
+    """Full ``vault.get_stats()`` payload, re-used for ``ttl`` seconds.
+
+    A single build lock means N simultaneous callers trigger ONE expensive graph
+    rebuild (and the rest are served from cache), which is what removes the
+    request pile-up during the demo moment.
+    """
+    key = str(vault.db_path)
+    now = time.monotonic()
+    with _STATS_CACHE_LOCK:
+        hit = _STATS_CACHE.get(key)
+        if hit is not None and (now - hit[0]) < ttl:
+            return hit[1]
+
+    with _STATS_BUILD_LOCK:
+        with _STATS_CACHE_LOCK:
+            hit = _STATS_CACHE.get(key)
+            if hit is not None and (time.monotonic() - hit[0]) < ttl:
+                return hit[1]
+        value = vault.get_stats()
+        with _STATS_CACHE_LOCK:
+            _STATS_CACHE[key] = (time.monotonic(), value)
+        return value
+
+
+def _cheap_stats(vault: VaultDB) -> dict[str, Any]:
+    """Compact, indexed-only vault counters (~10ms) for the live socket.
+
+    Deliberately avoids ``get_stats()``: no graph rebuild, no favicon/TLS scans,
+    no TrustPositif file read. Every query below is a COUNT / GROUP BY over
+    indexed columns, safe to run every ~2s.
+    """
+    with vault._connect() as conn:
+        total = int(conn.execute("SELECT COUNT(*) FROM urls").fetchone()[0])
+        by_status = {
+            str(r[0]): int(r[1])
+            for r in conn.execute("SELECT status, COUNT(*) FROM urls GROUP BY status").fetchall()
+        }
+        by_grade = {
+            str(r[0]): int(r[1])
+            for r in conn.execute("SELECT verify_grade, COUNT(*) FROM urls GROUP BY verify_grade").fetchall()
+        }
+        by_category = {
+            str(r[0]): int(r[1])
+            for r in conn.execute("SELECT category, COUNT(*) FROM urls GROUP BY category").fetchall()
+        }
+        tier1_ready = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM urls WHERE status = 'VERIFIED' AND tier = 1 AND batch_id IS NULL"
+            ).fetchone()[0]
+        )
+        tier2_ready = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM urls WHERE status = 'VERIFIED' AND tier = 2 AND batch_id IS NULL"
+            ).fetchone()[0]
+        )
+        bounty_locked_ready = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM urls WHERE status = 'VERIFIED' "
+                "AND verify_grade = 'BOUNTY_LOCKED_3X' AND batch_id IS NULL"
+            ).fetchone()[0]
+        )
+
+    verified_total = by_status.get("VERIFIED", 0) + by_status.get("SUBMITTED", 0)
+    return {
+        "total": total,
+        "verified_total": verified_total,
+        "bounty_locked_ready": bounty_locked_ready,
+        "bounty_locked_total": by_grade.get("BOUNTY_LOCKED_3X", 0),
+        "tier1_ready": tier1_ready,
+        "tier2_ready": tier2_ready,
+        "candidate": by_status.get("CANDIDATE", 0),
+        "submitted": by_status.get("SUBMITTED", 0),
+        "dead_or_rejected": by_status.get("DEAD", 0) + by_status.get("REJECTED", 0),
+        "by_status": by_status,
+        "by_grade": by_grade,
+        "by_category": by_category,
+    }
+
+
+def _recent_discovered(vault: VaultDB, after_rowid: int, limit: int = _LIVE_FRAME_NODE_LIMIT) -> list[dict[str, Any]]:
+    """Newest rows above ``after_rowid`` (rowid = insertion order), oldest first.
+
+    New rows always get a higher rowid (``INSERT ... ON CONFLICT DO NOTHING``),
+    so this is an index-ordered range probe, not a sort.
+    """
+    with vault._connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT rowid AS row_id, canonical_key, host, root_domain, category,
+                   heuristic_score, discovered_at, status, tier, verify_grade
+            FROM urls
+            WHERE rowid > ?
+            ORDER BY rowid DESC
+            LIMIT ?
+            """,
+            (int(after_rowid), int(limit)),
+        ).fetchall()
+    return [dict(r) for r in reversed(rows)]
+
+
+def _max_rowid(vault: VaultDB) -> int:
+    with vault._connect() as conn:
+        return int(conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM urls").fetchone()[0])
+
+
+class _PipelineStatusCache:
+    """Loop-independent snapshot of ``pipeline.status()``.
+
+    The orchestrator's engine coroutines (hundreds of concurrent httpx/DNS
+    tasks) saturate the event loop during a cycle, so even a pure in-memory
+    ``pipeline.status()`` call from a route can wait ~5s. This daemon thread
+    refreshes the dict once a second and routes read the snapshot instead, so
+    the HUD's Start/Stop button and live pill stay responsive during discovery.
+    """
+
+    def __init__(self, refresh_seconds: float = 1.0) -> None:
+        self._refresh = refresh_seconds
+        self._lock = threading.Lock()
+        self._snapshot: dict[str, Any] = pipeline.status()
+        self._thread: threading.Thread | None = None
+        self._stop = threading.Event()
+
+    def get(self) -> dict[str, Any]:
+        self._ensure_thread()
+        with self._lock:
+            return dict(self._snapshot)
+
+    def refresh_now(self) -> dict[str, Any]:
+        """Force a fresh snapshot (used right after start/stop actions)."""
+        try:
+            snap = pipeline.status()
+            with self._lock:
+                self._snapshot = snap
+                return dict(snap)
+        except Exception:
+            return self.get()
+
+    def _ensure_thread(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._thread = threading.Thread(
+            target=self._run, name="r303-pipeline-status", daemon=True
+        )
+        self._thread.start()
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                snap = pipeline.status()
+                with self._lock:
+                    self._snapshot = snap
+            except Exception:
+                pass
+            self._stop.wait(self._refresh)
+
+
+_PIPELINE_STATUS = _PipelineStatusCache()
+
+
+class _LiveBroadcastHub:
+    """One DB poll per tick, shared by every connected /ws/live client.
+
+    The producer builds a frame ~every 1.75s and stores it as ``latest``. Each
+    connection only awaits its own loop and forwards the frame when ``seq``
+    advances. DB cost is flat no matter how many tabs watch the 3D view.
+
+    The producer runs on its OWN dedicated thread, not ``asyncio.to_thread``:
+    the default executor is shared with every engine/verification step the
+    pipeline runs, so during a heavy discovery cycle a queued tick could wait
+    seconds behind scrapers. The live view must keep ticking through that.
+    """
+
+    def __init__(self, vault: VaultDB) -> None:
+        self._vault = vault
+        self._clients = 0
+        self._task: asyncio.Task[Any] | None = None
+        self._thread: threading.Thread | None = None
+        self._thread_stop = threading.Event()
+        self._seq = 0
+        self._latest: dict[str, Any] | None = None
+        self._log_cursor = 0
+        self._node_cursor = 0
+
+    # -- subscription lifecycle -------------------------------------------------
+    def open_client(self) -> None:
+        self._clients += 1
+        if self._clients == 1:
+            self._reset_cursors()
+            self._task = asyncio.get_running_loop().create_task(self._run())
+            emit_log("live", "Realtime 3D WebSocket bridge armed â€” server-push live frames", "LOCK")
+
+    def close_client(self) -> None:
+        self._clients = max(0, self._clients - 1)
+        if self._clients == 0:
+            self._thread_stop.set()
+            task, self._task = self._task, None
+            if task is not None and not task.done():
+                task.cancel()
+            emit_log("live", "Realtime 3D WebSocket bridge idle â€” no viewers connected", "WARN")
+
+    @property
+    def client_count(self) -> int:
+        return self._clients
+
+    @property
+    def seq(self) -> int:
+        return self._seq
+
+    @property
+    def latest(self) -> dict[str, Any] | None:
+        return self._latest
+
+    def _reset_cursors(self) -> None:
+        logs = get_logs_since(since_id=0, limit=1)
+        self._log_cursor = int(logs[-1]["id"]) if logs else 0
+        self._node_cursor = _max_rowid(self._vault)
+
+    # -- frame assembly ---------------------------------------------------------
+    def _tick_frame(self) -> dict[str, Any]:
+        """Runs on the hub's dedicated thread (SQLite work stays off the loop)."""
+        events = get_logs_since(since_id=self._log_cursor, limit=200)
+        if events:
+            self._log_cursor = int(events[-1]["id"])
+
+        new_nodes = _recent_discovered(self._vault, self._node_cursor)
+        if new_nodes:
+            # Jump the cursor to the newest rowid so a burst of discoveries is
+            # not replayed frame-by-frame for minutes.
+            self._node_cursor = max(int(n["row_id"]) for n in new_nodes)
+
+        self._seq += 1
+        return {
+            "type": "frame",
+            "seq": self._seq,
+            "server_time": round(time.time(), 3),
+            "pipeline": _PIPELINE_STATUS.get(),
+            "job": _public_job_view(),
+            "stats": _cheap_stats(self._vault),
+            "events": events,
+            "new_nodes": new_nodes,
+        }
+
+    def hello_frame(self) -> dict[str, Any]:
+        """First frame for a freshly connected tab: full state, no animation backlog."""
+        return {
+            "type": "hello",
+            "seq": self._seq,
+            "server_time": round(time.time(), 3),
+            "pipeline": _PIPELINE_STATUS.get(),
+            "job": _public_job_view(),
+            "stats": _cheap_stats(self._vault),
+            "events": get_logs_since(since_id=0, limit=120),
+            "new_nodes": [],
+        }
+
+    def _producer_thread(self) -> None:
+        while not self._thread_stop.is_set():
+            t0 = time.monotonic()
+            try:
+                self._latest = self._tick_frame()
+            except Exception as exc:  # keep the socket alive on transient DB hiccups
+                emit_log("live", f"Live frame build failed: {type(exc).__name__}: {exc}", "WARN")
+            elapsed = time.monotonic() - t0
+            self._thread_stop.wait(max(0.05, _LIVE_TICK_SECONDS - elapsed))
+
+    async def _run(self) -> None:
+        self._thread_stop.clear()
+        self._thread = threading.Thread(
+            target=self._producer_thread, name="r303-live-hub", daemon=True
+        )
+        self._thread.start()
+        try:
+            # The async task only supervises the thread's lifetime.
+            while self._clients:
+                await asyncio.sleep(0.5)
+        except asyncio.CancelledError:
+            raise
+        finally:
+            self._thread_stop.set()
+            self._thread = None
+            self._task = None
+
+
+def create_app(db: VaultDB | None = None) -> FastAPI:
+    vault = db or VaultDB()
+    # Keep the submit ledger beside whichever vault this app serves (prod DB or a test tmp DB).
+    autosubmit = AutosubmitController(vault, state_dir=vault.db_path.parent)
+    app = FastAPI(title="R303 OS // v3.2 Workbench", version="3.2.0")
+    hub = _LiveBroadcastHub(vault)
+    static_dir = Path(__file__).resolve().parent / "static"
+    static_dir.mkdir(parents=True, exist_ok=True)
+    app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
+
+    @app.get("/", response_class=HTMLResponse)
+    def index() -> str:
+        return WORKBENCH_HTML
+
+    @app.get("/favicon.ico")
+    def favicon() -> Response:
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+            '<rect width="32" height="32" rx="6" fill="#090B0E"/>'
+            '<circle cx="16" cy="16" r="9" fill="none" stroke="#10B981" stroke-width="2.5"/>'
+            '<circle cx="16" cy="16" r="3" fill="#10B981"/></svg>'
+        )
+        return Response(content=svg, media_type="image/svg+xml")
+
+    @app.get("/api/stats")
+    def api_stats() -> dict[str, Any]:
+        return _cached_full_stats(vault)
+
+    @app.get("/api/stats/live")
+    async def api_stats_live() -> dict[str, Any]:
+        """Compact counters for the realtime HUD (~10ms, no graph rebuild).
+
+        Dispatched to a private executor so it can never queue behind the
+        pipeline's scrapers in the shared default threadpool.
+        """
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(_LIVE_EXECUTOR, _cheap_stats, vault)
+
+    # ------------------------------------------------------------------
+    # Continuous discovery orchestrator control (r303.pipeline)
+    # ------------------------------------------------------------------
+    @app.get("/api/pipeline/status")
+    async def api_pipeline_status() -> dict[str, Any]:
+        # Snapshot served from a daemon thread, NOT a live pipeline.status() call:
+        # the orchestrator saturates the event loop during a cycle, which used to
+        # stall this route for ~5-7s right when the demo needs the HUD.
+        return _PIPELINE_STATUS.get()
+
+    @app.post("/api/pipeline/start")
+    async def api_pipeline_start() -> dict[str, Any]:
+        # pipeline.start() needs a running loop -> must be called from the async handler.
+        state = pipeline.start()
+        emit_log("pipeline", "Continuous discovery pipeline start requested from Workbench UI", "LOCK")
+        return {"ok": True, **_PIPELINE_STATUS.refresh_now()}
+
+    @app.post("/api/pipeline/stop")
+    async def api_pipeline_stop() -> dict[str, Any]:
+        await pipeline.stop()
+        # Refresh the cached snapshot immediately so the HUD flips without waiting
+        # for the next background poll to notice.
+        return {"ok": True, **_PIPELINE_STATUS.refresh_now()}
+
+    # ------------------------------------------------------------------
+    # Realtime server-push: one frame ~every 1.75s (stats + logs + new nodes)
+    # ------------------------------------------------------------------
+    @app.websocket("/ws/live")
+    async def ws_live(ws: WebSocket) -> None:
+        await ws.accept()
+        hub.open_client()
+        disconnected = asyncio.Event()
+        last_seq = -1
+
+        async def _drain_client() -> None:
+            # Never cancel ws.receive() from the outside: Starlette's ASGI receive
+            # stream is not safe to interrupt mid-await, so let it finish and signal.
+            try:
+                while True:
+                    await ws.receive()
+            except (WebSocketDisconnect, RuntimeError, ConnectionError):
+                pass
+            except Exception:
+                pass
+            finally:
+                disconnected.set()
+
+        reader = asyncio.create_task(_drain_client())
+        try:
+            await ws.send_json(hub.hello_frame())
+            while True:
+                frame = hub.latest
+                if frame is not None and int(frame["seq"]) > last_seq:
+                    last_seq = int(frame["seq"])
+                    await ws.send_json(frame)
+                    continue
+                try:
+                    await asyncio.wait_for(disconnected.wait(), timeout=0.25)
+                    break
+                except asyncio.TimeoutError:
+                    continue
+        except (WebSocketDisconnect, RuntimeError, ConnectionError):
+            pass
+        finally:
+            reader.cancel()
+            try:
+                await reader
+            except (asyncio.CancelledError, Exception):
+                pass
+            hub.close_client()
+            try:
+                await ws.close()
+            except (RuntimeError, ConnectionError):
+                pass
+
+    @app.get("/api/logs")
+    def api_logs(since: int = Query(default=0, ge=0), limit: int = Query(default=150, ge=1, le=500)) -> list[dict[str, Any]]:
+        return get_logs_since(since_id=since, limit=limit)
+
+    @app.get("/api/logs/stream")
+    async def api_logs_stream(since: int = Query(default=0, ge=0)) -> StreamingResponse:
+        async def _event_gen() -> Any:
+            cursor = since
+            for _ in range(120):
+                batch = get_logs_since(since_id=cursor, limit=100)
+                if batch:
+                    cursor = batch[-1]["id"]
+                    yield f"data: {json.dumps(batch)}\n\n"
+                await asyncio.sleep(1.0)
+
+        return StreamingResponse(_event_gen(), media_type="text/event-stream")
+
+    @app.post("/api/logs/clear")
+    def api_logs_clear() -> dict[str, int]:
+        return {"cleared": clear_logs()}
+
+    @app.get("/api/urls")
+    def api_urls(
+        status: str | None = Query(default=None),
+        tier: int | None = Query(default=None),
+        category: str | None = Query(default=None),
+        source: str | None = Query(default=None),
+        favicon_hash: str | None = Query(default=None),
+        root_domain: str | None = Query(default=None),
+        gov_edu_only: bool = Query(default=False),
+        cluster_id: str | None = Query(default=None),
+        verify_grade: str | None = Query(default=None),
+        search: str | None = Query(default=None),
+        limit: int = Query(default=100, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+    ) -> list[dict[str, Any]]:
+        return vault.query_urls(
+            status=status,
+            tier=tier,
+            category=category,
+            source=source,
+            favicon_hash=favicon_hash,
+            root_domain=root_domain,
+            gov_edu_only=gov_edu_only,
+            cluster_id=cluster_id,
+            verify_grade=verify_grade,
+            search=search,
+            limit=limit,
+            offset=offset,
+        )
+
+    @app.get("/api/urls/detail")
+    def api_url_detail(
+        canonical_key: str = Query(...),
+        allow_missing: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        detail = vault.get_target_detail(canonical_key)
+        if not detail:
+            if allow_missing:
+                return {"found": False, "canonical_key": canonical_key}
+            raise HTTPException(status_code=404, detail="Target not found in Vault")
+        detail["found"] = True
+        return detail
+
+    @app.post("/api/urls/status")
+    def api_mark_url(req: UrlStatusRequest) -> dict[str, Any]:
+        ok = vault.mark_url_status(req.canonical_key, req.status)
+        if not ok:
+            raise HTTPException(status_code=404, detail="URL not found")
+        return {"ok": True, "canonical_key": req.canonical_key, "status": req.status.upper()}
+
+    @app.post("/api/urls/bulk")
+    async def api_bulk_urls(req: BulkUrlsRequest) -> dict[str, Any]:
+        act = req.action.lower().strip()
+        keys = [k.strip() for k in req.canonical_keys if k.strip()][:200]
+        if not keys:
+            return {"ok": True, "updated": 0}
+
+        if act == "reject":
+            cnt = await asyncio.to_thread(vault.bulk_mark_status, keys, "REJECTED")
+            emit_log("vault", f"Bulk rejected {cnt} targets", "INFO")
+            return {"ok": True, "action": act, "updated": cnt}
+        if act == "claimed":
+            cnt = await asyncio.to_thread(vault.bulk_mark_status, keys, "CLAIMED_OTHER")
+            return {"ok": True, "action": act, "updated": cnt}
+        if act == "verify_3x":
+            capped = keys[:20]
+            return _start_async_job(
+                "bulk_verify_3x",
+                3,
+                lambda _jid, sev: _run_bounded_step(
+                    "bulk_verify_3x",
+                    sev,
+                    20.0,
+                    run_multipass_verification,
+                    vault,
+                    canonical_keys=capped,
+                    limit=len(capped),
+                    jitter_seconds=0.3,
+                    use_stealth=False,
+                    stop_event=sev,
+                ),
+            )
+        if act == "expand_mirrors":
+            capped = keys[:20]
+            return _start_async_job(
+                "bulk_mirror_expander",
+                2,
+                lambda _jid, sev: _run_bounded_step(
+                    "bulk_mirror_expander",
+                    sev,
+                    15.0,
+                    run_mirror_expander,
+                    vault,
+                    limit=len(capped),
+                    seed_keys=capped,
+                    stop_event=sev,
+                ),
+            )
+        raise HTTPException(status_code=400, detail=f"Unsupported bulk action: {req.action}")
+
+    @app.post("/api/urls/pivot")
+    def api_url_pivot(req: TargetPivotRequest) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        ckey = req.canonical_key.strip()
+        act = req.action.lower().strip()
+        detail = vault.get_target_detail(ckey)
+        if not detail:
+            raise HTTPException(status_code=404, detail="Target not found")
+
+        if act == "reverify_3x":
+            res = run_multipass_verification(vault, canonical_keys=[ckey], limit=1, jitter_seconds=0.3)
+            updated = vault.get_target_detail(ckey) or detail
+            return {
+                "ok": True,
+                "action": act,
+                "elapsed_ms": int((time.perf_counter() - t0) * 1000),
+                "summary": res,
+                "verify_grade": updated.get("verify_grade"),
+                "verify_passes": updated.get("verify_passes"),
+                "status": updated.get("status"),
+                "http_status": updated.get("http_status"),
+                "score": updated.get("heuristic_score"),
+            }
+        if act == "inspect_scrapling":
+            res = run_arsenal_tool(vault, tool_id="scrapling_stealth", target=ckey, ingest_to_vault=True)
+            res["action"] = act
+            return res
+        if act == "full_xray":
+            dossier = build_deep_osint_dossier(ckey, db=vault)
+            dossier["action"] = act
+            return dossier
+        if act == "pivot_subfinder":
+            res = run_arsenal_tool(vault, tool_id="subfinder", target=ckey, ingest_to_vault=True)
+            res["action"] = act
+            return res
+        if act == "ai_opinion":
+            opinion = run_deep_forensic_second_opinion(detail, fetch_live=True)
+            opinion["action"] = act
+            vault.update_verification(
+                ckey,
+                status=detail["status"],
+                ai_confidence=opinion["confidence"],
+                ai_reason=f"[{opinion['provider']}] {opinion['summary_id']}"[:300],
+            )
+            emit_log(
+                "second-opinion",
+                f"{ckey} -> {opinion['verdict']} (conf={opinion['confidence']:.2f}, mode={opinion['mode']})",
+                "HIT",
+            )
+            return opinion
+
+        raise HTTPException(status_code=400, detail=f"Unsupported pivot action: {req.action}")
+
+    @app.get("/api/arsenal/status")
+    def api_arsenal_status() -> dict[str, Any]:
+        return get_arsenal_status()
+
+    @app.post("/api/arsenal/run")
+    def api_arsenal_run(req: ArsenalRunRequest) -> dict[str, Any]:
+        try:
+            return run_arsenal_tool(
+                vault,
+                tool_id=req.tool_id,
+                target=req.target,
+                ingest_to_vault=req.ingest_to_vault,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.get("/api/clusters")
+    def api_clusters() -> dict[str, Any]:
+        return vault.get_clusters()
+
+    @app.get("/api/graph")
+    def api_graph(
+        limit: int = Query(default=360, ge=20, le=500),
+        include_singletons: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        return vault.get_network_graph(limit_targets=limit, include_singletons=include_singletons)
+
+    @app.post("/api/validate-urls")
+    def api_validate_urls(req: ValidateUrlsRequest) -> dict[str, Any]:
+        return vault.validate_and_preview_urls(req.raw_text.splitlines())
+
+    @app.post("/api/ingest-validated")
+    async def api_ingest_validated(req: ValidateUrlsRequest) -> dict[str, Any]:
+        preview = await asyncio.to_thread(vault.validate_and_preview_urls, req.raw_text.splitlines())
+        cands = [
+            {
+                "raw_url": item["raw"],
+                "source": "manual_validator",
+                "category": item["category"],
+                "heuristic_score": max(35, item["domain_score"]),
+            }
+            for item in preview["valid"]
+            if not item["duplicate_in_input"]
+        ]
+        valid_cnt, ins_cnt = await asyncio.to_thread(vault.upsert_candidates, cands)
+        keys = [item["canonical_key"] for item in preview["valid"] if not item["duplicate_in_input"]][:15]
+        if req.auto_verify_3x and keys and not _JOB_STATE["running"]:
+            _start_async_job(
+                "validator_verify_3x",
+                3,
+                lambda _jid, sev: _run_bounded_step(
+                    "validator_verify_3x",
+                    sev,
+                    18.0,
+                    run_multipass_verification,
+                    vault,
+                    canonical_keys=keys,
+                    limit=len(keys),
+                    jitter_seconds=0.3,
+                    use_stealth=False,
+                    stop_event=sev,
+                ),
+            )
+        return {"ok": True, "valid": valid_cnt, "inserted": ins_cnt}
+
+    @app.get("/api/autosubmit/status")
+    def api_autosubmit_status() -> dict[str, Any]:
+        return autosubmit.status()
+
+    @app.get("/api/autosubmit/rules")
+    def api_autosubmit_rules() -> dict[str, Any]:
+        from r303.submit_rules import MAX_CHARS_PER_LINK, MAX_LINKS_PER_POST, MIN_SECONDS_BETWEEN_POSTS
+
+        return {
+            "max_links_per_post": MAX_LINKS_PER_POST,
+            "min_seconds_between_posts": MIN_SECONDS_BETWEEN_POSTS,
+            "max_chars_per_link": MAX_CHARS_PER_LINK,
+            "note_rule": "opsional, maks 140 karakter, hanya untuk kiriman satu link",
+            "source": "https://imphnen.dev/hackaton-anti-judol/info",
+        }
+
+    @app.post("/api/autosubmit/start")
+    async def api_autosubmit_start(req: AutosubmitStartRequest) -> dict[str, Any]:
+        form = SubmitFormConfig(
+            form_action=req.form_action.strip(),
+            links_field=req.links_field.strip() or "links",
+            submit_field=req.submit_field.strip(),
+            submit_value=req.submit_value.strip(),
+            link_separator=req.link_separator,
+            note_field=req.note_field.strip(),
+            cookie=req.cookie.strip(),
+            referer=req.referer.strip(),
+        )
+        return autosubmit.start(duration_minutes=req.duration_minutes, form=form)
+
+    @app.post("/api/autosubmit/stop")
+    async def api_autosubmit_stop() -> dict[str, Any]:
+        return await autosubmit.stop()
+
+    @app.get("/api/batches")
+    def api_list_batches() -> list[dict[str, Any]]:
+        return vault.list_batches_with_urls(limit=12)
+
+    @app.post("/api/batches")
+    def api_create_batch(req: BatchCreateRequest) -> dict[str, Any]:
+        return vault.create_batch(
+            size=req.size,
+            tier=req.tier,
+            category=req.category,
+            only_bounty_locked=req.only_bounty_locked,
+        )
+
+    @app.post("/api/batches/{batch_id}/status")
+    def api_mark_batch(batch_id: int, req: BatchStatusRequest) -> dict[str, Any]:
+        updated = vault.mark_batch_status(batch_id, req.status)
+        emit_log("submit", f"Batch #{batch_id} marked {req.status.upper()} ({updated} URLs)", "INFO")
+        return {"ok": True, "batch_id": batch_id, "status": req.status.upper(), "updated_urls": updated}
+
+    @app.get("/api/jobs")
+    def api_jobs() -> dict[str, Any]:
+        return _public_job_view()
+
+    @app.post("/api/autopilot/start")
+    async def api_autopilot_start() -> dict[str, Any]:
+        async def _autopilot_pipeline(jid: int, sev: threading.Event) -> dict[str, Any]:
+            summary: dict[str, Any] = {}
+            emit_log("autopilot", "Stage 1/5: Passive Recon (Concurrent Feeds + Gov/Edu Sweep)...", "INFO")
+            _set_job_stage(jid, 1)
+            f_feeds, f_gov = await asyncio.gather(
+                _run_bounded_step("autopilot_feeds", sev, 9.0, run_feed_harvester, vault, limit=80, fast_mode=True, stop_event=sev),
+                _run_bounded_step("autopilot_gov_edu", sev, 9.0, run_gov_edu_hunter, vault, limit=80, fast_mode=True, stop_event=sev),
+            )
+            summary["feeds"] = f_feeds
+            summary["gov_edu"] = f_gov
+
+            emit_log("autopilot", "Stage 2/5: Link Unwrap & Goldmine Pivots...", "INFO")
+            _set_job_stage(jid, 2)
+            summary["goldmines"] = await _run_bounded_step(
+                "autopilot_goldmines", sev, 10.0, run_goldmine_pivots, vault, limit=80, fast_mode=True
+            )
+
+            emit_log("autopilot", "Stage 3/5: Fast HTTP Probe & Outbound Snowball...", "INFO")
+            _set_job_stage(jid, 3)
+            summary["verify_pass1"] = await _run_bounded_step(
+                "autopilot_verify", sev, 10.0, run_verifier, vault, limit=12, use_stealth=False, use_ai=False, stop_event=sev
+            )
+
+            emit_log("autopilot", "Stage 4/5: 3-Pass Bug-Bounty Consistency & DOM Verdict Lock...", "INFO")
+            _set_job_stage(jid, 4)
+            summary["bounty_3x"] = await _run_bounded_step(
+                "autopilot_bounty_3x",
+                sev,
+                11.0,
+                run_multipass_verification,
+                vault,
+                limit=6,
+                jitter_seconds=0.2,
+                use_stealth=False,
+                use_ai=True,
+                stop_event=sev,
+            )
+
+            _set_job_stage(jid, 5)
+            emit_log("autopilot", "Stage 5/5: End-to-End Autopilot complete â€” Ready Queue updated.", "LOCK")
+            await asyncio.sleep(0.15)
+            return summary
+
+        return _start_async_job("end_to_end_autopilot", 1, _autopilot_pipeline)
+
+    @app.post("/api/autopilot/stop")
+    async def api_autopilot_stop() -> dict[str, Any]:
+        with _JOB_LOCK:
+            task: asyncio.Task[Any] | None = _JOB_STATE.get("task")
+            was_running = bool(_JOB_STATE.get("running"))
+        if _CURRENT_STOP is not None:
+            _CURRENT_STOP.set()
+        killed = kill_active_job_subprocesses()
+
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=0.35)
+            except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                pass
+
+        with _JOB_LOCK:
+            if _JOB_STATE["running"]:
+                _JOB_STATE["running"] = False
+                _JOB_STATE["stage"] = 0
+                _JOB_STATE["finished_at"] = datetime.now(timezone.utc).isoformat()
+                if was_running:
+                    emit_log("autopilot", "[autopilot] Task cancelled immediately by user.", "WARN")
+
+        return {"ok": True, "stopping": False, "stopped": True, "killed_subprocesses": killed}
+
+    @app.post("/api/engines/{engine}")
+    async def api_run_engine(engine: str, req: EngineRunRequest) -> dict[str, Any]:
+        valid_engines = {
+            "goldmine_pivots",
+            "feed_harvester",
+            "gov_edu_hunter",
+            "mirror_expander",
+            "verifier",
+            "verifier_3x",
+            "reverify_all",
+            "sync_trustpositif",
+            "playbook_rapid_judol",
+            "playbook_gov_edu",
+            "playbook_syndicate_mult",
+        }
+        if engine not in valid_engines:
+            raise HTTPException(status_code=400, detail=f"Unsupported engine: {engine}")
+
+        async def _exec(jid: int, sev: threading.Event) -> Any:
+            emit_log("engine", f"Launching {engine} (limit={req.limit})...", "INFO")
+            if engine == "goldmine_pivots":
+                return await _run_bounded_step("goldmine_pivots", sev, 15.0, run_goldmine_pivots, vault, limit=min(req.limit, 120), fast_mode=True)
+            if engine == "feed_harvester":
+                return await _run_bounded_step("feed_harvester", sev, 12.0, run_feed_harvester, vault, limit=min(req.limit, 120), fast_mode=True, stop_event=sev)
+            if engine == "gov_edu_hunter":
+                return await _run_bounded_step("gov_edu_hunter", sev, 12.0, run_gov_edu_hunter, vault, limit=min(req.limit, 120), fast_mode=True, stop_event=sev)
+            if engine == "mirror_expander":
+                return await _run_bounded_step("mirror_expander", sev, 14.0, run_mirror_expander, vault, limit=min(req.limit, 12), stop_event=sev)
+            if engine == "verifier":
+                return await _run_bounded_step("verifier", sev, 16.0, run_verifier, vault, limit=min(req.limit, 25), use_stealth=False, use_ai=req.use_ai, stop_event=sev)
+            if engine == "verifier_3x":
+                capped_lim = min(req.limit, 8)
+                return await _run_bounded_step(
+                    "verifier_3x",
+                    sev,
+                    16.0,
+                    run_multipass_verification,
+                    vault,
+                    limit=capped_lim,
+                    jitter_seconds=0.2,
+                    use_stealth=False,
+                    use_ai=req.use_ai,
+                    stop_event=sev,
+                )
+            if engine == "reverify_all":
+                return await _run_bounded_step("reverify_all", sev, 18.0, run_verifier, vault, limit=min(req.limit, 30), use_stealth=False, use_ai=req.use_ai, include_verified=True, stop_event=sev)
+            if engine == "playbook_rapid_judol":
+                _set_job_stage(jid, 1)
+                r1, r2 = await asyncio.gather(
+                    _run_bounded_step("pb1_feeds", sev, 8.5, run_feed_harvester, vault, limit=min(req.limit, 80), fast_mode=True, stop_event=sev),
+                    _run_bounded_step("pb1_goldmines", sev, 9.5, run_goldmine_pivots, vault, limit=min(req.limit, 80), fast_mode=True),
+                )
+                _set_job_stage(jid, 4)
+                r3 = await _run_bounded_step("pb1_bounty3x", sev, 11.0, run_multipass_verification, vault, limit=5, jitter_seconds=0.2, use_stealth=False, stop_event=sev)
+                return {"feeds": r1, "goldmines": r2, "bounty_3x": r3}
+            if engine == "playbook_gov_edu":
+                _set_job_stage(jid, 1)
+                r1 = await _run_bounded_step("pb2_gov_edu", sev, 9.0, run_gov_edu_hunter, vault, limit=min(req.limit, 80), fast_mode=True, stop_event=sev)
+                _set_job_stage(jid, 4)
+                r2 = await _run_bounded_step("pb2_bounty3x", sev, 11.0, run_multipass_verification, vault, limit=5, jitter_seconds=0.2, use_stealth=False, stop_event=sev)
+                return {"gov_edu": r1, "bounty_3x": r2}
+            if engine == "playbook_syndicate_mult":
+                _set_job_stage(jid, 2)
+                r1 = await _run_bounded_step("pb3_mirrors", sev, 10.5, run_mirror_expander, vault, limit=min(req.limit, 8), stop_event=sev)
+                _set_job_stage(jid, 4)
+                r2 = await _run_bounded_step("pb3_bounty3x", sev, 10.5, run_multipass_verification, vault, limit=4, jitter_seconds=0.2, use_stealth=False, stop_event=sev)
+                return {"mirrors": r1, "bounty_3x": r2}
+            return await _run_bounded_step("sync_tp", sev, 18.0, TrustPositifCache().sync, 12.0)
+
+        stage = 1 if "hunter" in engine or "feed" in engine or "goldmine" in engine or "rapid" in engine else (4 if "3x" in engine else 2)
+        return _start_async_job(engine, stage, _exec)
+
+    @app.get("/api/settings")
+    def api_get_settings() -> dict[str, Any]:
+        return settings.get_public_view()
+
+    @app.post("/api/settings")
+    def api_save_settings(req: SettingsUpdateRequest) -> dict[str, Any]:
+        emit_log("settings", "Updated .env configuration & reloaded in-memory settings", "INFO")
+        return settings.update_env_file(req.updates)
+
+    @app.post("/api/settings/test-ai")
+    def api_test_ai() -> dict[str, Any]:
+        res = test_second_opinion_health()
+        emit_log("settings", f"Second-Opinion Verifier Self-Test: {res['status']} ({res['active_mode']})", "INFO")
+        return res
+
+    @app.get("/api/writeup/preview")
+    def api_writeup_preview(regen: int = Query(default=0)) -> dict[str, Any]:
+        out_path = settings.data_dir / "writeup_report.md"
+        if regen or not out_path.is_file():
+            vault.export_writeup_report(out_path)
+        return {"ok": True, "markdown": out_path.read_text(encoding="utf-8"), "path": str(out_path)}
+
+    @app.get("/api/export/csv")
+    def api_export_csv() -> Response:
+        rows = vault.query_urls(limit=5000)
+        buf = io.StringIO()
+        fieldnames = [
+            "canonical_key", "category", "tier", "status", "verify_grade", "verify_passes",
+            "http_status", "heuristic_score", "trustpositif_blocked", "source",
+            "favicon_hash", "content_hash", "title", "evidence_snippet",
+        ]
+        writer = csv.DictWriter(buf, fieldnames=fieldnames)
+        writer.writeheader()
+        for r in rows:
+            writer.writerow({k: r.get(k) for k in fieldnames})
+        return Response(
+            content=buf.getvalue(),
+            media_type="text/csv",
+            headers={"Content-Disposition": 'attachment; filename="r303_v3_vault.csv"'},
+        )
+
+    @app.get("/api/export/json")
+    def api_export_json() -> Response:
+        rows = vault.query_urls(limit=5000)
+        return Response(
+            content=json.dumps(rows, indent=2),
+            media_type="application/json",
+            headers={"Content-Disposition": 'attachment; filename="r303_v3_vault.json"'},
+        )
+
+    @app.get("/api/export/writeup", response_class=PlainTextResponse)
+    def api_export_writeup() -> Response:
+        out_path = vault.export_writeup_report(settings.export_dir / "writeup_report.md")
+        return Response(
+            content=out_path.read_text(encoding="utf-8"),
+            media_type="text/markdown",
+            headers={"Content-Disposition": 'attachment; filename="writeup_report.md"'},
+        )
+
+    return app
