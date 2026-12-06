@@ -196,16 +196,30 @@ def cmd_export_batch(
     size: int = typer.Option(20, min=1, max=20, help="Batch size (max 20)"),
     tier: Optional[int] = typer.Option(1, help="Filter tier (1, 2, or omit for all)"),
     category: str = typer.Option("ALL", help="Filter category"),
+    root_first: bool = typer.Option(False, "--root-first", help="Prefer domain-root entries over path entries"),
+    per_host: int = typer.Option(4, "--per-host", help="Max entries from one host per batch"),
 ) -> None:
-    """Reserve and print an IMPHNEN-ready batch of up to 20 canonical URLs."""
+    """Reserve and print an IMPHNEN-ready batch of up to 20 canonical URLs.
+
+    Use --root-first to spend the strongest claims (a bare domain) before the weaker ones
+    (a deep route of the same portal). Path entries are legally distinct but a reviewer may
+    read several routes of one site as a single site.
+    """
     db = VaultDB()
-    res = db.create_batch(size=size, tier=tier, category=category)
+    res = db.create_batch(
+        size=size, tier=tier, category=category,
+        root_first=root_first, per_host_cap=per_host,
+    )
     batch = res["batch"]
     urls = res["urls"]
     if not batch or not urls:
         console.print("[yellow]No unbatched VERIFIED URLs matching filter.[/yellow]")
         return
-    console.print(Panel.fit(f"Batch #{batch['id']} ({len(urls)} links, tier_filter={batch['tier_filter']})"))
+    root = sum(1 for u in urls if not (u["path"] or ""))
+    console.print(
+        f"Batch #{batch['id']} ({len(urls)} links, {root} domain-root / "
+        f"{len(urls)-root} path, tier_filter={batch['tier_filter']})"
+    )
     for row in urls:
         typer.echo(row["canonical_key"])
 
@@ -341,12 +355,17 @@ def cmd_continuous() -> None:
 def cmd_dayh(
     live: bool = typer.Option(False, "--live/--dry-run", help="Actually POST (requires form contract + session cookie)"),
     max_posts: int = typer.Option(0, help="Stop after N posts (0 = until the queue is empty)"),
+    root_first: bool = typer.Option(False, "--root-first", help="Spend domain-root entries before path entries"),
+    per_host: int = typer.Option(4, "--per-host", help="Max entries from one host per post"),
 ) -> None:
     """Day-H submission runner: drain verified entries into posts every 3s.
 
     Defaults to dry-run, which writes paste-ready batch files. Live posting additionally
     requires the committee form contract and a captured session cookie, supplied through
     R303_FORM_* / R303_SESSION_COOKIE in .env.
+
+    --root-first is the safer posting order: a bare domain is unambiguous evidence, while
+    several deep routes of one portal may be read as a single site by a reviewer.
     """
     import asyncio
     import os
@@ -362,17 +381,19 @@ def cmd_dayh(
         referer=os.getenv("R303_FORM_REFERER", ""),
     )
     db = VaultDB()
-    runner = DayHRunner(db, form)
+    runner = DayHRunner(db, form, root_first=root_first, per_host_cap=per_host)
 
     async def _main() -> None:
         st = await runner.run(dry_run=not live, max_posts=(max_posts or None))
+        run = st.get("this_run", {})
         console.print(Panel.fit(
-            f"[bold]Day-H runner finished[/bold]\n"
-            f"mode={st['mode']}  sent_posts={st['sent_posts']}  "
-            f"links_sent={st['links_sent']}\n"
-            f"duplicate_posts={st['duplicate_posts']}  failed={st['failed_posts']}  "
-            f"parked={st['parked_posts']}\n"
-            f"queued_links_remaining={st['queued_links']:,}"
+            f"[bold]Day-H runner finished[/bold]  (mode={st['mode']})\n"
+            f"[bold]RUN INI[/bold]      : {run.get('sent', 0)} terkirim, "
+            f"{run.get('parked', 0)} diparkir, {run.get('failed', 0)} gagal, "
+            f"{run.get('links', 0)} link\n"
+            f"[bold]TOTAL KUMULATIF[/bold]: {st['sent_posts']} terkirim, "
+            f"{st['parked_posts']} diparkir, {st['failed_posts']} gagal\n"
+            f"antrean tersisa : {st['queued_links']:,} entri"
         ))
 
     asyncio.run(_main())

@@ -94,10 +94,15 @@ class DayHRunner:
     """Drain the verified queue into posts, honouring every official limit."""
 
     def __init__(self, db: VaultDB, form: PostForm | None = None, *,
-                 export_dir: Path | None = None) -> None:
+                 export_dir: Path | None = None, root_first: bool = False,
+                 per_host_cap: int = 4) -> None:
         self.db = db
         self.form = form or PostForm()
         self.export_dir = Path(export_dir) if export_dir else settings.export_dir
+        # Spend the strongest claims first: a bare domain is unambiguous evidence, while four
+        # deep routes of one portal may be read by a reviewer as a single site.
+        self.root_first = root_first
+        self.per_host_cap = per_host_cap
         self._stop = asyncio.Event()
         self._last_post: float | None = None
         self.sent = 0
@@ -105,10 +110,25 @@ class DayHRunner:
         self.duplicate = 0
         self.parked = 0
         self.links_sent = 0
+        # Counters survive restarts so a multi-day run keeps its totals, but a single run must
+        # report what IT did, not the lifetime sum. These snapshot the starting point.
+        self._base_sent = 0
+        self._base_failed = 0
+        self._base_duplicate = 0
+        self._base_parked = 0
+        self._base_links = 0
         self._state_path = settings.data_dir / STATE_FILE
         self._load()
+        self._reset_run_counters()
 
     # ---------------------------------------------------------------- state
+    def _reset_run_counters(self) -> None:
+        self._base_sent = self.sent
+        self._base_failed = self.failed
+        self._base_duplicate = self.duplicate
+        self._base_parked = self.parked
+        self._base_links = self.links_sent
+
     def _load(self) -> None:
         try:
             if not self._state_path.is_file():
@@ -193,7 +213,13 @@ class DayHRunner:
         self.parked += 1
 
     async def _drain_one(self) -> bool:
-        res = self.db.create_batch(size=MAX_LINKS_PER_POST, tier=1, notes="dayh runner")
+        res = self.db.create_batch(
+            size=MAX_LINKS_PER_POST,
+            tier=1,
+            notes="dayh runner",
+            root_first=self.root_first,
+            per_host_cap=self.per_host_cap,
+        )
         batch = res.get("batch")
         urls = res.get("urls") or []
         if not batch or not urls:
@@ -279,4 +305,12 @@ class DayHRunner:
             "duplicate_posts": self.duplicate,
             "parked_posts": self.parked,
             "queued_links": self.db.count_unbatched_verified(),
+            # What this invocation did, so a running total is never mistaken for a run result.
+            "this_run": {
+                "sent": self.sent - self._base_sent,
+                "parked": self.parked - self._base_parked,
+                "failed": self.failed - self._base_failed,
+                "duplicate": self.duplicate - self._base_duplicate,
+                "links": self.links_sent - self._base_links,
+            },
         }

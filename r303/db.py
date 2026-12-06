@@ -809,6 +809,8 @@ class VaultDB:
         category: str | None = None,
         only_bounty_locked: bool = False,
         notes: str = "",
+        root_first: bool = False,
+        per_host_cap: int | None = None,
     ) -> dict[str, Any]:
         """Atomically reserve up to `size` (max 20) verified URLs, prioritizing BOUNTY_LOCKED_3X + Tier 1 first.
 
@@ -818,6 +820,11 @@ class VaultDB:
         and two different domains serving identical HTML are still two entries. ``canonical_key``
         already encodes that rule and is the table's primary key, so no extra collapsing is needed —
         collapsing by host or content hash here would silently discard scoreable entries.
+
+        ``root_first`` orders domain-root entries ahead of path entries. Path entries are legally
+        distinct but weaker evidence: a reviewer opening four routes of one portal may read them as
+        one site. Root-first lets the strongest claims spend first.
+        ``per_host_cap`` overrides the default per-host ceiling for stricter batches.
         """
         clamped_size = max(1, min(20, int(size)))
         where_clauses = ["status = 'VERIFIED'", "batch_id IS NULL"]
@@ -835,7 +842,11 @@ class VaultDB:
         # Diversity guard: a single portal publishing hundreds of real pages must not fill a
         # whole post. Every entry stays claimable, it just gets spread across posts so the
         # submission reads as a broad sweep rather than one site's sitemap.
-        per_host_cap = max(1, min(clamped_size, int(MAX_PER_HOST_PER_BATCH)))
+        cap_default = int(MAX_PER_HOST_PER_BATCH)
+        per_host_cap = max(1, min(clamped_size, int(per_host_cap or cap_default)))
+
+        # Root entries are the strongest single-URL evidence, so they can be put first.
+        length_order = "(path IS NOT NULL AND path <> ''), " if root_first else ""
 
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE;")
@@ -857,7 +868,7 @@ class VaultDB:
                             ELSE 2
                         END ASC,
                         tier ASC,
-                        trustpositif_blocked ASC,
+                        {length_order}trustpositif_blocked ASC,
                         heuristic_score DESC,
                         discovered_at ASC
                     LIMIT ?
@@ -867,7 +878,6 @@ class VaultDB:
                 if not rows:
                     conn.execute("COMMIT;")
                     return {"batch": None, "urls": []}
-
                 selected: list[Any] = []
                 seen_hosts: dict[str, int] = {}
 

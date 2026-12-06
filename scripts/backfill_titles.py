@@ -1,12 +1,8 @@
-"""Backfill <title> for queued rows so the title-distinctness gate can work.
+"""Backfill titles for queue hosts that still lack them.
 
-Rows written before the schema change carry no title, so the gate could not tell that
-`30ibisawin.com/desktop/game/slot/jili` and `.../spadegaming` render the identical page title.
-Without titles the batcher still prefers the worst hosts (measured: 6 same-titled paths = 1
-visibly distinct page for a reviewer).
-
-Fetches each url once, stores its title, and records a per-host title-uniqueness score so the
-batcher can down-rank hosts that are really one page wearing many route names.
+Titles are what let the batcher tell "this host publishes many genuinely different pages"
+(slotamia.org: 188 entries, 188 distinct titles) from "this host is one page under many route
+names" (vpnslotfafa88.fun: 84 entries, 1 title). Without them the distinctness gate is blind.
 """
 from __future__ import annotations
 
@@ -25,36 +21,30 @@ TITLE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
 DB = "data/r303.db"
 
 
-def pending(hosts: list[str] | None, limit: int) -> list[tuple[str, str]]:
+def targets(limit: int) -> list[tuple[str, str]]:
     c = sqlite3.connect(DB)
     c.row_factory = sqlite3.Row
-    sql = """
+    return [(r["canonical_key"], r["host"]) for r in c.execute("""
         select canonical_key, host from urls
-        where status = 'VERIFIED' and batch_id is null
-          and (title is null or title = '')
-    """
-    args: list = []
-    if hosts:
-        sql += " and host in (%s)" % ",".join("?" for _ in hosts)
-        args.extend(hosts)
-    sql += " limit ?"
-    args.append(limit)
-    return [(r["canonical_key"], r["host"]) for r in c.execute(sql, args)]
+        where status='VERIFIED' and batch_id is null
+          and (title is null or title='')
+        order by length(canonical_key)
+        limit ?
+    """, (limit,))]
 
 
-async def fill(rows: list[tuple[str, str]], concurrency: int) -> dict[str, str]:
-    sem = asyncio.Semaphore(concurrency)
+async def fill(rows: list[tuple[str, str]], conc: int) -> dict[str, str]:
+    sem = asyncio.Semaphore(conc)
     out: dict[str, str] = {}
-    limits = httpx.Limits(max_connections=concurrency, max_keepalive_connections=concurrency)
-
-    async with httpx.AsyncClient(verify=False, limits=limits, timeout=14.0,
+    limits = httpx.Limits(max_connections=conc, max_keepalive_connections=conc)
+    async with httpx.AsyncClient(verify=False, limits=limits, timeout=12.0,
                                  follow_redirects=True,
                                  headers={"User-Agent": UA}) as client:
         async def one(key: str) -> None:
             async with sem:
                 for scheme in ("https", "http"):
                     try:
-                        r = await client.get(f"{scheme}://{key}", timeout=14.0)
+                        r = await client.get(f"{scheme}://{key}", timeout=12.0)
                     except Exception:
                         continue
                     if r.status_code == 200:
@@ -62,61 +52,46 @@ async def fill(rows: list[tuple[str, str]], concurrency: int) -> dict[str, str]:
                         out[key] = re.sub(r"\s+", " ", m.group(1)).strip()[:200] if m else ""
                         return
                 out[key] = ""
-
         await asyncio.gather(*[one(k) for k, _h in rows])
     return out
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--limit", type=int, default=2000)
+    ap.add_argument("--limit", type=int, default=1500)
     ap.add_argument("--concurrency", type=int, default=60)
-    ap.add_argument("--top-hosts", type=int, default=0,
-                    help="only backfill the N hosts with the most queue entries")
     args = ap.parse_args()
 
-    hosts: list[str] | None = None
-    if args.top_hosts:
-        c = sqlite3.connect(DB)
-        hosts = [r[0] for r in c.execute("""
-            select host, count(*) n from urls
-            where status='VERIFIED' and batch_id is null and path <> ''
-            group by host order by n desc limit ?
-        """, (args.top_hosts,))]
-        print(f"membatasi ke {len(hosts)} host teratas")
-
-    rows = pending(hosts, args.limit)
-    print(f"baris tanpa title yang akan diisi: {len(rows):,}")
+    rows = targets(args.limit)
+    print(f"baris tanpa title: {len(rows):,}")
     if not rows:
         return
 
     t0 = time.time()
     titles = asyncio.run(fill(rows, args.concurrency))
-    print(f"selesai fetch dalam {time.time()-t0:.0f}s")
+    ok = sum(1 for v in titles.values() if v)
+    print(f"selesai {time.time()-t0:.0f}s — berhasil {ok:,}/{len(titles):,}")
 
     c = sqlite3.connect(DB)
-    c.executemany("update urls set title = ? where canonical_key = ?",
+    c.executemany("update urls set title=? where canonical_key=?",
                   [(t, k) for k, t in titles.items()])
     c.commit()
 
-    # Per-host visible-page ratio: unique titles / rows. 1.0 = every entry is a distinct page.
-    per_host = collections.defaultdict(list)
+    # report hosts where one title covers many entries (the padding pattern)
+    per = collections.defaultdict(list)
     for key, _h in rows:
-        t = (titles.get(key) or "").strip().lower()
-        per_host[key.split("/")[0]].append(t)
-    weak = []
-    for h, ts in per_host.items():
+        per[key.split("/")[0]].append((titles.get(key) or "").strip().lower())
+    bad = []
+    for h, ts in per.items():
         nonblank = [t for t in ts if t]
-        if len(nonblank) < 2:
-            continue
-        ratio = len(set(nonblank)) / len(nonblank)
-        if ratio < 0.5:
-            weak.append((h, len(nonblank), len(set(nonblank)), round(ratio, 2)))
-
-    print(f"\nhost yang sebagian besar entrinya berjudul sama (akan diturunkan prioritasnya):")
-    for h, n, u, r in sorted(weak, key=lambda x: x[3])[:15]:
-        print(f"  {h:<40} {n} entri -> {u} judul unik ({r:.0%})")
-    print(f"\ntotal host bermasalah: {len(weak)}")
+        if len(nonblank) >= 3 and len(set(nonblank)) == 1:
+            bad.append((h, len(nonblank)))
+    if bad:
+        print("\nhost yang semua entrinya berjudul sama (dibatasi 1 entri/post):")
+        for h, n in sorted(bad, key=lambda x: -x[1])[:12]:
+            print(f"  {h:<38} {n} entri")
+    else:
+        print("\ntidak ada host berjudul seragam di batch ini")
 
 
 if __name__ == "__main__":
