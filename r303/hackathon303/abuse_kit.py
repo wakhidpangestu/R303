@@ -451,7 +451,13 @@ class AbuseTracker:
 
     def _load(self) -> dict[str, Any]:
         if self.ledger_path.is_file():
-            return json.loads(self.ledger_path.read_text(encoding="utf-8"))
+            # utf-8-sig tolerates a BOM. Operators edit these ledgers by hand and
+            # Windows editors (Notepad, PowerShell Out-File) write one by default;
+            # a BOM must never take down the takedown pipeline.
+            try:
+                return json.loads(self.ledger_path.read_text(encoding="utf-8-sig"))
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Corrupt abuse ledger at {self.ledger_path}: {exc}") from exc
         return {
             "seed_domain": "",
             "submission_id": "",

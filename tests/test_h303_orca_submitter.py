@@ -3307,6 +3307,100 @@ def test_run_daemon_continues_straight_to_next_bundle_after_reconciling_exact_du
     assert AutopilotState(state_path).data["submitted_count"] == 2
 
 
+def test_run_daemon_jam_guard_moves_bundle_after_two_transient_preview_errors_and_advances(tmp_path: Path) -> None:
+    outbox = tmp_path / "h303_outbox"
+    profile_path = tmp_path / "h303_submit_profile.json"
+    state_path = tmp_path / "h303_autopilot_state.json"
+
+    b1 = _make_valid_bundle(
+        tmp_path / "src",
+        seed_domain="jammed-preview1.xyz",
+        submission_id="SUB-000701",
+        cluster_id="CL-JAM-01",
+    )
+    b2 = _make_valid_bundle(
+        tmp_path / "src",
+        seed_domain="clean-next2.xyz",
+        submission_id="SUB-000702",
+        cluster_id="CL-JAM-02",
+    )
+    enqueue_bundle(b1, outbox_root=outbox, mode="v1")
+    enqueue_bundle(b2, outbox_root=outbox, mode="v1")
+
+    rec_insp = _MockOrcaRecorder(snapshot_text=LIVE_UNLOCKED_RADIO_DUAL_UPLOAD_SNAPSHOT)
+    inspect_submit_form(
+        OrcaBrowserDriver(orca_bin="orca", runner=rec_insp),
+        "819b4074-ac49-4c85-88ae-810fa6d8d247",
+        profile_path=profile_path,
+    )
+
+    interactive_snaps = [
+        LIVE_UNLOCKED_RADIO_DUAL_UPLOAD_SNAPSHOT,      # cycle 1 b1 initial
+        PREVIEW_TRANSIENT_ALERT_INTERACTIVE_SNAPSHOT,  # cycle 1 b1 preview -> Coba cek lagi (attempt 1)
+        LIVE_UNLOCKED_RADIO_DUAL_UPLOAD_SNAPSHOT,      # cycle 2 b1 initial after reload
+        PREVIEW_TRANSIENT_ALERT_INTERACTIVE_SNAPSHOT,  # cycle 2 b1 preview -> Coba cek lagi (attempt 2 -> jam guard!)
+        LIVE_UNLOCKED_RADIO_DUAL_UPLOAD_SNAPSHOT,      # cycle 3 b2 initial
+        PLAYBOOK_PREVIEW_NEW_SNAPSHOT,                 # cycle 3 b2 preview ready
+        PLAYBOOK_POST_SUBMIT_CONFIRMED_SNAPSHOT,       # cycle 3 b2 submitted!
+    ]
+    full_snaps = [
+        PREVIEW_TRANSIENT_ALERT_FULL_ONLY_SNAPSHOT,    # diagnostic snapshot on jam guard
+        PLAYBOOK_PREVIEW_NEW_SNAPSHOT,                 # cycle 3 b2 full preview
+    ]
+    daemon_sleeps: list[float] = []
+    fake_now = [1_860_000_000.0]
+
+    def _daemon_sleep(sec: float) -> None:
+        daemon_sleeps.append(sec)
+        fake_now[0] += sec
+
+    def _runner_daemon(cmd: list[str]) -> tuple[int, str, str]:
+        if cmd[1] == "snapshot":
+            if "--interactive" in cmd:
+                return 0, interactive_snaps.pop(0) if interactive_snaps else PLAYBOOK_POST_SUBMIT_CONFIRMED_SNAPSHOT, ""
+            return 0, full_snaps.pop(0) if full_snaps else PLAYBOOK_PREVIEW_NEW_SNAPSHOT, ""
+        if cmd[1] == "click":
+            return 0, json.dumps({"id": "rpc-click-jam", "ok": True, "result": {"clicked": True}}), ""
+        if cmd[1] == "screenshot":
+            return 0, "", ""
+        return 0, json.dumps({"ok": True}), ""
+
+    summary = run_daemon(
+        "819b4074-ac49-4c85-88ae-810fa6d8d247",
+        outbox_root=outbox,
+        profile_path=profile_path,
+        state_path=state_path,
+        driver=OrcaBrowserDriver(orca_bin="orca", runner=_runner_daemon),
+        interval_sec=310,
+        poll_sec=10.0,
+        max_cycles=3,
+        clock_fn=lambda: fake_now[0],
+        sleep_fn=_daemon_sleep,
+        live_check_fn=lambda d: (True, f"LIVE_200:{d}"),
+    )
+
+    assert summary["ok"] is True
+    assert summary["submitted_v1"] == 1
+    assert [h["status"] for h in summary["history"]] == [
+        "transient_submit_error",
+        "transient_submit_error",
+        "submitted",
+    ]
+    assert summary["history"][1]["jam_guard_triggered"] is True
+    assert summary["history"][2]["seed_domain"] == "clean-next2.xyz"
+    assert daemon_sleeps == [10.0]
+
+    q = list_queue(outbox)
+    assert len(q["pending"]) == 0
+    assert len(q["failed"]) == 1
+    assert q["failed"][0]["seed_domain"] == "jammed-preview1.xyz"
+    assert q["failed"][0]["error"]["error_code"] == "TRANSIENT_SUBMIT_RETRY_EXHAUSTED"
+    assert q["failed"][0]["error"]["attempts"] == 2
+    assert len(q["submitted"]) == 1
+    assert q["submitted"][0]["seed_domain"] == "clean-next2.xyz"
+
+
+
 
 
 

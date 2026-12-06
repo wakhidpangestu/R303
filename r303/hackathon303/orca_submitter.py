@@ -3626,15 +3626,18 @@ class OrcaQueueSubmitter:
         allow_ignored: bool = False,
         max_cycles: int = 0,
         poll_sec: float = 5.0,
+        max_transient_retries_per_bundle: int = 2,
         on_cycle: Callable[[int, dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         """Continuously watch outbox pending/ & updates/ and submit 1 validated bundle per cooldown."""
         eff_interval = max(MIN_COOLDOWN_SEC, int(interval_sec))
         eff_max_subs = max(0, int(max_submissions if max_submissions is not None else self.max_submissions))
+        eff_max_transient = max(1, int(max_transient_retries_per_bundle))
         cycles = 0
         submitted_v1 = 0
         submitted_updates = 0
         history: list[dict[str, Any]] = []
+        transient_streak: dict[str, int] = {}
         stopped_reason = "completed"
 
         try:
@@ -3702,10 +3705,60 @@ class OrcaQueueSubmitter:
                             "reason": f"Transient browser/navigation error: {err_msg}",
                         }
                 history.append(res)
+                st = res.get("status")
+                bundle_key = str(next_q.get("path") or "") if next_q else ""
+
+                if st == "transient_submit_error":
+                    portal_err = res.get("portal_error") if isinstance(res.get("portal_error"), dict) else {}
+                    is_gateway_outage = bool(portal_err.get("transient_gateway_error"))
+                    if not dry_run and bundle_key and not is_gateway_outage:
+                        attempts = transient_streak.get(bundle_key, 0) + 1
+                        transient_streak[bundle_key] = attempts
+                        if attempts >= eff_max_transient:
+                            diag_snap = ""
+                            try:
+                                if hasattr(self.driver, "snapshot_full"):
+                                    diag_snap = str(self.driver.snapshot_full(page_id) or "")
+                                else:
+                                    diag_snap = str(self.driver.snapshot_interactive(page_id) or "")
+                            except Exception as snap_exc:
+                                diag_snap = f"<snapshot_error: {snap_exc}>"
+                            diag_clean = diag_snap.replace("\u2014", "-")[:4000]
+                            err_reason = str(res.get("reason") or res.get("error") or "Repeated transient_submit_error")
+                            logger.error(
+                                "Jam guard triggered for %s (%s) after %d consecutive transient_submit_error hits; "
+                                "moving bundle to failed/ and advancing. reason=%s",
+                                next_q.get("queue_name") or bundle_key,
+                                next_q.get("seed_domain") or "",
+                                attempts,
+                                err_reason,
+                            )
+                            bundle_dir = Path(bundle_key)
+                            moved_dest = bundle_key
+                            if bundle_dir.is_dir():
+                                err_payload = {
+                                    "error_code": "TRANSIENT_SUBMIT_RETRY_EXHAUSTED",
+                                    "error_message": err_reason.replace("\u2014", "-"),
+                                    "attempts": attempts,
+                                    "failed_at_wib": now_wib_iso(),
+                                    "page_id": str(page_id),
+                                    "mode": str(next_q.get("mode") or "v1"),
+                                    "submission_id": str(next_q.get("submission_id") or ""),
+                                    "seed_domain": str(next_q.get("seed_domain") or ""),
+                                    "portal_error": portal_err,
+                                    "diagnostic_snapshot": diag_clean,
+                                }
+                                moved_dest = str(queue.move_to_failed(bundle_dir, err_payload))
+                            res["moved_to_failed"] = moved_dest
+                            res["jam_guard_triggered"] = True
+                            res["transient_attempts"] = attempts
+                            transient_streak.pop(bundle_key, None)
+                elif st != "cooldown_wait":
+                    transient_streak.clear()
+
                 if on_cycle is not None:
                     on_cycle(cycles, res)
 
-                st = res.get("status")
                 if st == "submitted":
                     if res.get("mode") == "update":
                         submitted_updates += 1
@@ -3743,6 +3796,8 @@ class OrcaQueueSubmitter:
                     if max_cycles > 0 and cycles >= max_cycles:
                         stopped_reason = "max_cycles_reached"
                         break
+                    if res.get("jam_guard_triggered"):
+                        continue
                     self._sleep(max(0.1, float(poll_sec)))
                 elif st == "queue_empty":
                     if max_cycles > 0 and cycles >= max_cycles:
