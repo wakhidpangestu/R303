@@ -95,10 +95,10 @@ blocklist Komdigi (1.89M adjudicated domains)
 ```powershell
 # Find and verify more sites (grows the vault, runs indefinitely)
 # Measured: ~264 submit-ready entries per minute, ~15,800 per hour
-.\.venv\Scripts\python.exe -m python -m r303 continuous
+.\.venv\Scripts\python.exe -m r303 continuous
 
 # Produce a submission-ready batch: domain-root entries first, max 1 per host
-.\.venv\Scripts\python.exe -m python -m r303 dayh --root-first --per-host 1
+.\.venv\Scripts\python.exe -m r303 dayh --root-first --per-host 1
 ```
 
 `dayh` is the **canonical submission path** (it drains the queue into posts of 20 and

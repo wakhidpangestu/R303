@@ -32,7 +32,7 @@ Never pre-collapse by host or content hash — that silently discards scoreable 
 ## Batching
 
 ```powershell
-.\.venv\Scripts\python.exe -m python -m r303 export-batch --size 20 --root-first --per-host 1
+.\.venv\Scripts\python.exe -m r303 export-batch --size 20 --root-first --per-host 1
 ```
 
 ### Two ordering controls that matter
@@ -64,9 +64,9 @@ Order of selection:
 ## The Day-H runner (`r303/dayh_runner.py`)
 
 ```powershell
-.\.venv\Scripts\python.exe -m python -m r303 dayh --root-first --per-host 1              # dry run, writes paste-ready files
-.\.venv\Scripts\python.exe -m python -m r303 dayh --root-first --per-host 1 --max-posts 10
-.\.venv\Scripts\python.exe -m python -m r303 dayh --root-first --per-host 1 --live       # requires form contract + cookie
+.\.venv\Scripts\python.exe -m r303 dayh --root-first --per-host 1              # dry run, writes paste-ready files
+.\.venv\Scripts\python.exe -m r303 dayh --root-first --per-host 1 --max-posts 10
+.\.venv\Scripts\python.exe -m r303 dayh --root-first --per-host 1 --live       # requires form contract + cookie
 ```
 
 Dry-run output lands in `data/exports/dayh_queue/` as one `.txt` (one link per line) and one

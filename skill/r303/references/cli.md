@@ -89,12 +89,12 @@ Re-check `CANDIDATE` and `VERIFIED`. Cannot downgrade an already-locked row.
 ## Legacy harvesters (gap fillers, not primary discovery)
 
 ```powershell
-.\.venv\Scripts\python.exe -m python -m r303 hunt-feeds --limit 150        # URLScan / crt.sh / threat feeds
-.\.venv\Scripts\python.exe -m python -m r303 hunt-gov-edu --limit 150      # defaced .ac.id/.go.id/.sch.id
-.\.venv\Scripts\python.exe -m python -m r303 hunt-goldmines --limit 300    # bio-link hubs, cloud/AMP clones, clusters
-.\.venv\Scripts\python.exe -m python -m r303 hunt-certstream --minutes 5   # CertStream live logs
-.\.venv\Scripts\python.exe -m python -m r303 expand-mirrors --limit 20     # subfinder + katana + dnsx permutations
-.\.venv\Scripts\python.exe -m python -m r303 wave-harvest                  # chains all of the above
+.\.venv\Scripts\python.exe -m r303 hunt-feeds --limit 150        # URLScan / crt.sh / threat feeds
+.\.venv\Scripts\python.exe -m r303 hunt-gov-edu --limit 150      # defaced .ac.id/.go.id/.sch.id
+.\.venv\Scripts\python.exe -m r303 hunt-goldmines --limit 300    # bio-link hubs, cloud/AMP clones, clusters
+.\.venv\Scripts\python.exe -m r303 hunt-certstream --minutes 5   # CertStream live logs
+.\.venv\Scripts\python.exe -m r303 expand-mirrors --limit 20     # subfinder + katana + dnsx permutations
+.\.venv\Scripts\python.exe -m r303 wave-harvest                  # chains all of the above
 ```
 
 Known weakness: URLScan pagination is unimplemented here, so each call reads page one only.
@@ -132,13 +132,13 @@ Drain verified entries into posts every 3 seconds.
 
 ```powershell
 # Strongest evidence first, one entry per host, dry run (writes paste-ready files)
-.\.venv\Scripts\python.exe -m python -m r303 dayh --root-first --per-host 1
+.\.venv\Scripts\python.exe -m r303 dayh --root-first --per-host 1
 
 # Bounded dry run
-.\.venv\Scripts\python.exe -m python -m r303 dayh --root-first --per-host 1 --max-posts 10
+.\.venv\Scripts\python.exe -m r303 dayh --root-first --per-host 1 --max-posts 10
 
 # Live posting (needs form contract + session cookie)
-.\.venv\Scripts\python.exe -m python -m r303 dayh --root-first --per-host 1 --live
+.\.venv\Scripts\python.exe -m r303 dayh --root-first --per-host 1 --live
 ```
 
 Output separates **RUN INI** from **TOTAL KUMULATIF**. The counters persist across restarts,
