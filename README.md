@@ -10,6 +10,9 @@ Dibuat untuk [IMPHNEN Hackathon Berantas Web Ilegal di Indo](https://imphnen.dev
 
 ## 0. Cara menyalakan
 
+> **Punya agent AI?** Skill `r303` sudah tersedia — agent mana pun bisa langsung
+> mengoperasikan tool ini tanpa membaca kode. Lihat [bagian 8](#8-skill-untuk-agent-ai).
+
 **Klik dua kali `START.bat`.** Jendela akan terbuka:
 
 ```
@@ -249,3 +252,74 @@ Pengaman di `r303/dayh_runner.py`:
 
 Lihat [AUDIT.md](AUDIT.md) untuk audit kritis sistem awal (8 bug submission, XSS, risiko diskualifikasi, analisis 1,89 juta blocklist).
 
+---
+
+## 8. Skill untuk agent AI
+
+Tool ini dibungkus sebagai **skill agent** portabel: satu folder Markdown yang bisa langsung
+dipakai agent mana pun (Claude Code, Codex, Cursor, DSH, dan sejenisnya) tanpa membaca kode
+sumber.
+
+### Isi
+
+```
+skill/r303/
+  SKILL.md                 entry point: mental model, non-negotiables, router referensi
+  references/
+    cli.md                 semua perintah + flag
+    discovery.md           cara host ditemukan, yield terukur, vektor yang DITOLAK
+    verification.md        siklus status, grade, quality gate, distinctness
+    submission.md          aturan resmi, batching, keamanan Day-H runner
+    dashboard.md           API, WebSocket, latensi, troubleshooting
+    operations.md          jalan 24/7, supervisor, mode kegagalan
+    measurements.md        semua angka terukur + celah yang jujur
+  INSTALL.md               cara pasang di berbagai agent
+```
+
+`SKILL.md` adalah satu-satunya file yang dimuat default; referensi diambil sesuai kebutuhan,
+sehingga konteks agent tetap kecil.
+
+### Pasang
+
+```powershell
+# Windows - ke lokasi skill bersama
+Copy-Item -Recurse skill\r303 "$env:USERPROFILE\.agents\skills\r303"
+
+# atau ke Claude Code
+Copy-Item -Recurse skill\r303 "$env:USERPROFILE\.claude\skills\r303"
+```
+
+```bash
+# macOS / Linux
+cp -r skill/r303 ~/.agents/skills/
+```
+
+Atau pakai paket siap-kirim:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\package_skill.py   # dist/r303-skill.zip
+```
+
+### Validasi
+
+```powershell
+.\.venv\Scripts\python.exe scripts\validate_skill.py
+```
+
+Memeriksa frontmatter YAML, `name` cocok dengan nama direktori, panjang dan kata kunci
+`description`, semua file referensi yang dirujuk benar-benar ada, dan tidak ada kerusakan
+encoding.
+
+### Kenapa ini portabel
+
+- Tidak ada path pengguna yang di-hardcode - agent diarahkan menemukan checkout sendiri
+- Tidak mengasumsikan perintah global terpasang (`python -m r303` ditampilkan)
+- Tidak terikat skema tool-calling agent tertentu
+
+### Apa yang bisa dilakukan agent dengan skill ini
+
+- menjalankan pipeline penemuan dan menafsirkan hasilnya
+- menilai apakah suatu temuan bukti kuat atau lemah
+- menyusun batch submit yang memaksimalkan entri valid
+- mendiagnosa tahap yang macet atau counter yang salah
+- menjelaskan batas terukur dan vektor yang sudah ditolak, bukan mengusulkannya lagi
