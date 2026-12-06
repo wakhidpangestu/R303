@@ -306,23 +306,29 @@ class OutboxQueue:
             for bucket in OUTBOX_BUCKETS
         }
 
-    def count_submitted_updates(self, submission_id: str) -> int:
-        if not submission_id:
+    def count_submitted_updates(self, submission_id: str, *, seed_domain: str = "") -> int:
+        norm_seed = normalize_root_domain(seed_domain) or str(seed_domain or "").strip().lower()
+        if not submission_id and not norm_seed:
             return 0
         count = 0
         for p in self._iter_bucket_dirs("submitted"):
             entry = self._read_entry(p, "submitted")
-            if entry["submission_id"] == submission_id and entry["mode"] == "update":
+            if entry["mode"] != "update":
+                continue
+            entry_seed = normalize_root_domain(str(entry.get("seed_domain") or "")) or str(entry.get("seed_domain") or "").strip().lower()
+            if (submission_id and entry["submission_id"] == submission_id) or (norm_seed and entry_seed == norm_seed):
                 count += 1
         return count
 
-    def count_queued_updates(self, submission_id: str) -> int:
-        if not submission_id:
+    def count_queued_updates(self, submission_id: str, *, seed_domain: str = "") -> int:
+        norm_seed = normalize_root_domain(seed_domain) or str(seed_domain or "").strip().lower()
+        if not submission_id and not norm_seed:
             return 0
         count = 0
         for p in self._iter_bucket_dirs("updates"):
             entry = self._read_entry(p, "updates")
-            if entry["submission_id"] == submission_id:
+            entry_seed = normalize_root_domain(str(entry.get("seed_domain") or "")) or str(entry.get("seed_domain") or "").strip().lower()
+            if (submission_id and entry["submission_id"] == submission_id) or (norm_seed and entry_seed == norm_seed):
                 count += 1
         return count
 
@@ -394,10 +400,13 @@ class OutboxQueue:
                         f"Duplicate cluster_id {resolved_cid!r} already in {e['bucket']}/{e['queue_name']}"
                     )
         else:
-            used_updates = self.count_submitted_updates(sub_id) + self.count_queued_updates(sub_id)
+            used_updates = self.count_submitted_updates(sub_id, seed_domain=norm_seed) + self.count_queued_updates(
+                sub_id,
+                seed_domain=norm_seed,
+            )
             if used_updates >= MAX_FREE_UPDATES_PER_SUBMISSION:
                 raise UpdateCapExceededError(
-                    f"Free update cap reached for {sub_id}: {used_updates}/{MAX_FREE_UPDATES_PER_SUBMISSION}"
+                    f"Free update cap reached for {sub_id} ({norm_seed}): {used_updates}/{MAX_FREE_UPDATES_PER_SUBMISSION}"
                 )
 
         target_bucket = "pending" if norm_mode == "v1" else "updates"
@@ -900,6 +909,14 @@ _PREVIEW_CHECKING_RE = re.compile(
     r"\b(?:lagi|sedang)\s+mengecek\b",
     re.IGNORECASE,
 )
+_PREVIEW_TRANSIENT_ERROR_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bcek\s+claims\.json\s+belum\s+bisa\s+jalan\b", re.IGNORECASE), "cek_claims_belum_bisa_jalan"),
+    (re.compile(r"\bcek\s+dossier(?:\.pdf)?\s+belum\s+bisa\s+jalan\b", re.IGNORECASE), "cek_dossier_belum_bisa_jalan"),
+    (re.compile(r"\bcoba\s+cek\s+lagi\b", re.IGNORECASE), "coba_cek_lagi"),
+    (re.compile(r"\bgagal\s+memeriksa\b", re.IGNORECASE), "gagal_memeriksa"),
+    (re.compile(r"\bgagal\s+(?:mengecek|memvalidasi|memuat\s+preview)\b", re.IGNORECASE), "gagal_mengecek"),
+    (re.compile(r"\bpreview\s+belum\s+bisa\s+jalan\b", re.IGNORECASE), "preview_belum_bisa_jalan"),
+)
 _CLICK_RESP_CONFIRMED_RE = re.compile(
     r"\b(?:accepted|submission\s+(?:[^\n]{0,60}\s+)?masuk|update\s+(?:[^\n]{0,60}\s+)?masuk|"
     r"berhasil\s+dikirim|submission\s+diterima|skor\s+sementara)\b",
@@ -912,6 +929,9 @@ _POST_SUBMIT_TRANSIENT_ERROR_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] =
     (re.compile(r"\bcek\s+koneksi\s*,?\s*lalu\s+kirim\s+lagi\b", re.IGNORECASE), "cek_koneksi_kirim_lagi"),
     (re.compile(r"\bbelum\s+ada\s+yang\s+tersimpan\b", re.IGNORECASE), "belum_ada_yang_tersimpan"),
     (re.compile(r"\bperbaiki\s+claims\.json\s+dulu\b", re.IGNORECASE), "perbaiki_claims_json"),
+    (re.compile(r"\bcek\s+claims\.json\s+belum\s+bisa\s+jalan\b", re.IGNORECASE), "cek_claims_belum_bisa_jalan"),
+    (re.compile(r"\bcoba\s+cek\s+lagi\b", re.IGNORECASE), "coba_cek_lagi"),
+    (re.compile(r"\bgagal\s+memeriksa\b", re.IGNORECASE), "gagal_memeriksa"),
     (re.compile(r"\bgagal\s+mengirim\b", re.IGNORECASE), "gagal_mengirim"),
     (re.compile(r"\bditolak\b", re.IGNORECASE), "submission_ditolak"),
 )
@@ -1015,10 +1035,35 @@ def detect_transient_gateway_error(snapshot_text: str) -> dict[str, Any] | None:
     return None
 
 
+def detect_preview_transient_error(snapshot_text: str) -> dict[str, Any] | None:
+    """Detect transient imphnen.dev preview validation failures (e.g. 'Cek claims.json belum bisa jalan. Coba lagi.')."""
+    if not snapshot_text:
+        return None
+    gw_err = detect_transient_gateway_error(snapshot_text)
+    if gw_err is not None:
+        return gw_err
+    for raw_ln in snapshot_text.splitlines():
+        clean_ln = raw_ln.strip().replace("\u2014", "-")
+        if not clean_ln:
+            continue
+        for pat, signal in _PREVIEW_TRANSIENT_ERROR_PATTERNS:
+            if pat.search(clean_ln):
+                return {
+                    "transient_preview_error": True,
+                    "source": "portal_preview_error",
+                    "signal": signal,
+                    "matched_line": clean_ln[:240],
+                    "reason": f"Transient portal preview check error: {clean_ln[:200]}",
+                }
+    return None
+
+
 def detect_post_submit_confirmation(
     snapshot_text: str,
     seed_domain: str = "",
     prev_submission_count: int | None = None,
+    *,
+    mode: str = "v1",
 ) -> dict[str, Any] | None:
     """Detect portal acceptance confirmation or transient error alert after clicking Submit."""
     if not snapshot_text:
@@ -1066,9 +1111,10 @@ def detect_post_submit_confirmation(
                     "matched_line": clean_ln[:240],
                 }
 
-    # 3. Within 'Submission tim', confirm ONLY if seed_domain appears in the list or the count strictly increased.
+    # 3. Within 'Submission tim', confirm ONLY if seed_domain appears in the list (for v1; updates already exist)
+    #    or the count strictly increased.
     norm_seed = (normalize_root_domain(seed_domain) or seed_domain or "").strip().lower()
-    if norm_seed and team_lines:
+    if norm_seed and team_lines and str(mode or "v1").strip().lower() != "update":
         seed_re = re.compile(rf"(?<![a-z0-9-]){re.escape(norm_seed)}(?![a-z0-9-])", re.IGNORECASE)
         for clean_ln in team_lines:
             if seed_re.search(clean_ln):
@@ -1912,11 +1958,20 @@ class OrcaQueueSubmitter:
         rem = float(eff_cooldown) - elapsed
         return round(rem, 2) if rem > 0.0 else 0.0
 
-    def _submitted_updates_for_id(self, queue: OutboxQueue, state: AutopilotState, sub_id: str) -> int:
-        from_disk = queue.count_submitted_updates(sub_id)
+    def _submitted_updates_for_id(
+        self,
+        queue: OutboxQueue,
+        state: AutopilotState,
+        sub_id: str,
+        seed_domain: str = "",
+    ) -> int:
+        norm_seed = normalize_root_domain(seed_domain) or str(seed_domain or "").strip().lower()
+        from_disk = queue.count_submitted_updates(sub_id, seed_domain=norm_seed)
         by_sub = state.data.get("orca_updates_submitted") or {}
         from_state = int(by_sub.get(sub_id) or 0) if isinstance(by_sub, dict) else 0
-        return max(from_disk, from_state)
+        by_seed = state.data.get("orca_updates_by_seed") or {}
+        from_seed_state = int(by_seed.get(norm_seed) or 0) if (norm_seed and isinstance(by_seed, dict)) else 0
+        return max(from_disk, from_state, from_seed_state)
 
     def _capture_portal_snapshot_with_gateway_recovery(
         self,
@@ -1961,7 +2016,7 @@ class OrcaQueueSubmitter:
                 snapshot_text = ""
 
             if err_info is None:
-                gw_err = detect_transient_gateway_error(snapshot_text)
+                gw_err = detect_preview_transient_error(snapshot_text)
                 if gw_err is not None:
                     err_info = gw_err
                 elif not (snapshot_text or "").strip():
@@ -2005,7 +2060,7 @@ class OrcaQueueSubmitter:
                 "reason": f"Portal snapshot failed after reload ({portal_url}): {snap_exc}",
             }
 
-        gw_after = detect_transient_gateway_error(reloaded_snap)
+        gw_after = detect_preview_transient_error(reloaded_snap)
         if gw_after is not None:
             gw_after["reloaded"] = True
             return reloaded_snap, gw_after
@@ -2131,11 +2186,11 @@ class OrcaQueueSubmitter:
         # 1. Free-Update cap (updates), 310s cooldown (BOTH v1 and updates per Playbook p.10 & p.13),
         #    configurable submission cap (60 full-weight 1.0x; #61+ at 0.5x) & duplicate-cluster guard (v1)
         if mode == "update":
-            used_updates = self._submitted_updates_for_id(queue, state, sub_id)
+            used_updates = self._submitted_updates_for_id(queue, state, sub_id, seed_domain=seed_domain)
             if used_updates >= MAX_FREE_UPDATES_PER_SUBMISSION:
                 err_payload = {
                     "error_code": "FREE_UPDATE_CAP_REACHED",
-                    "error_message": f"Free update limit reached for {sub_id} ({used_updates}/{MAX_FREE_UPDATES_PER_SUBMISSION})",
+                    "error_message": f"Free update limit reached for {sub_id} ({seed_domain}): {used_updates}/{MAX_FREE_UPDATES_PER_SUBMISSION}",
                     "failed_at_wib": now_wib_iso(),
                     "submission_id": sub_id,
                     "seed_domain": seed_domain,
@@ -2230,6 +2285,12 @@ class OrcaQueueSubmitter:
         claims_obj = _read_json_file(claims_path)
         val = validate_submission(claims_path, pdf_path, submit_time=submit_time)
         gate_errors = list(val.errors)
+        if mode == "update" and seed_domain:
+            claims_seed = normalize_root_domain(str(claims_obj.get("seed_domain") or "")) or str(claims_obj.get("seed_domain") or "").strip().lower()
+            if claims_seed and claims_seed != seed_domain:
+                gate_errors.append(
+                    f"Update seed_domain mismatch: claims.json has {claims_seed!r}, expected {seed_domain!r}"
+                )
         fresh_ok, fresh_msg = _check_found_at_freshness(str(claims_obj.get("found_at") or ""), ref_now=submit_time)
         if not fresh_ok and fresh_msg not in gate_errors:
             gate_errors.append(fresh_msg)
@@ -2314,6 +2375,17 @@ class OrcaQueueSubmitter:
                 "portal_error": gw_err,
                 "warnings": warnings,
             }
+
+        def _recover_preview_transient_error(preview_err: dict[str, Any]) -> dict[str, Any]:
+            err_copy = dict(preview_err)
+            if portal_url:
+                try:
+                    self.driver.goto(page_id, portal_url)
+                    err_copy["reloaded"] = True
+                except (OrcaBrowserError, subprocess.TimeoutExpired) as reload_exc:
+                    err_copy["reloaded"] = False
+                    err_copy["reload_error"] = str(reload_exc)
+            return _transient_gateway_result(err_copy, clicked_submit=False)
 
         # 4. Live Orca Browser snapshot + Transient 502/504 Gateway Recovery
         #    + Hard CAPTCHA/Auth Guard + Portal Cooldown Banner + fresh @eN ref resolution
@@ -2649,9 +2721,11 @@ class OrcaQueueSubmitter:
                 max_preview_polls = self.max_preview_polls
                 for poll_idx in range(max_preview_polls):
                     preview_snap = self.driver.snapshot_interactive(page_id)
-                    preview_gw = detect_transient_gateway_error(preview_snap)
-                    if preview_gw is not None:
-                        return _transient_gateway_result(preview_gw, clicked_submit=False)
+                    preview_transient = detect_preview_transient_error(preview_snap)
+                    if preview_transient is not None:
+                        if preview_transient.get("transient_gateway_error"):
+                            return _transient_gateway_result(preview_transient, clicked_submit=False)
+                        return _recover_preview_transient_error(preview_transient)
                     snap_team_count = _extract_team_submission_count(preview_snap)
                     if snap_team_count is not None:
                         prev_submission_count = snap_team_count
@@ -2760,6 +2834,11 @@ class OrcaQueueSubmitter:
                                         "reason": full_cd["reason"],
                                         "warnings": warnings,
                                     }
+                                full_preview_transient = detect_preview_transient_error(full_preview_snap)
+                                if full_preview_transient is not None:
+                                    if full_preview_transient.get("transient_gateway_error"):
+                                        return _transient_gateway_result(full_preview_transient, clicked_submit=False)
+                                    return _recover_preview_transient_error(full_preview_transient)
                                 ignored_warning = detect_preview_ignored_items(full_preview_snap)
                                 if ignored_warning is not None:
                                     break
@@ -2780,6 +2859,11 @@ class OrcaQueueSubmitter:
                     except Exception:
                         full_preview_snap = ""
                     if full_preview_snap:
+                        full_preview_transient = detect_preview_transient_error(full_preview_snap)
+                        if full_preview_transient is not None:
+                            if full_preview_transient.get("transient_gateway_error"):
+                                return _transient_gateway_result(full_preview_transient, clicked_submit=False)
+                            return _recover_preview_transient_error(full_preview_transient)
                         full_cd = detect_portal_cooldown(full_preview_snap)
                         if full_cd is not None:
                             rem_portal = (
@@ -2900,6 +2984,7 @@ class OrcaQueueSubmitter:
                         post_submit_snap,
                         seed_domain=seed_domain,
                         prev_submission_count=prev_submission_count,
+                        mode=mode,
                     )
                     if post_submit_confirmation is None and hasattr(self.driver, "snapshot_full"):
                         try:
@@ -2911,6 +2996,7 @@ class OrcaQueueSubmitter:
                                 full_post_snap,
                                 seed_domain=seed_domain,
                                 prev_submission_count=prev_submission_count,
+                                mode=mode,
                             )
                             if post_submit_confirmation is not None:
                                 post_submit_snap = full_post_snap
@@ -3054,10 +3140,14 @@ class OrcaQueueSubmitter:
                         submitted_at_wib=ts_wib,
                     )
             else:
+                upd_count = self._submitted_updates_for_id(queue, state, sub_id, seed_domain=seed_domain)
                 upd_map = state.data.setdefault("orca_updates_submitted", {})
-                upd_map[sub_id] = self._submitted_updates_for_id(queue, state, sub_id)
+                upd_map[sub_id] = upd_count
+                if seed_domain:
+                    upd_seed_map = state.data.setdefault("orca_updates_by_seed", {})
+                    upd_seed_map[seed_domain] = upd_count
                 if sub_id in state.data.get("submissions", {}):
-                    state.data["submissions"][sub_id]["orca_updates_submitted"] = upd_map[sub_id]
+                    state.data["submissions"][sub_id]["orca_updates_submitted"] = upd_count
                     state.data["submissions"][sub_id]["last_update_submitted_at_wib"] = ts_wib
                 state.data["last_update_submit_at"] = ts_wib
 

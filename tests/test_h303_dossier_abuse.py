@@ -32,6 +32,7 @@ from r303.hackathon303.dossier_builder import (
 from r303.hackathon303.evidence_collector import (
     BaselineSnapshot,
     EvidenceBundle,
+    build_cluster_evidence_from_manifest,
     collect_passive_evidence,
     extract_ads_and_trackers,
     extract_legal_claims,
@@ -39,6 +40,7 @@ from r303.hackathon303.evidence_collector import (
     normalize_seed_domain,
     now_wib,
     now_wib_iso,
+    suggest_eligible_items,
 )
 
 
@@ -786,3 +788,238 @@ def test_every_cited_evidence_page_has_embedded_image_and_offline_fallback(tmp_p
     val_off = validate_submission(Path(res_off.claims_path), Path(res_off.pdf_path))
     assert val_off.valid is True, f"Offline card validation failed: {val_off.errors}"
     assert any("offline fallback card" in w for w in val_off.warnings)
+
+
+def test_cluster_section4_renders_concrete_signals_and_strict_klaster_gating(tmp_path: Path) -> None:
+    shot01 = tmp_path / "shot01.jpg"
+    Image.new("RGB", (960, 540), color=(25, 45, 95)).save(shot01, format="JPEG", quality=80)
+
+    seed = "bioterres-test.com"
+    members = [f"member-{i:02d}-slot.xyz" for i in range(1, 12)]
+    manifest_cluster = {
+        "cluster_id": "CL-BIOTERRES-TEST",
+        "seed_domain": seed,
+        "cluster_claim": [seed, *members],
+        "strong_signal_classes": ["apk", "content_tracker"],
+        "signals_by_class": {
+            "apk": ["apk_pkg:okebet99.apk", "apk_pkg:com.vind.app"],
+            "content_tracker": ["favicon_mmh3:-1138287222", "tracker_id:G-1ZSW0Y3FWP"],
+        },
+    }
+
+    cl_ev = build_cluster_evidence_from_manifest(manifest_cluster, seed)
+    assert len(cl_ev["cluster_domains"]) == 11
+    for m in cl_ev["cluster_domains"]:
+        assert m["favicon_mmh3"] == "-1138287222"
+        assert m["tracker_id"] == "G-1ZSW0Y3FWP"
+        assert "apk" in m["signal_classes"] and "content_tracker" in m["signal_classes"]
+        assert m["shared_signals"]
+
+    # 1. Rich 12-domain multi-class cluster renders explicit summary + concrete member signals + >=10 domains
+    bundle = _sample_evidence_bundle(seed=seed, image_path=shot01)
+    bundle.cluster_id = "CL-BIOTERRES-TEST"
+    bundle.cluster_domains = cl_ev["cluster_domains"]
+    bundle.cluster_signal_classes = cl_ev["cluster_signal_classes"]
+    bundle.cluster_signals_by_class = cl_ev["cluster_signals_by_class"]
+    bundle.cluster_san_domains = cl_ev["cluster_san_domains"]
+    bundle.suggested_claims = suggest_eligible_items(bundle)
+
+    res = build_dossier(
+        bundle,
+        tmp_path / "rich_klaster",
+        submission_id="SUB-000801",
+        team="Tim R303",
+        contact="ketua@example.com",
+    )
+    codes = {c["item_code"] for c in res.claims_payload["claims"]}
+    assert {"KLASTER_SIG1", "KLASTER_SIG2", "KLASTER_3", "KLASTER_10"}.issubset(codes)
+    assert res.pypdf_verified is True, res.pypdf_errors
+
+    reader = PdfReader(res.pdf_path)
+    kl_page = next(c["evidence_page"] for c in res.claims_payload["claims"] if c["item_code"] == "KLASTER_10")
+    kl_text = "\n".join((reader.pages[p].extract_text() or "") for p in range(kl_page - 1, min(len(reader.pages), kl_page + 1)))
+    assert "Ringkasan Bukti Sinyal Klaster per Kelas Independen" in kl_text
+    assert "apk_pkg:okebet99.apk" in kl_text
+    assert "G-1ZSW0Y3FWP" in kl_text
+    assert "-1138287222" in kl_text
+    assert sum(1 for d in [seed, *members] if d in kl_text) >= 10
+    assert "- | - | -" not in kl_text
+    assert "\u2014" not in kl_text
+
+    # 2. Bare {"domain": d} cluster with NO concrete signals MUST NOT auto-claim KLASTER_*
+    bare_bundle = _sample_evidence_bundle(seed=seed, image_path=shot01)
+    bare_bundle.cluster_domains = [{"domain": d} for d in members]
+    bare_bundle.cluster_signal_classes = ["apk", "content_tracker"]
+    bare_bundle.cluster_signals_by_class = {}
+    bare_bundle.cluster_san_domains = []
+    bare_bundle.link_alt_mirrors = []
+    bare_bundle.ads_trackers = {
+        "adsense_ids": [],
+        "ga_ids": [],
+        "gtm_ids": [],
+        "meta_pixel_ids": [],
+        "tiktok_pixel_ids": [],
+        "other_ad_networks": [],
+        "affiliate_params": [],
+        "sponsored_links": [],
+        "apk_links": [],
+        "play_store_ids": [],
+    }
+    bare_bundle.suggested_claims = ["EVID_BASIC", "EVID_ACTIVE", "KLASTER_SIG1", "KLASTER_SIG2", "KLASTER_3", "KLASTER_10"]
+    res_bare = build_dossier(
+        bare_bundle,
+        tmp_path / "bare_klaster",
+        submission_id="SUB-000802",
+        team="Tim R303",
+        contact="ketua@example.com",
+    )
+    bare_codes = {c["item_code"] for c in res_bare.claims_payload["claims"]}
+    assert not (bare_codes & {"KLASTER_SIG1", "KLASTER_SIG2", "KLASTER_3", "KLASTER_10"})
+
+    # 3. Only 1 strong signal class (+ weak infra) allows KLASTER_SIG1, refuses KLASTER_SIG2/3/10
+    one_cls_bundle = _sample_evidence_bundle(seed=seed, image_path=shot01)
+    one_cls_bundle.cluster_domains = [{"domain": d, "favicon_mmh3": "-1138287222", "signal_classes": ["content_tracker"]} for d in members]
+    one_cls_bundle.cluster_signal_classes = ["content_tracker", "infrastructure"]
+    one_cls_bundle.cluster_signals_by_class = {
+        "content_tracker": ["favicon_mmh3:-1138287222"],
+        "infrastructure": ["origin_ip:103.28.14.77"],
+    }
+    one_cls_bundle.cluster_san_domains = []
+    one_cls_bundle.link_alt_mirrors = []
+    one_cls_bundle.suggested_claims = suggest_eligible_items(one_cls_bundle)
+    assert "KLASTER_SIG1" in one_cls_bundle.suggested_claims
+    assert "KLASTER_SIG2" not in one_cls_bundle.suggested_claims
+    assert "KLASTER_3" not in one_cls_bundle.suggested_claims
+    assert "KLASTER_10" not in one_cls_bundle.suggested_claims
+
+    # 4. Two strong classes with only 5 total domains allows KLASTER_3 but refuses KLASTER_10
+    small_bundle = _sample_evidence_bundle(seed=seed, image_path=shot01)
+    small_bundle.cluster_domains = cl_ev["cluster_domains"][:4]
+    small_bundle.cluster_signal_classes = ["apk", "content_tracker"]
+    small_bundle.cluster_signals_by_class = cl_ev["cluster_signals_by_class"]
+    small_bundle.cluster_san_domains = []
+    small_suggested = suggest_eligible_items(small_bundle)
+    assert {"KLASTER_SIG1", "KLASTER_SIG2", "KLASTER_3"}.issubset(set(small_suggested))
+    assert "KLASTER_10" not in small_suggested
+
+
+def test_strict_gating_for_legal_claim_evid_keyword_ads_audit_and_ads_network(tmp_path: Path) -> None:
+    shot01 = tmp_path / "shot_gate.jpg"
+    Image.new("RGB", (960, 540), color=(30, 50, 100)).save(shot01, format="JPEG", quality=80)
+
+    # 1. Thin LEGAL_CLAIM (no license, no official contact, only 18+ bool + ToS URL),
+    #    empty EVID_KEYWORD quotes (promo_quotes=[] & keyword_snippets=[]),
+    #    and thin ADS_AUDIT (only ?ref= param, zero concrete tracker IDs) MUST ALL be refused!
+    thin = _sample_evidence_bundle(seed="thin-gate88.xyz", image_path=shot01)
+    thin.keyword_evidence = {
+        "page_score": 40,
+        "category": "JUDOL",
+        "matched_terms": ["slot_game"],
+        "promo_quotes": [],
+        "keyword_snippets": [],
+        "rtp_links": [],
+        "deposit_links": [],
+        "pasaran_togel": [],
+        "min_amounts": [],
+    }
+    thin.legal_claims = {
+        "claimed_licenses": [],
+        "license_numbers": [],
+        "has_18_plus_badge": True,
+        "terms_links": ["https://thin-gate88.xyz/desktop/terms-of-use"],
+        "official_contacts": [],
+        "age_gate_snippets": [],
+        "inconsistencies": [],
+    }
+    thin.ads_trackers = {
+        "adsense_ids": [],
+        "ga_ids": [],
+        "gtm_ids": [],
+        "meta_pixel_ids": [],
+        "tiktok_pixel_ids": [],
+        "other_ad_networks": [],
+        "affiliate_params": ["?ref=prm818/"],
+        "sponsored_links": [],
+        "apk_links": [],
+        "play_store_ids": [],
+    }
+
+    thin_suggested = suggest_eligible_items(thin)
+    assert "EVID_KEYWORD" not in thin_suggested
+    assert "LEGAL_CLAIM" not in thin_suggested
+    assert "LEGAL_INCONSISTENT" not in thin_suggested
+    assert "ADS_AUDIT" not in thin_suggested
+    assert "ADS_NETWORK" not in thin_suggested
+
+    # Even if unbacked claims are pre-populated in bundle.suggested_claims, build_dossier auto-claim gate refuses them
+    thin.suggested_claims = ["EVID_BASIC", "EVID_ACTIVE", "EVID_KEYWORD", "LEGAL_CLAIM", "ADS_AUDIT", "ADS_NETWORK"]
+    res_thin = build_dossier(
+        thin,
+        tmp_path / "thin_gated",
+        submission_id="SUB-000810",
+        team="Tim R303",
+        contact="ketua@example.com",
+    )
+    emitted_thin = {c["item_code"] for c in res_thin.claims_payload["claims"]}
+    assert "EVID_BASIC" in emitted_thin
+    assert "EVID_KEYWORD" not in emitted_thin
+    assert "LEGAL_CLAIM" not in emitted_thin
+    assert "ADS_AUDIT" not in emitted_thin
+    assert "ADS_NETWORK" not in emitted_thin
+
+    # 2. Rich verbatim legal evidence (official contact + ToS URL + verbatim 18+ snippet),
+    #    verbatim keyword snippets + meta description, and concrete GA/TikTok Pixel IDs ARE emitted and rendered!
+    rich = _sample_evidence_bundle(seed="rich-gate88.xyz", image_path=shot01)
+    rich.keyword_evidence = {
+        "page_score": 95,
+        "category": "JUDOL",
+        "page_title": "RICH88 | Situs Slot Gacor & Togel Online",
+        "meta_description": "Daftar situs slot gacor RTP live tinggi deposit QRIS 24 jam.",
+        "matched_terms": ["slot gacor", "rtp live"],
+        "promo_quotes": [],
+        "keyword_snippets": ["Situs Slot Gacor RTP Live 98% Minimal Deposit QRIS 10rb"],
+        "rtp_links": [],
+        "deposit_links": [],
+        "pasaran_togel": [],
+        "min_amounts": [],
+    }
+    rich.legal_claims = {
+        "claimed_licenses": [],
+        "license_numbers": [],
+        "has_18_plus_badge": True,
+        "age_gate_snippets": ["18+ Responsible Gaming Only"],
+        "official_contacts": ["support@rich-gate88.xyz", "Copyright 2026 Rich88 N.V."],
+        "terms_links": ["https://rich-gate88.xyz/terms"],
+        "inconsistencies": [],
+    }
+    rich.ads_trackers = {
+        "adsense_ids": [],
+        "ga_ids": ["G-HN6RL82S54"],
+        "gtm_ids": [],
+        "meta_pixel_ids": [],
+        "tiktok_pixel_ids": ["DBS1MI3C77UCDH70KGD0"],
+        "other_ad_networks": [],
+        "affiliate_params": [],
+        "sponsored_links": [],
+        "apk_links": [],
+        "play_store_ids": [],
+    }
+    rich.suggested_claims = suggest_eligible_items(rich)
+    assert {"EVID_KEYWORD", "LEGAL_CLAIM", "ADS_AUDIT", "ADS_NETWORK"}.issubset(set(rich.suggested_claims))
+
+    res_rich = build_dossier(
+        rich,
+        tmp_path / "rich_gated",
+        submission_id="SUB-000811",
+        team="Tim R303",
+        contact="ketua@example.com",
+    )
+    emitted_rich = {c["item_code"] for c in res_rich.claims_payload["claims"]}
+    assert {"EVID_KEYWORD", "LEGAL_CLAIM", "ADS_AUDIT", "ADS_NETWORK"}.issubset(emitted_rich)
+    reader_rich = PdfReader(res_rich.pdf_path)
+    full_rich_text = "\n".join((p.extract_text() or "") for p in reader_rich.pages)
+    assert "Situs Slot Gacor RTP Live 98%" in full_rich_text
+    assert "support@rich-gate88.xyz" in full_rich_text
+    assert "18+ Responsible Gaming Only" in full_rich_text
+    assert "DBS1MI3C77UCDH70KGD0" in full_rich_text
+    assert "\u2014" not in full_rich_text

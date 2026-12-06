@@ -41,6 +41,7 @@ from r303.hackathon303.orca_submitter import (
     detect_portal_cooldown,
     detect_post_submit_confirmation,
     detect_preview_ignored_items,
+    detect_preview_transient_error,
     detect_transient_gateway_error,
     enqueue_bundle,
     ensure_portal_page,
@@ -2517,6 +2518,271 @@ def test_orca_submitter_overflow_beyond_60_and_unlimited_zero(tmp_path: Path, mo
         )
         assert cli_r.exit_code == 0, cli_r.output
     assert captured_caps == [220, 0]
+
+
+PREVIEW_TRANSIENT_ALERT_INTERACTIVE_SNAPSHOT = """
+page: 819b4074-ac49-4c85-88ae-810fa6d8d247
+Submit: 1 seed domain, claims.json, dan PDF dossier - https://imphnen.dev/hackaton-anti-judol/submit
+- button "Ganti claims.json" [ref=e33]
+- button "Ganti dossier.pdf" [ref=e35]
+- alert "Cek claims.json belum bisa jalan. Coba lagi." [ref=e40]
+- button "Coba cek lagi." [ref=e41]
+- button "Kirim submission" [disabled, ref=e24]
+"""
+
+PREVIEW_TRANSIENT_ALERT_FULL_ONLY_SNAPSHOT = """
+page: 819b4074-ac49-4c85-88ae-810fa6d8d247
+Submit: 1 seed domain, claims.json, dan PDF dossier - https://imphnen.dev/hackaton-anti-judol/submit
+- StaticText "Cek claims.json belum bisa jalan. Coba lagi."
+- StaticText "Coba cek lagi."
+- button "Kirim submission" [disabled, ref=e24]
+"""
+
+
+def test_preview_transient_alert_reloads_and_daemon_retries_without_form_locked(tmp_path: Path) -> None:
+    # 1. Detector matches all live transient preview-check alert phrases
+    for phrase in (
+        '- alert "Cek claims.json belum bisa jalan. Coba lagi."',
+        '- button "Coba cek lagi."',
+        '- alert "Gagal memeriksa claims.json pada server."',
+    ):
+        hit = detect_preview_transient_error(phrase)
+        assert hit is not None, f"Expected transient preview error for: {phrase}"
+        assert hit.get("transient_preview_error") is True
+
+    outbox = tmp_path / "h303_outbox"
+    profile_path = tmp_path / "h303_submit_profile.json"
+    state_path = tmp_path / "h303_autopilot_state.json"
+
+    b = _make_valid_bundle(
+        tmp_path / "src",
+        seed_domain="preview-retry88.xyz",
+        submission_id="SUB-000601",
+        cluster_id="CL-PREV-RETRY",
+    )
+    enqueue_bundle(b, outbox_root=outbox, mode="v1")
+
+    rec_insp = _MockOrcaRecorder(snapshot_text=LIVE_UNLOCKED_RADIO_DUAL_UPLOAD_SNAPSHOT)
+    inspect_submit_form(
+        OrcaBrowserDriver(orca_bin="orca", runner=rec_insp),
+        "819b4074-ac49-4c85-88ae-810fa6d8d247",
+        profile_path=profile_path,
+    )
+
+    # 2. Interactive alert during preview polling -> reloads portal_url and returns transient_submit_error (NOT form_locked)
+    cmds_inter: list[list[str]] = []
+    snaps_inter = [
+        LIVE_UNLOCKED_RADIO_DUAL_UPLOAD_SNAPSHOT,
+        PREVIEW_TRANSIENT_ALERT_INTERACTIVE_SNAPSHOT,
+    ]
+
+    def _runner_inter(cmd: list[str]) -> tuple[int, str, str]:
+        cmds_inter.append(list(cmd))
+        if cmd[1] == "snapshot":
+            return 0, snaps_inter.pop(0) if snaps_inter else PREVIEW_TRANSIENT_ALERT_INTERACTIVE_SNAPSHOT, ""
+        return 0, json.dumps({"ok": True}), ""
+
+    res_inter = submit_next(
+        "819b4074-ac49-4c85-88ae-810fa6d8d247",
+        outbox_root=outbox,
+        profile_path=profile_path,
+        state_path=state_path,
+        driver=OrcaBrowserDriver(orca_bin="orca", runner=_runner_inter),
+        dry_run=False,
+        max_preview_polls=2,
+        preview_poll_sec=0.0,
+        live_check_fn=lambda d: (True, f"LIVE_200:{d}"),
+    )
+    assert res_inter["ok"] is False
+    assert res_inter["status"] == "transient_submit_error"
+    assert res_inter["retryable"] is True
+    assert res_inter["status"] != "form_locked"
+    assert any(c[1] == "goto" and DEFAULT_PORTAL_SUBMIT_URL in c for c in cmds_inter)
+    assert len(list_queue(outbox)["pending"]) == 1
+    assert len(list_queue(outbox)["failed"]) == 0
+
+    # 3. Full-snapshot-only StaticText preview alert when submit remains disabled -> transient_submit_error (NOT form_locked)
+    snaps_full_only = [
+        LIVE_UNLOCKED_RADIO_DUAL_UPLOAD_SNAPSHOT,
+        LIVE_UNLOCKED_RADIO_DUAL_UPLOAD_SNAPSHOT,
+        LIVE_UNLOCKED_RADIO_DUAL_UPLOAD_SNAPSHOT,
+    ]
+
+    def _runner_full_only(cmd: list[str]) -> tuple[int, str, str]:
+        if cmd[1] == "snapshot":
+            if "--interactive" in cmd:
+                return 0, snaps_full_only.pop(0) if snaps_full_only else LIVE_UNLOCKED_RADIO_DUAL_UPLOAD_SNAPSHOT, ""
+            return 0, PREVIEW_TRANSIENT_ALERT_FULL_ONLY_SNAPSHOT, ""
+        return 0, json.dumps({"ok": True}), ""
+
+    res_full = submit_next(
+        "819b4074-ac49-4c85-88ae-810fa6d8d247",
+        outbox_root=outbox,
+        profile_path=profile_path,
+        state_path=state_path,
+        driver=OrcaBrowserDriver(orca_bin="orca", runner=_runner_full_only),
+        dry_run=False,
+        max_preview_polls=2,
+        preview_poll_sec=0.0,
+        live_check_fn=lambda d: (True, f"LIVE_200:{d}"),
+    )
+    assert res_full["ok"] is False
+    assert res_full["status"] == "transient_submit_error"
+    assert res_full["retryable"] is True
+    assert res_full["status"] != "form_locked"
+    assert len(list_queue(outbox)["pending"]) == 1
+
+    # 4. run_daemon retries automatically on next cycle instead of halting as form_locked
+    daemon_snaps = [
+        LIVE_UNLOCKED_RADIO_DUAL_UPLOAD_SNAPSHOT,      # cycle 1 initial
+        PREVIEW_TRANSIENT_ALERT_INTERACTIVE_SNAPSHOT,  # cycle 1 preview alert -> reload + transient_submit_error
+        LIVE_UNLOCKED_RADIO_DUAL_UPLOAD_SNAPSHOT,      # cycle 2 initial after reload
+        PLAYBOOK_PREVIEW_NEW_SNAPSHOT,                 # cycle 2 preview ready!
+        PLAYBOOK_POST_SUBMIT_CONFIRMED_SNAPSHOT,       # cycle 2 post-submit confirmation!
+    ]
+    daemon_sleeps: list[float] = []
+    fake_now = [1_810_000_000.0]
+
+    def _daemon_sleep(sec: float) -> None:
+        daemon_sleeps.append(sec)
+        fake_now[0] += sec
+
+    def _runner_daemon(cmd: list[str]) -> tuple[int, str, str]:
+        if cmd[1] == "snapshot":
+            if "--interactive" in cmd:
+                return 0, daemon_snaps.pop(0) if daemon_snaps else PLAYBOOK_POST_SUBMIT_CONFIRMED_SNAPSHOT, ""
+            return 0, PLAYBOOK_PREVIEW_NEW_SNAPSHOT, ""
+        if cmd[1] == "click":
+            return 0, json.dumps({"id": "rpc-click-prev", "ok": True, "result": {"clicked": True}}), ""
+        if cmd[1] == "screenshot":
+            return 0, "", ""
+        return 0, json.dumps({"ok": True}), ""
+
+    summary = run_daemon(
+        "819b4074-ac49-4c85-88ae-810fa6d8d247",
+        outbox_root=outbox,
+        profile_path=profile_path,
+        state_path=state_path,
+        driver=OrcaBrowserDriver(orca_bin="orca", runner=_runner_daemon),
+        interval_sec=310,
+        poll_sec=10.0,
+        max_cycles=2,
+        clock_fn=lambda: fake_now[0],
+        sleep_fn=_daemon_sleep,
+        live_check_fn=lambda d: (True, f"LIVE_200:{d}"),
+    )
+    assert summary["ok"] is True
+    assert summary["stopped_reason"] == "max_cycles_reached"
+    assert summary["submitted_v1"] == 1
+    assert [h["status"] for h in summary["history"]] == ["transient_submit_error", "submitted"]
+    assert 10.0 in daemon_sleeps
+
+
+def test_update_mode_keeps_seed_identical_enforces_5_per_seed_and_skips_v1_duplicate_guard(tmp_path: Path) -> None:
+    outbox = tmp_path / "h303_outbox"
+    profile_path = tmp_path / "h303_submit_profile.json"
+    state_path = tmp_path / "h303_autopilot_state.json"
+
+    rec_insp = _MockOrcaRecorder(snapshot_text=LIVE_UNLOCKED_RADIO_DUAL_UPLOAD_SNAPSHOT)
+    inspect_submit_form(
+        OrcaBrowserDriver(orca_bin="orca", runner=rec_insp),
+        "819b4074-ac49-4c85-88ae-810fa6d8d247",
+        profile_path=profile_path,
+    )
+
+    # Pre-existing seed_domain in Submission tim must NOT falsely confirm mode="update"
+    existing_team_snap = """
+    - region "Submission tim: 1, skor sementara 18" [ref=e711]
+      - link "upd-seed88.xyz" [ref=e713]
+    """
+    assert detect_post_submit_confirmation(existing_team_snap, seed_domain="upd-seed88.xyz", mode="v1") is not None
+    assert detect_post_submit_confirmation(existing_team_snap, seed_domain="upd-seed88.xyz", mode="update") is None
+
+    # Record v1 already submitted for upd-seed88.xyz so v1 duplicate guard is armed
+    st = AutopilotState(state_path)
+    st.data["submitted_count"] = 1
+    st.data["orca_submitted_domains"] = ["upd-seed88.xyz"]
+    st.data["orca_submitted_clusters"] = ["CL-UPD-88"]
+    st.save()
+
+    fake_now = [1_820_000_000.0]
+
+    # Submit 5 updates for the same seed_domain (even with varying submission_id) -> all 5 succeed without duplicate_blocked
+    for idx in range(1, MAX_FREE_UPDATES_PER_SUBMISSION + 1):
+        b = _make_valid_bundle(
+            tmp_path / f"src_upd_{idx}",
+            seed_domain="upd-seed88.xyz",
+            submission_id=f"SUB-00070{idx}",
+            cluster_id="CL-UPD-88",
+        )
+        enqueue_bundle(b, outbox_root=outbox, mode="update", cluster_id="CL-UPD-88")
+        fake_now[0] += 320.0
+        upd_preview = (
+            PLAYBOOK_PREVIEW_UPDATE_SNAPSHOT.replace("Kirim update ke-1 dari 5", f"Kirim update ke-{idx} dari 5")
+            if idx < MAX_FREE_UPDATES_PER_SUBMISSION
+            else PLAYBOOK_PREVIEW_UPDATE_SNAPSHOT.replace("Kirim update ke-1 dari 5", "Kirim update")
+        )
+        snaps = [LIVE_UNLOCKED_RADIO_DUAL_UPLOAD_SNAPSHOT, upd_preview]
+        cmds: list[list[str]] = []
+
+        def _runner_u(cmd: list[str], _snaps: list[str] = snaps, _cmds: list[list[str]] = cmds, _p: str = upd_preview) -> tuple[int, str, str]:
+            _cmds.append(list(cmd))
+            if cmd[1] == "snapshot":
+                return 0, _snaps.pop(0) if _snaps else _p, ""
+            if cmd[1] == "screenshot":
+                return 0, "", ""
+            return 0, json.dumps({"ok": True, "message": "Update masuk"}), ""
+
+        res_u = submit_next(
+            "819b4074-ac49-4c85-88ae-810fa6d8d247",
+            outbox_root=outbox,
+            profile_path=profile_path,
+            state_path=state_path,
+            driver=OrcaBrowserDriver(orca_bin="orca", runner=_runner_u),
+            clock_fn=lambda: fake_now[0],
+            live_check_fn=lambda d: (True, f"LIVE_200:{d}"),
+        )
+        assert res_u["ok"] is True, f"Update #{idx} failed: {res_u}"
+        assert res_u["status"] == "submitted"
+        assert res_u["mode"] == "update"
+        assert res_u["seed_domain"] == "upd-seed88.xyz"
+        assert any(c[1] == "click" and "@e35" in c for c in cmds)
+
+    # 6th update for the same seed_domain (even with brand new submission_id) MUST hit 5-update cap!
+    b6 = _make_valid_bundle(
+        tmp_path / "src_upd_6",
+        seed_domain="upd-seed88.xyz",
+        submission_id="SUB-000799",
+        cluster_id="CL-UPD-88",
+    )
+    with pytest.raises(UpdateCapExceededError):
+        enqueue_bundle(b6, outbox_root=outbox, mode="update", cluster_id="CL-UPD-88")
+
+    # Also verify seed_domain mismatch inside an update bundle is rejected cleanly
+    b_bad = _make_valid_bundle(
+        tmp_path / "src_upd_mismatch",
+        seed_domain="other-seed99.xyz",
+        submission_id="SUB-000800",
+        cluster_id="CL-OTHER",
+    )
+    enq_m = enqueue_bundle(b_bad, outbox_root=outbox, mode="update", cluster_id="CL-OTHER")
+    meta_p = Path(enq_m["path"]) / "queue_meta.json"
+    meta_obj = json.loads(meta_p.read_text(encoding="utf-8"))
+    meta_obj["seed_domain"] = "expected-seed99.xyz"
+    meta_p.write_text(json.dumps(meta_obj), encoding="utf-8")
+    fake_now[0] += 320.0
+    res_mis = submit_next(
+        "819b4074-ac49-4c85-88ae-810fa6d8d247",
+        outbox_root=outbox,
+        profile_path=profile_path,
+        state_path=state_path,
+        driver=OrcaBrowserDriver(orca_bin="orca", runner=_MockOrcaRecorder(snapshot_text=LIVE_UNLOCKED_RADIO_DUAL_UPLOAD_SNAPSHOT)),
+        clock_fn=lambda: fake_now[0],
+        live_check_fn=lambda d: (True, f"LIVE_200:{d}"),
+    )
+    assert res_mis["ok"] is False
+    assert res_mis["status"] == "validation_failed"
+    assert any("seed_domain mismatch" in e for e in res_mis["errors"])
 
 
 

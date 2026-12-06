@@ -54,8 +54,10 @@ from r303.hackathon303.evidence_collector import (
     WIB_TZ,
     EvidenceBundle,
     format_wib_human,
+    is_auto_claim_supported,
     now_wib,
     now_wib_iso,
+    summarize_cluster_evidence,
 )
 from r303.normalize import canonicalize_url
 from r303.ssrf import validate_target_url
@@ -1209,14 +1211,29 @@ def _build_story(
     story.append(Paragraph("3. Elemen ilegal terverifikasi &amp; Link Alternatif [EVID_KEYWORD | LINK_ALT]", st["h2"]))
 
     kw = bundle.keyword_evidence or {}
+    merged_quotes = list(
+        dict.fromkeys(
+            q.strip()
+            for q in [*(kw.get("promo_quotes") or []), *(kw.get("keyword_snippets") or [])]
+            if str(q or "").strip() and str(q or "").strip() != "-"
+        )
+    )
+    kw_title = str(kw.get("page_title") or bundle.page_title or "").strip() or "-"
+    kw_meta_desc = str(kw.get("meta_description") or "").strip()
     kw_rows = [
+        [Paragraph("<b>Judul halaman (Title)</b>", st["cell"]), Paragraph(_sanitize_pdf_text(kw_title), st["cell"])],
         [Paragraph("<b>Skor &amp; Kategori Lexicon</b>", st["cell"]), Paragraph(_sanitize_pdf_text(f"{kw.get('category', '-')} (skor {kw.get('page_score', 0)}) | terms: {', '.join(kw.get('matched_terms') or ['-'])}"), st["cell"])],
-        [Paragraph("<b>Kutipan kata kunci</b>", st["cell"]), Paragraph(_sanitize_pdf_text(", ".join(kw.get("promo_quotes") or ["-"])), st["cell"])],
+        [Paragraph("<b>Kutipan kata kunci</b>", st["cell"]), Paragraph(_sanitize_pdf_text(" | ".join(merged_quotes[:8]) or "-"), st["cell"])],
         [Paragraph("<b>Tabel RTP / Tautan</b>", st["cell"]), Paragraph(_sanitize_pdf_text(", ".join(kw.get("rtp_links") or ["Tidak ditemukan tautan /rtp terpisah"])), st["cell"])],
         [Paragraph("<b>Deposit / Withdraw</b>", st["cell"]), Paragraph(_sanitize_pdf_text(", ".join(kw.get("deposit_links") or ["-"])), st["cell"])],
         [Paragraph("<b>Pasaran togel</b>", st["cell"]), Paragraph(_sanitize_pdf_text(", ".join(kw.get("pasaran_togel") or ["-"])), st["cell"])],
         [Paragraph("<b>Minimal transaksi</b>", st["cell"]), Paragraph(_sanitize_pdf_text(", ".join(kw.get("min_amounts") or ["-"])), st["cell"])],
     ]
+    if kw_meta_desc:
+        kw_rows.insert(
+            1,
+            [Paragraph("<b>Meta description</b>", st["cell"]), Paragraph(_sanitize_pdf_text(kw_meta_desc[:260]), st["cell"])],
+        )
     story.append(_swiss_table(kw_rows, [40 * mm, usable_w - 40 * mm], has_header=False))
     _append_section_evidence_image(
         story,
@@ -1255,9 +1272,19 @@ def _build_story(
     story.append(PageBreak())
     story.append(_SectionAnchor("sec_klaster"))
     story.append(Paragraph("4. Klaster operator [KLASTER_SIG1 | KLASTER_SIG2 | KLASTER_3 | KLASTER_10 | KLASTER_DOSSIER]", st["h2"]))
-    sig_classes_txt = ", ".join(bundle.cluster_signal_classes or ["konten/pelacak", "infrastruktur"])
+    kl_sum = summarize_cluster_evidence(bundle)
+    concrete_by_class: dict[str, list[str]] = kl_sum["concrete_by_class"]
+    strong_cls_list: list[str] = kl_sum["concrete_strong_classes"]
+    weak_cls_list: list[str] = kl_sum["concrete_weak_classes"]
+    all_obs_classes: list[str] = kl_sum["default_classes"] or list(bundle.cluster_signal_classes or [])
+    sig_classes_txt = ", ".join(all_obs_classes) if all_obs_classes else "Tidak ada sinyal klaster terverifikasi"
     story.append(Paragraph(
-        _sanitize_pdf_text(f"Kelas sinyal independen terpakai: {sig_classes_txt}. Tidak ada klaster yang dibentuk dari satu sinyal lemah tunggal."),
+        _sanitize_pdf_text(
+            f"Kelas sinyal independen kuat terverifikasi ({len(strong_cls_list)} kelas): "
+            f"{', '.join(strong_cls_list) if strong_cls_list else 'Tidak ada'}. "
+            f"Total domain klaster: {kl_sum['total_domains']} (seed + {kl_sum['member_count']} anggota). "
+            "Tidak ada klaster yang dibentuk dari satu sinyal lemah tunggal."
+        ),
         st["body"],
     ))
     _append_section_evidence_image(
@@ -1268,16 +1295,65 @@ def _build_story(
         fallback_card_path=fallback_card_path,
         section_caption="Bukti Visual Klaster & Mirror Operator",
         usable_w=usable_w,
-        preferred_max_h=60 * mm,
-        fallback_max_h=56 * mm,
+        preferred_max_h=56 * mm,
+        fallback_max_h=52 * mm,
     )
     story.append(Spacer(1, 2 * mm))
 
+    story.append(Paragraph("Ringkasan Bukti Sinyal Klaster per Kelas Independen", st["h2"]))
+    sig_summary_rows: list[list[Any]] = [[
+        Paragraph("<b>Kelas Sinyal Independen</b>", st["cell_bold"]),
+        Paragraph("<b>Bobot</b>", st["cell_bold"]),
+        Paragraph("<b>Indikator Bukti Konkret Terobservasi</b>", st["cell_bold"]),
+    ]]
+    class_labels = {
+        "content_tracker": ("content_tracker (Favicon / Tracker ID)", "Kuat"),
+        "apk": ("apk (Paket / Bucket APK)", "Kuat"),
+        "certificate": ("certificate (TLS SAN / Cert SHA-256)", "Kuat"),
+        "mirror_graph": ("mirror_graph (Link Alternatif / Redirect)", "Kuat"),
+        "infrastructure": ("infrastructure (Origin IP / NS / ASN)", "Pendukung"),
+    }
+    for cls_key in ("content_tracker", "apk", "certificate", "mirror_graph", "infrastructure"):
+        vals = concrete_by_class.get(cls_key) or []
+        if not vals:
+            continue
+        lbl, weight_lbl = class_labels.get(cls_key, (cls_key, "Pendukung"))
+        shown = vals[:8]
+        extra_cnt = len(vals) - len(shown)
+        ind_txt = ", ".join(shown) + (f" (+{extra_cnt} lainnya)" if extra_cnt > 0 else "")
+        sig_summary_rows.append([
+            Paragraph(_sanitize_pdf_text(lbl), st["cell"]),
+            Paragraph(_sanitize_pdf_text(weight_lbl), st["cell"]),
+            Paragraph(_sanitize_pdf_text(ind_txt), st["cell"]),
+        ])
+    if len(sig_summary_rows) == 1:
+        sig_summary_rows.append([
+            Paragraph("Belum ada kelas sinyal konkret", st["cell"]),
+            Paragraph("-", st["cell"]),
+            Paragraph("Tidak ada indikator lintas-domain konkret terobservasi.", st["cell"]),
+        ])
+    story.append(_swiss_table(sig_summary_rows, [48 * mm, 20 * mm, usable_w - 68 * mm], has_header=True))
+    story.append(Spacer(1, 2 * mm))
+
+    san_display = list(
+        dict.fromkeys(
+            [*(bundle.cluster_san_domains or []), *(concrete_by_class.get("certificate") or [])]
+        )
+    )[:10]
+    apk_display = list(
+        dict.fromkeys(
+            [
+                *((bundle.ads_trackers or {}).get("play_store_ids") or []),
+                *((bundle.ads_trackers or {}).get("apk_links") or []),
+                *(concrete_by_class.get("apk") or []),
+            ]
+        )
+    )[:8]
     kl_meta_rows = [
-        [Paragraph("<b>SAN sertifikat (crt.sh)</b>", st["cell"]), Paragraph(_sanitize_pdf_text(", ".join(bundle.cluster_san_domains[:10]) or "-"), st["cell"])],
+        [Paragraph("<b>SAN sertifikat (crt.sh)</b>", st["cell"]), Paragraph(_sanitize_pdf_text(", ".join(san_display) or "-"), st["cell"])],
         [Paragraph("<b>NS pair</b>", st["cell"]), Paragraph(_sanitize_pdf_text(", ".join((bundle.dns_records or {}).get("NS") or ["-"])), st["cell"])],
         [Paragraph("<b>Origin IP</b>", st["cell"]), Paragraph(_sanitize_pdf_text((bundle.origin_attribution or {}).get("primary_origin_ip") or "-"), st["cell"])],
-        [Paragraph("<b>APK / Play Store</b>", st["cell"]), Paragraph(_sanitize_pdf_text(", ".join((bundle.ads_trackers or {}).get("play_store_ids") or (bundle.ads_trackers or {}).get("apk_links") or ["-"])), st["cell"])],
+        [Paragraph("<b>APK / Play Store</b>", st["cell"]), Paragraph(_sanitize_pdf_text(", ".join(apk_display) or "-"), st["cell"])],
     ]
     story.append(_swiss_table(kl_meta_rows, [40 * mm, usable_w - 40 * mm], has_header=False))
     story.append(Spacer(1, 2 * mm))
@@ -1285,24 +1361,56 @@ def _build_story(
     kl_rows: list[list[Any]] = [[
         Paragraph("<b>Domain</b>", st["cell_bold"]),
         Paragraph("<b>Favicon mmh3</b>", st["cell_bold"]),
-        Paragraph("<b>Tracker ID</b>", st["cell_bold"]),
+        Paragraph("<b>Tracker / Indikator Sinyal</b>", st["cell_bold"]),
         Paragraph("<b>Kelas sinyal</b>", st["cell_bold"]),
     ]]
-    tracker_summary = ", ".join((bundle.ads_trackers or {}).get("ga_ids") or (bundle.ads_trackers or {}).get("adsense_ids") or ["-"])
+    seed_trackers = list(
+        dict.fromkeys(
+            [
+                *((bundle.ads_trackers or {}).get("ga_ids") or []),
+                *((bundle.ads_trackers or {}).get("gtm_ids") or []),
+                *((bundle.ads_trackers or {}).get("adsense_ids") or []),
+            ]
+        )
+    )
+    seed_tracker_summary = ", ".join(seed_trackers[:3]) or kl_sum["default_indicator_text"] or "-"
+    seed_favicon = bundle.favicon_mmh3 or kl_sum["default_favicon"] or "-"
     kl_rows.append([
-        Paragraph(_sanitize_pdf_text(bundle.seed_domain), st["cell"]),
-        Paragraph(_sanitize_pdf_text(bundle.favicon_mmh3 or "-"), st["cell"]),
-        Paragraph(_sanitize_pdf_text(tracker_summary), st["cell"]),
+        Paragraph(_sanitize_pdf_text(f"{bundle.seed_domain} (seed)"), st["cell_bold"]),
+        Paragraph(_sanitize_pdf_text(seed_favicon), st["cell"]),
+        Paragraph(_sanitize_pdf_text(seed_tracker_summary), st["cell"]),
         Paragraph(_sanitize_pdf_text(sig_classes_txt), st["cell"]),
     ])
-    for member in (bundle.cluster_domains or [])[:15]:
+    rendered_members = kl_sum["unique_members"][:15]
+    for member in rendered_members:
+        m_fav = str(member.get("favicon_mmh3") or "").strip() or kl_sum["default_favicon"] or "-"
+        ind_parts: list[str] = []
+        raw_tid = str(member.get("tracker_id") or "").strip()
+        if raw_tid and raw_tid != "-":
+            ind_parts.append(raw_tid)
+        for sh in member.get("shared_signals") or []:
+            sh_s = str(sh or "").strip()
+            if sh_s and sh_s != "-" and sh_s not in ind_parts and not any(sh_s.endswith(p) for p in ind_parts):
+                ind_parts.append(sh_s)
+        m_ind = "; ".join(ind_parts[:2]) or kl_sum["default_indicator_text"] or "-"
+        m_classes = [str(c).strip() for c in (member.get("signal_classes") or []) if str(c).strip() and str(c).strip() != "-"]
+        if not m_classes:
+            m_classes = list(all_obs_classes)
         kl_rows.append([
             Paragraph(_sanitize_pdf_text(member.get("domain", "")), st["cell"]),
-            Paragraph(_sanitize_pdf_text(member.get("favicon_mmh3") or "-"), st["cell"]),
-            Paragraph(_sanitize_pdf_text(member.get("tracker_id") or "-"), st["cell"]),
-            Paragraph(_sanitize_pdf_text(", ".join(member.get("signal_classes") or ["-"])), st["cell"]),
+            Paragraph(_sanitize_pdf_text(m_fav), st["cell"]),
+            Paragraph(_sanitize_pdf_text(m_ind), st["cell"]),
+            Paragraph(_sanitize_pdf_text(", ".join(m_classes) or "-"), st["cell"]),
         ])
-    story.append(_swiss_table(kl_rows, [48 * mm, 28 * mm, 42 * mm, usable_w - 118 * mm], has_header=True))
+    story.append(_swiss_table(kl_rows, [46 * mm, 26 * mm, 50 * mm, usable_w - 122 * mm], has_header=True))
+    if kl_sum["total_domains"] > 1 + len(rendered_members):
+        story.append(Paragraph(
+            _sanitize_pdf_text(
+                f"Menampilkan {1 + len(rendered_members)} dari {kl_sum['total_domains']} domain klaster terverifikasi "
+                "(daftar lengkap tercantum pada cluster_claim di claims.json)."
+            ),
+            st["note"],
+        ))
     story.append(Spacer(1, 2 * mm))
     story.append(Paragraph(
         "Peringatan metodologis: NS pair dan IP bersama hanya diperlakukan sebagai sinyal kelas lemah, bukan bukti tunggal klaster.",
@@ -1440,10 +1548,27 @@ def _build_story(
             fallback_max_h=52 * mm,
         )
     legal = bundle.legal_claims or {}
+    legal_snippets = list(
+        dict.fromkeys(
+            s.strip()
+            for s in [*(legal.get("license_snippets") or []), *(legal.get("age_gate_snippets") or [])]
+            if str(s or "").strip() and str(s or "").strip() != "-"
+        )
+    )
+    legal_contacts = [
+        str(c).strip()
+        for c in (legal.get("official_contacts") or [])
+        if str(c or "").strip() and str(c or "").strip() != "-"
+    ]
+    age_gate_txt = "Ya" if legal.get("has_18_plus_badge") else "Tidak"
+    if legal.get("age_gate_snippets"):
+        age_gate_txt = f"Ya ({'; '.join(str(x) for x in (legal.get('age_gate_snippets') or [])[:2])})"
     legal_rows = [
         [Paragraph("<b>Klaim lisensi</b>", st["cell"]), Paragraph(_sanitize_pdf_text(", ".join(legal.get("claimed_licenses") or ["-"])), st["cell"])],
         [Paragraph("<b>Nomor lisensi tertera</b>", st["cell"]), Paragraph(_sanitize_pdf_text(", ".join(legal.get("license_numbers") or ["Tidak ada"])), st["cell"])],
-        [Paragraph("<b>Badge 18+ / ToS</b>", st["cell"]), Paragraph(_sanitize_pdf_text(f"18+: {'Ya' if legal.get('has_18_plus_badge') else 'Tidak'} | ToS: {', '.join(legal.get('terms_links') or ['-'])}"), st["cell"])],
+        [Paragraph("<b>Badge 18+ / ToS</b>", st["cell"]), Paragraph(_sanitize_pdf_text(f"18+: {age_gate_txt} | ToS: {', '.join(legal.get('terms_links') or ['-'])}"), st["cell"])],
+        [Paragraph("<b>Kontak resmi / Entitas</b>", st["cell"]), Paragraph(_sanitize_pdf_text(" | ".join(legal_contacts[:4]) or "-"), st["cell"])],
+        [Paragraph("<b>Kutipan teks legal</b>", st["cell"]), Paragraph(_sanitize_pdf_text(" | ".join(legal_snippets[:4]) or "-"), st["cell"])],
         [Paragraph("<b>Ketidaksesuaian</b>", st["cell"]), Paragraph(_sanitize_pdf_text("; ".join(legal.get("inconsistencies") or ["Tidak ada klaim inkonsistensi"])), st["cell"])],
     ]
     story.append(_swiss_table(legal_rows, [45 * mm, usable_w - 45 * mm], has_header=False))
@@ -1784,15 +1909,21 @@ def build_dossier(
         clean_seed = clean_seed[4:]
     bundle.seed_domain = clean_seed
 
+    auto_claim_mode = claim_codes is None
     chosen_codes = list(dict.fromkeys(claim_codes or bundle.suggested_claims or ["EVID_BASIC", "EVID_ACTIVE"]))
     claims_list: list[dict[str, Any]] = []
     seen_codes: set[str] = set()
     for code in chosen_codes:
         if is_unsupported_deep_item(code):
             continue
+        if auto_claim_mode and not is_auto_claim_supported(bundle, code):
+            continue
         if code in ITEM_CATALOG and code not in seen_codes:
             seen_codes.add(code)
             claims_list.append({"item_code": code, "evidence_page": 3})
+    if not claims_list:
+        seen_codes.add("EVID_BASIC")
+        claims_list.append({"item_code": "EVID_BASIC", "evidence_page": 3})
 
     for extra in extra_claim_entries or []:
         code = str(extra.get("item_code") or "").strip()

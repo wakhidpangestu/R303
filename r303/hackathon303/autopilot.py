@@ -68,8 +68,10 @@ from r303.hackathon303.dossier_builder import (
 from r303.hackathon303.evidence_collector import (
     BaselineSnapshot,
     EvidenceBundle,
+    build_cluster_evidence_from_manifest,
     collect_passive_evidence,
     now_wib_iso,
+    suggest_eligible_items,
 )
 from r303.hackathon303.netra_client import NetraClient
 from r303.hackathon303.root_verifier import normalize_root_domain, open_readonly_sqlite, verify_root_candidates
@@ -572,12 +574,26 @@ def _build_dry_run_bundle(
 
     members = [m for m in (cluster.get("cluster_claim") or cluster.get("cluster_members_sample") or []) if m != seed]
     sig_classes = list(cluster.get("strong_signal_classes") or ["content_tracker", "certificate"])
-    claims = ["EVID_BASIC", "EVID_ACTIVE", "EVID_KEYWORD", "EVID_FINGERPRINT"]
-    for code in cluster.get("eligible_klaster_items") or []:
-        if code not in claims and not is_unsupported_deep_item(code):
-            claims.append(code)
+    dry_cluster = dict(cluster)
+    if not dry_cluster.get("signals_by_class") and members:
+        synth_signals: dict[str, list[str]] = {}
+        for cls_name in sig_classes:
+            low_c = str(cls_name).strip().lower()
+            if low_c in ("content_tracker", "konten/pelacak", "konten"):
+                synth_signals["content_tracker"] = ["favicon_mmh3:-1288473911", "tracker_id:G-DRYRUN0001"]
+            elif low_c in ("certificate", "sertifikat"):
+                synth_signals["certificate"] = [f"tls_san:{d}" for d in [seed, *members[:3]]]
+            elif low_c == "apk":
+                synth_signals["apk"] = [f"apk_pkg:{seed.split('.')[0]}.apk"]
+            elif low_c in ("mirror_graph", "mirror"):
+                synth_signals["mirror_graph"] = [f"link_alt:{seed}->{d}" for d in members[:3]]
+        if synth_signals:
+            dry_cluster["signals_by_class"] = synth_signals
+            dry_cluster["strong_signal_classes"] = sig_classes
 
-    return EvidenceBundle(
+    cl_ev = build_cluster_evidence_from_manifest(dry_cluster, seed)
+
+    bundle = EvidenceBundle(
         seed_domain=seed,
         root_domain=seed,
         category_claim=category,
@@ -596,12 +612,16 @@ def _build_dry_run_bundle(
         keyword_evidence={
             "page_score": 85,
             "category": "JUDOL",
+            "page_title": f"{seed.upper()} | Dry-Run Passive Verification",
             "matched_terms": ["slot gacor", "deposit qris"],
             "promo_quotes": ["Slot Gacor Hari Ini (Dry-Run)"],
+            "keyword_snippets": ["Slot Gacor Hari Ini deposit QRIS (Dry-Run)"],
         },
         cluster_id=str(cluster.get("cluster_id") or ""),
-        cluster_signal_classes=sig_classes,
-        cluster_domains=[{"domain": d} for d in members],
+        cluster_signal_classes=cl_ev["cluster_signal_classes"] or sig_classes,
+        cluster_signals_by_class=cl_ev["cluster_signals_by_class"],
+        cluster_san_domains=cl_ev["cluster_san_domains"],
+        cluster_domains=cl_ev["cluster_domains"],
         screenshots=[
             {
                 "url": f"https://{seed}/",
@@ -636,8 +656,10 @@ def _build_dry_run_bundle(
             raw_sha256="0" * 64,
             captured_at_wib=ts,
         ),
-        suggested_claims=claims,
+        suggested_claims=[],
     )
+    bundle.suggested_claims = suggest_eligible_items(bundle)
+    return bundle
 
 
 def _capture_homepage_with_footer_fallback(
@@ -843,19 +865,17 @@ def run_lock_first(
         if dry_run:
             bundle = _build_dry_run_bundle(cl, out_dir, category=category)
         else:
-            cluster_domain_dicts = [
-                {"domain": d} for d in (cl.get("cluster_claim") or []) if d != seed
-            ]
+            cl_ev = build_cluster_evidence_from_manifest(cl, seed)
             bundle = collect_passive_evidence(
                 seed,
                 category_claim=category,
-                cluster_domains=cluster_domain_dicts,
+                cluster_domains=cl_ev["cluster_domains"],
+                cluster_san_domains=cl_ev["cluster_san_domains"],
+                cluster_signal_classes=cl_ev["cluster_signal_classes"],
+                cluster_signals_by_class=cl_ev["cluster_signals_by_class"],
             )
             bundle.cluster_id = str(cl.get("cluster_id") or "")
-            bundle.cluster_signal_classes = list(cl.get("strong_signal_classes") or [])
-            for code in cl.get("eligible_klaster_items") or []:
-                if code not in bundle.suggested_claims and not is_unsupported_deep_item(code):
-                    bundle.suggested_claims.append(code)
+            bundle.suggested_claims = suggest_eligible_items(bundle)
 
             if netra_key:
                 try:
@@ -1047,6 +1067,9 @@ def run_deepen(
                 seed,
                 category_claim=bundle.category_claim,
                 cluster_domains=bundle.cluster_domains,
+                cluster_san_domains=bundle.cluster_san_domains,
+                cluster_signal_classes=bundle.cluster_signal_classes,
+                cluster_signals_by_class=bundle.cluster_signals_by_class,
             )
             if fresh.payment_evidence:
                 bundle.payment_evidence = fresh.payment_evidence

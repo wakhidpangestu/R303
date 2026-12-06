@@ -198,6 +198,29 @@ _PROMO_PHRASE_RE = re.compile(
     r"rtp\s+live[^.<\n]{0,30}|minimal\s+deposit[^.<\n]{0,30})",
     re.IGNORECASE,
 )
+_JUDOL_CONTEXT_RE = re.compile(
+    r"\b(?:slot\s+gacor|rtp\s+live|maxwin|situs\s+judi|judi\s+(?:online|daring|bola|slot)|"
+    r"bandar\s+(?:togel|slot|judi)|togel\s+(?:4d|online|hk|sgp|sdy|macau)|"
+    r"deposit\s+(?:qris|dana|pulsa|ovo|gopay|bank|minimal)|withdraw|wd\s+cepat|"
+    r"pragmatic\s+play|pg\s+soft|mahjong\s+ways|gates\s+of\s+olympus|bonus\s+new\s+member|"
+    r"garansi\s+kekalahan|link\s+alternatif|sbobet|live\s+casino|kasino\s+online)\b",
+    re.IGNORECASE,
+)
+_AGE_GATE_RE = re.compile(
+    r"(?:\b18\s*\+|\b21\s*\+|responsible\s+gaming|bermain\s+bertanggung\s+jawab|"
+    r"khusus\s+dewasa|usia\s+minimal\s+(?:18|21))",
+    re.IGNORECASE,
+)
+_COPYRIGHT_ENTITY_RE = re.compile(
+    r"(?:(?:©|copyright)\s*(?:20\d{2}(?:\s*-\s*20\d{2})?)?\s*[A-Za-z0-9][A-Za-z0-9 .,&'_-]{2,55}|"
+    r"\b[A-Z][A-Za-z0-9 &_-]{2,40}\s+(?:N\.V\.|B\.V\.|Ltd\.?|Limited|Pte\.?\s*Ltd\.?|Corp\.?)\b)",
+    re.IGNORECASE,
+)
+_OFFICIAL_CONTACT_EMAIL_RE = re.compile(
+    r"\b(?:support|cs|care|help|info|contact|kontak|legal|official|admin|marketing|partner|affiliate)"
+    r"[a-zA-Z0-9._%+-]{0,20}@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\b",
+    re.IGNORECASE,
+)
 _MIN_AMOUNT_RE = re.compile(r"(?:min(?:imal)?\s*(?:depo(?:sit)?|wd|withdraw)\s*[:\-]?\s*(?:Rp\.?\s*[\d.,]+|\d+\s*(?:k|rb|ribu)))", re.IGNORECASE)
 _SOURCEMAP_DIRECTIVE_RE = re.compile(r"//[@#]\s*sourceMappingURL\s*=\s*([^\s'\"<>]+)")
 _EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
@@ -323,6 +346,7 @@ class EvidenceBundle:
     cluster_domains: list[dict[str, Any]] = field(default_factory=list)
     cluster_san_domains: list[str] = field(default_factory=list)
     cluster_signal_classes: list[str] = field(default_factory=list)
+    cluster_signals_by_class: dict[str, list[str]] = field(default_factory=dict)
 
     # A.3 Passive Public Asset Checks (Read-Only ONLY)
     sourcemap_findings: list[dict[str, Any]] = field(default_factory=list)
@@ -743,6 +767,35 @@ def _detect_fingerprint(html: str, headers: dict[str, str], rdap_info: dict[str,
     }
 
 
+def _extract_verbatim_snippets(text: str, pattern: re.Pattern[str], *, limit: int = 6, radius: int = 45) -> list[str]:
+    """Extract clean deduplicated verbatim snippets around regex matches without em-dash."""
+    if not text:
+        return []
+    snippets: list[str] = []
+    seen_low: set[str] = set()
+    for m in pattern.finditer(text):
+        start = max(0, m.start() - radius)
+        end = min(len(text), m.end() + radius)
+        if start > 0:
+            ws = text.find(" ", start, m.start())
+            if ws != -1 and ws < m.start():
+                start = ws + 1
+        if end < len(text):
+            ws_end = text.rfind(" ", m.end(), end)
+            if ws_end != -1 and ws_end > m.end():
+                end = ws_end
+        snip = re.sub(r"\s+", " ", text[start:end]).strip(" |,;:-").replace("\u2014", "-")
+        if len(snip) < 4:
+            continue
+        low = snip.lower()
+        if low not in seen_low:
+            seen_low.add(low)
+            snippets.append(snip[:130])
+        if len(snippets) >= limit:
+            break
+    return snippets
+
+
 def _extract_keyword_evidence(html: str, seed_domain: str, title: str, url: str) -> dict[str, Any]:
     """Extract verifiable judol/illegal markers and raw HTML snippets."""
     try:
@@ -755,7 +808,7 @@ def _extract_keyword_evidence(html: str, seed_domain: str, title: str, url: str)
 
     ps = score_page(seed_domain, "/", title=title, body=visible, final_url=url, root_domain=registrable_domain(seed_domain))
     explained = explain_page_signals(seed_domain, "/", title=title, body=visible, final_url=url, root_domain=registrable_domain(seed_domain))
-    promos = list(dict.fromkeys(m.group(0).strip() for m in _PROMO_PHRASE_RE.finditer(visible)))[:8]
+    promos = list(dict.fromkeys(m.group(0).strip().replace("\u2014", "-") for m in _PROMO_PHRASE_RE.finditer(visible)))[:8]
     pasaran = list(dict.fromkeys(m.group(0).strip() for m in _PASARAN_RE.finditer(visible)))[:12]
     min_amounts = list(dict.fromkeys(m.group(0).strip() for m in _MIN_AMOUNT_RE.finditer(visible)))[:4]
 
@@ -763,11 +816,20 @@ def _extract_keyword_evidence(html: str, seed_domain: str, title: str, url: str)
     deposit_links: list[str] = []
     alt_links: list[str] = []
     terms_links: list[str] = []
+    meta_description = ""
 
     try:
         full_soup = BeautifulSoup(html[:400000], "lxml")
     except Exception:
         full_soup = BeautifulSoup(html[:400000], "html.parser")
+
+    for meta_tag in full_soup.find_all("meta"):
+        mname = str(meta_tag.get("name") or meta_tag.get("property") or "").strip().lower()
+        if mname in ("description", "og:description"):
+            content = re.sub(r"\s+", " ", str(meta_tag.get("content") or "")).strip().replace("\u2014", "-")
+            if content:
+                meta_description = content[:260]
+                break
 
     for a in full_soup.find_all("a", href=True):
         href = str(a.get("href") or "").strip()
@@ -789,12 +851,22 @@ def _extract_keyword_evidence(html: str, seed_domain: str, title: str, url: str)
             if abs_u not in terms_links:
                 terms_links.append(abs_u)
 
+    keyword_snippets = _extract_verbatim_snippets(visible, _JUDOL_CONTEXT_RE, limit=6, radius=45)
+    for extra_src in (title, meta_description):
+        clean_src = re.sub(r"\s+", " ", str(extra_src or "")).strip().replace("\u2014", "-")
+        if clean_src and _JUDOL_CONTEXT_RE.search(clean_src):
+            if clean_src.lower() not in {s.lower() for s in keyword_snippets}:
+                keyword_snippets.append(clean_src[:180])
+
     return {
         "page_score": ps.score,
         "category": ps.category,
+        "page_title": str(title or "").strip().replace("\u2014", "-")[:240],
+        "meta_description": meta_description,
         "matched_terms": ps.matched_terms[:12],
         "cta_hits": explained.get("cta_hits", []),
         "promo_quotes": promos,
+        "keyword_snippets": keyword_snippets[:8],
         "pasaran_togel": pasaran,
         "min_amounts": min_amounts,
         "rtp_links": rtp_links[:5],
@@ -981,7 +1053,7 @@ def extract_ads_and_trackers(html: str, base_url: str) -> dict[str, Any]:
 
 
 def extract_legal_claims(html: str, terms_links: list[str] | None = None) -> dict[str, Any]:
-    """Extract license claims, 18+ badge, ToS links, and detect missing/unverifiable license details."""
+    """Extract license claims, 18+ badge, ToS links, official contacts, and verbatim legal snippets."""
     try:
         soup = BeautifulSoup(html[:400000], "lxml")
     except Exception:
@@ -991,12 +1063,32 @@ def extract_legal_claims(html: str, terms_links: list[str] | None = None) -> dic
     text = re.sub(r"\s+", " ", soup.get_text(" ", strip=True))
 
     claimed_licenses: list[str] = []
+    license_snippets: list[str] = []
     for pat, label in _LICENSE_PATTERNS:
-        if re.search(pat, text, re.IGNORECASE) and label not in claimed_licenses:
-            claimed_licenses.append(label)
+        compiled = re.compile(pat, re.IGNORECASE)
+        if compiled.search(text):
+            if label not in claimed_licenses:
+                claimed_licenses.append(label)
+            for snip in _extract_verbatim_snippets(text, compiled, limit=2, radius=40):
+                if snip not in license_snippets:
+                    license_snippets.append(snip)
 
-    has_18_plus = bool(re.search(r"\b18\s*\+|21\s*\+|responsible\s+gaming\b", text, re.IGNORECASE))
+    age_gate_snippets = _extract_verbatim_snippets(text, _AGE_GATE_RE, limit=3, radius=35)
+    has_18_plus = bool(age_gate_snippets)
     license_numbers = list(dict.fromkeys(m.group(0).strip() for m in _LICENSE_NUMBER_RE.finditer(text)))
+
+    official_contacts: list[str] = []
+    for em in _OFFICIAL_CONTACT_EMAIL_RE.findall(text):
+        clean_em = str(em).strip().lower()
+        if clean_em and clean_em not in official_contacts:
+            official_contacts.append(clean_em)
+    for ent_m in _COPYRIGHT_ENTITY_RE.finditer(text):
+        ent_txt = re.sub(r"\s+", " ", ent_m.group(0)).strip(" |,;:-").replace("\u2014", "-")
+        if len(ent_txt) >= 6 and ent_txt not in official_contacts:
+            official_contacts.append(ent_txt[:90])
+        if len(official_contacts) >= 5:
+            break
+
     inconsistencies: list[str] = []
     if claimed_licenses and not license_numbers:
         inconsistencies.append(
@@ -1008,7 +1100,10 @@ def extract_legal_claims(html: str, terms_links: list[str] | None = None) -> dic
     return {
         "claimed_licenses": claimed_licenses,
         "license_numbers": license_numbers,
+        "license_snippets": license_snippets[:6],
         "has_18_plus_badge": has_18_plus,
+        "age_gate_snippets": age_gate_snippets[:4],
+        "official_contacts": official_contacts[:5],
         "terms_links": list(terms_links or [])[:5],
         "inconsistencies": inconsistencies,
     }
@@ -1160,6 +1255,8 @@ def collect_passive_evidence(
     category_claim: str = "judol",
     cluster_domains: list[dict[str, Any]] | None = None,
     cluster_san_domains: list[str] | None = None,
+    cluster_signal_classes: list[str] | None = None,
+    cluster_signals_by_class: dict[str, list[str]] | None = None,
     ad_redirect_url: str = "",
     client: httpx.Client | None = None,
     dns_resolver_fn: Callable[[str], dict[str, list[str]]] | None = None,
@@ -1360,6 +1457,14 @@ def collect_passive_evidence(
             bundle.cluster_domains = list(cluster_domains)
         if cluster_san_domains:
             bundle.cluster_san_domains = list(cluster_san_domains)
+        if cluster_signal_classes:
+            bundle.cluster_signal_classes = [str(c).strip() for c in cluster_signal_classes if str(c).strip()]
+        if cluster_signals_by_class:
+            bundle.cluster_signals_by_class = {
+                str(k).strip(): [str(v).strip() for v in vals if str(v).strip()]
+                for k, vals in cluster_signals_by_class.items()
+                if isinstance(vals, (list, tuple, set)) and any(str(v).strip() for v in vals)
+            }
 
         # 11. Suggest deterministic eligible item codes
         bundle.suggested_claims = suggest_eligible_items(bundle)
@@ -1370,14 +1475,481 @@ def collect_passive_evidence(
     return bundle
 
 
+STRONG_CLUSTER_CLASSES: tuple[str, ...] = ("content_tracker", "certificate", "apk", "mirror_graph")
+WEAK_CLUSTER_CLASSES: tuple[str, ...] = ("infrastructure",)
+
+_CLUSTER_CLASS_ALIASES: dict[str, str] = {
+    "content_tracker": "content_tracker",
+    "konten/pelacak": "content_tracker",
+    "konten": "content_tracker",
+    "tracker": "content_tracker",
+    "favicon": "content_tracker",
+    "certificate": "certificate",
+    "sertifikat": "certificate",
+    "cert": "certificate",
+    "tls_san": "certificate",
+    "apk": "apk",
+    "apk_store": "apk",
+    "mirror_graph": "mirror_graph",
+    "mirror": "mirror_graph",
+    "link_alt": "mirror_graph",
+    "infrastructure": "infrastructure",
+    "infrastruktur": "infrastructure",
+    "infra": "infrastructure",
+}
+
+
+def normalize_cluster_signal_class(raw: str) -> str:
+    """Normalize Indonesian/English cluster signal class labels to canonical names."""
+    token = str(raw or "").strip().lower()
+    if not token:
+        return ""
+    return _CLUSTER_CLASS_ALIASES.get(token, token)
+
+
+def _clean_non_empty_tokens(values: Any) -> list[str]:
+    if not isinstance(values, (list, tuple, set)):
+        return []
+    out: list[str] = []
+    for v in values:
+        s = str(v or "").strip().replace("\u2014", "-")
+        if s and s not in ("-", "N/A", "n/a", "Tidak ada", "none", "None") and s not in out:
+            out.append(s)
+    return out
+
+
+def _strip_signal_prefix(raw: str, *prefixes: str) -> str:
+    s = str(raw or "").strip()
+    low = s.lower()
+    for p in prefixes:
+        if low.startswith(p.lower()):
+            return s[len(p) :].strip()
+    return s
+
+
+def build_cluster_evidence_from_manifest(
+    cluster: dict[str, Any],
+    seed_domain: str,
+) -> dict[str, Any]:
+    """Preserve cluster signals_by_class and per-member evidence from a cluster manifest entry."""
+    clean_seed = str(seed_domain or cluster.get("seed_domain") or "").strip().lower()
+    while clean_seed.startswith("www."):
+        clean_seed = clean_seed[4:]
+
+    raw_signals_map = cluster.get("signals_by_class")
+    signals_by_class: dict[str, list[str]] = {}
+    if isinstance(raw_signals_map, dict):
+        for raw_cls, raw_vals in raw_signals_map.items():
+            norm_cls = normalize_cluster_signal_class(str(raw_cls))
+            vals = _clean_non_empty_tokens(raw_vals)
+            if norm_cls and vals:
+                existing = signals_by_class.setdefault(norm_cls, [])
+                for v in vals:
+                    if v not in existing:
+                        existing.append(v)
+
+    declared_strong = [
+        normalize_cluster_signal_class(c)
+        for c in _clean_non_empty_tokens(
+            cluster.get("strong_signal_classes") or cluster.get("signal_classes") or []
+        )
+    ]
+    strong_classes = list(
+        dict.fromkeys(
+            [c for c in declared_strong if c in STRONG_CLUSTER_CLASSES]
+            + [c for c in STRONG_CLUSTER_CLASSES if signals_by_class.get(c)]
+        )
+    )
+    weak_classes = list(
+        dict.fromkeys(
+            [
+                normalize_cluster_signal_class(c)
+                for c in _clean_non_empty_tokens(cluster.get("weak_supporting_classes") or [])
+                if normalize_cluster_signal_class(c) in WEAK_CLUSTER_CLASSES
+            ]
+            + [c for c in WEAK_CLUSTER_CLASSES if signals_by_class.get(c)]
+        )
+    )
+    all_classes = list(dict.fromkeys([*strong_classes, *weak_classes]))
+
+    # Extract typed indicators from signals_by_class
+    shared_favicons: list[str] = []
+    shared_trackers: list[str] = []
+    for sig in signals_by_class.get("content_tracker") or []:
+        low = sig.lower()
+        if low.startswith("favicon_mmh3:") or low.startswith("favicon:"):
+            val = _strip_signal_prefix(sig, "favicon_mmh3:", "favicon:")
+            if val and val not in shared_favicons:
+                shared_favicons.append(val)
+        elif low.startswith("tracker_id:") or low.startswith("tracker:"):
+            val = _strip_signal_prefix(sig, "tracker_id:", "tracker:")
+            if val and val not in shared_trackers:
+                shared_trackers.append(val)
+        elif sig not in shared_trackers:
+            shared_trackers.append(sig)
+
+    san_domains: list[str] = []
+    shared_certs: list[str] = []
+    for sig in signals_by_class.get("certificate") or []:
+        low = sig.lower()
+        if low.startswith("tls_san:") or low.startswith("tls_san_group:"):
+            val = _strip_signal_prefix(sig, "tls_san_group:", "tls_san:")
+            if val and val not in san_domains:
+                san_domains.append(val)
+        else:
+            if sig not in shared_certs:
+                shared_certs.append(sig)
+
+    shared_apks = list(signals_by_class.get("apk") or [])
+    shared_mirrors = list(signals_by_class.get("mirror_graph") or [])
+    shared_infra = list(signals_by_class.get("infrastructure") or [])
+
+    # Optional per-domain metadata map if provided in cluster dict
+    per_domain_meta: dict[str, dict[str, Any]] = {}
+    for key in ("member_signals", "domain_signals"):
+        raw_map = cluster.get(key)
+        if isinstance(raw_map, dict):
+            for dom_k, dom_v in raw_map.items():
+                if isinstance(dom_v, dict):
+                    per_domain_meta[str(dom_k).strip().lower()] = dict(dom_v)
+    if isinstance(cluster.get("cluster_domains"), list):
+        for entry in cluster["cluster_domains"]:
+            if isinstance(entry, dict) and entry.get("domain"):
+                dom_k = str(entry["domain"]).strip().lower()
+                per_domain_meta.setdefault(dom_k, dict(entry))
+
+    raw_members = cluster.get("cluster_claim") or cluster.get("cluster_members_sample") or []
+    member_dicts: list[dict[str, Any]] = []
+    seen_members: set[str] = {clean_seed} if clean_seed else set()
+
+    for raw_m in raw_members:
+        dom = str(raw_m.get("domain") if isinstance(raw_m, dict) else raw_m or "").strip().lower()
+        while dom.startswith("www."):
+            dom = dom[4:]
+        if not dom or dom in seen_members:
+            continue
+        seen_members.add(dom)
+
+        meta = dict(per_domain_meta.get(dom) or {})
+        if isinstance(raw_m, dict):
+            meta = {**meta, **raw_m}
+
+        dom_core = dom.split(".", 1)[0]
+        matched_signals: list[str] = _clean_non_empty_tokens(meta.get("shared_signals"))
+        matched_classes: list[str] = [
+            normalize_cluster_signal_class(c) for c in _clean_non_empty_tokens(meta.get("signal_classes"))
+        ]
+
+        # Match domain-specific edges where present in signals_by_class
+        for ms in shared_mirrors:
+            if dom in ms.lower():
+                if ms not in matched_signals:
+                    matched_signals.append(ms)
+                if "mirror_graph" not in matched_classes:
+                    matched_classes.append("mirror_graph")
+        for cs in signals_by_class.get("certificate") or []:
+            if dom in cs.lower():
+                if cs not in matched_signals:
+                    matched_signals.append(cs)
+                if "certificate" not in matched_classes:
+                    matched_classes.append("certificate")
+        for apk_s in shared_apks:
+            if dom_core and len(dom_core) >= 4 and dom_core in apk_s.lower():
+                if apk_s not in matched_signals:
+                    matched_signals.append(apk_s)
+                if "apk" not in matched_classes:
+                    matched_classes.append("apk")
+
+        fav_val = str(meta.get("favicon_mmh3") or "").strip()
+        if not fav_val and shared_favicons:
+            fav_val = shared_favicons[0]
+
+        tracker_val = str(meta.get("tracker_id") or "").strip()
+        if not tracker_val:
+            if shared_trackers:
+                tracker_val = shared_trackers[0]
+            elif matched_signals:
+                tracker_val = matched_signals[0]
+            elif shared_apks:
+                tracker_val = shared_apks[0]
+            elif shared_mirrors:
+                tracker_val = shared_mirrors[0]
+            elif san_domains:
+                tracker_val = f"tls_san:{san_domains[0]}"
+            elif shared_certs:
+                tracker_val = shared_certs[0]
+
+        # Ensure every member carries concise concrete cluster signals across observed classes
+        if not matched_signals:
+            for pool in (
+                [f"tracker_id:{shared_trackers[0]}"] if shared_trackers else [],
+                shared_apks[:1],
+                shared_mirrors[:1],
+                ([f"tls_san:{san_domains[0]}"] if san_domains else shared_certs[:1]),
+                shared_infra[:1],
+            ):
+                for item in pool:
+                    if item not in matched_signals:
+                        matched_signals.append(item)
+
+        final_classes = list(dict.fromkeys([*matched_classes, *all_classes]))
+        rec: dict[str, Any] = {
+            "domain": dom,
+            "favicon_mmh3": fav_val,
+            "tracker_id": tracker_val,
+            "signal_classes": final_classes,
+            "shared_signals": matched_signals[:4],
+        }
+        member_dicts.append(rec)
+
+    return {
+        "cluster_domains": member_dicts,
+        "cluster_signal_classes": all_classes,
+        "cluster_signals_by_class": signals_by_class,
+        "cluster_san_domains": san_domains[:25],
+    }
+
+
+def summarize_cluster_evidence(bundle: EvidenceBundle) -> dict[str, Any]:
+    """Derive concrete per-class cluster signal evidence shared between rendering and claim gating."""
+    clean_seed = str(bundle.seed_domain or "").strip().lower()
+    while clean_seed.startswith("www."):
+        clean_seed = clean_seed[4:]
+
+    unique_members: list[dict[str, Any]] = []
+    seen_doms: set[str] = {clean_seed} if clean_seed else set()
+    for m in bundle.cluster_domains or []:
+        if isinstance(m, dict):
+            raw_d = str(m.get("domain") or "").strip().lower()
+            entry = dict(m)
+        else:
+            raw_d = str(m or "").strip().lower()
+            entry = {"domain": raw_d}
+        while raw_d.startswith("www."):
+            raw_d = raw_d[4:]
+        if not raw_d or raw_d in seen_doms or "/" in raw_d or ":" in raw_d:
+            continue
+        seen_doms.add(raw_d)
+        entry["domain"] = raw_d
+        unique_members.append(entry)
+
+    concrete_by_class: dict[str, list[str]] = {}
+
+    def _add_sig(cls_name: str, val: str) -> None:
+        norm = normalize_cluster_signal_class(cls_name)
+        clean_v = str(val or "").strip().replace("\u2014", "-")
+        if not norm or not clean_v or clean_v in ("-", "N/A", "Tidak ada"):
+            return
+        bucket = concrete_by_class.setdefault(norm, [])
+        if clean_v not in bucket:
+            bucket.append(clean_v)
+
+    # 1. Explicit cluster_signals_by_class from manifest/correlator
+    for raw_cls, raw_vals in (bundle.cluster_signals_by_class or {}).items():
+        for v in _clean_non_empty_tokens(raw_vals):
+            _add_sig(raw_cls, v)
+
+    # 2. Per-member concrete attributes on cluster_domains
+    for m in unique_members:
+        fav = str(m.get("favicon_mmh3") or "").strip()
+        if fav and fav != "-":
+            _add_sig("content_tracker", f"favicon_mmh3:{fav}")
+        tid = str(m.get("tracker_id") or "").strip()
+        if tid and tid != "-":
+            low_t = tid.lower()
+            if low_t.startswith(("apk_pkg:", "apk_cert:")):
+                _add_sig("apk", tid)
+            elif low_t.startswith(("tls_san:", "tls_san_group:", "cert_sha256:")):
+                _add_sig("certificate", tid)
+            elif low_t.startswith(("link_alt:", "redirect:", "outbound_hub:")):
+                _add_sig("mirror_graph", tid)
+            else:
+                _add_sig("content_tracker", f"tracker_id:{tid}" if not low_t.startswith("tracker_id:") else tid)
+        for sh in _clean_non_empty_tokens(m.get("shared_signals")):
+            low_s = sh.lower()
+            if low_s.startswith(("apk_pkg:", "apk_cert:")):
+                _add_sig("apk", sh)
+            elif low_s.startswith(("tls_san:", "tls_san_group:", "cert_sha256:")):
+                _add_sig("certificate", sh)
+            elif low_s.startswith(("link_alt:", "redirect:", "outbound_hub:")):
+                _add_sig("mirror_graph", sh)
+            elif low_s.startswith(("origin_ip:", "ns_pair:", "asn:")):
+                _add_sig("infrastructure", sh)
+            elif low_s.startswith(("favicon_mmh3:", "tracker_id:")):
+                _add_sig("content_tracker", sh)
+
+    # 3. Certificate SANs on bundle
+    clean_sans = _clean_non_empty_tokens(bundle.cluster_san_domains)
+    if len(clean_sans) >= 2 or any(m["domain"] in clean_sans for m in unique_members):
+        for san in clean_sans[:12]:
+            _add_sig("certificate", f"tls_san:{san}")
+
+    # 4. Declared APK or mirror_graph backed by live bundle observations
+    declared_norm = {normalize_cluster_signal_class(c) for c in (bundle.cluster_signal_classes or [])}
+    ads = bundle.ads_trackers or {}
+    if "apk" in declared_norm and unique_members:
+        for pkg in _clean_non_empty_tokens(ads.get("play_store_ids")):
+            _add_sig("apk", f"apk_pkg:{pkg}")
+        for apk_u in _clean_non_empty_tokens(ads.get("apk_links")):
+            _add_sig("apk", f"apk_url:{apk_u}")
+
+    member_dom_set = {m["domain"] for m in unique_members}
+    for mir in bundle.link_alt_mirrors or []:
+        mdom = str(mir.get("domain") or "").strip().lower()
+        if mdom and mdom in member_dom_set:
+            _add_sig("mirror_graph", f"link_alt:{clean_seed}->{mdom}")
+
+    # 5. Supporting weak infrastructure evidence (never counts as a strong signal class)
+    origin_ip = str((bundle.origin_attribution or {}).get("primary_origin_ip") or "").strip()
+    if origin_ip and ("infrastructure" in declared_norm or concrete_by_class.get("infrastructure")):
+        _add_sig("infrastructure", f"origin_ip:{origin_ip}")
+
+    concrete_strong = [c for c in STRONG_CLUSTER_CLASSES if concrete_by_class.get(c)]
+    concrete_weak = [c for c in WEAK_CLUSTER_CLASSES if concrete_by_class.get(c)]
+    total_domains = (1 if clean_seed else 0) + len(unique_members)
+
+    # Extract concise default display values for Section 4 rows so members never render "- | - | -"
+    ct_vals = concrete_by_class.get("content_tracker") or []
+    default_favicon = ""
+    default_tracker = ""
+    for v in ct_vals:
+        if v.lower().startswith("favicon_mmh3:") and not default_favicon:
+            default_favicon = _strip_signal_prefix(v, "favicon_mmh3:")
+        elif v.lower().startswith("tracker_id:") and not default_tracker:
+            default_tracker = _strip_signal_prefix(v, "tracker_id:")
+
+    default_indicators: list[str] = []
+    if default_tracker:
+        default_indicators.append(default_tracker)
+    for cls_k in ("apk", "mirror_graph", "certificate", "infrastructure"):
+        vals = concrete_by_class.get(cls_k) or []
+        if vals:
+            default_indicators.append(vals[0])
+
+    return {
+        "seed_domain": clean_seed,
+        "unique_members": unique_members,
+        "member_count": len(unique_members),
+        "total_domains": total_domains,
+        "concrete_by_class": concrete_by_class,
+        "concrete_strong_classes": concrete_strong,
+        "concrete_weak_classes": concrete_weak,
+        "default_favicon": default_favicon,
+        "default_tracker": default_tracker,
+        "default_indicator_text": "; ".join(default_indicators[:2]),
+        "default_classes": list(dict.fromkeys([*concrete_strong, *concrete_weak])),
+    }
+
+
+def has_concrete_evid_keyword(bundle: EvidenceBundle) -> bool:
+    """Strict gate for EVID_KEYWORD: require concrete verbatim gambling keyword quotes rendered in Section 3."""
+    kw = bundle.keyword_evidence or {}
+    promo_quotes = _clean_non_empty_tokens(kw.get("promo_quotes"))
+    keyword_snippets = _clean_non_empty_tokens(kw.get("keyword_snippets"))
+    verbatim_quotes = [q for q in [*promo_quotes, *keyword_snippets] if len(q) >= 4]
+    if not verbatim_quotes:
+        return False
+    matched_terms = _clean_non_empty_tokens(kw.get("matched_terms"))
+    if matched_terms:
+        return True
+    return any(_JUDOL_CONTEXT_RE.search(q) for q in verbatim_quotes)
+
+
+def has_concrete_legal_claim(bundle: EvidenceBundle) -> bool:
+    """Strict gate for LEGAL_CLAIM: require license/regulator claim OR >=2 concrete rich legal items with official contact."""
+    legal = bundle.legal_claims or {}
+    claimed_licenses = _clean_non_empty_tokens(legal.get("claimed_licenses"))
+    license_numbers = _clean_non_empty_tokens(legal.get("license_numbers"))
+    if claimed_licenses or license_numbers:
+        return True
+
+    terms_links = [
+        u for u in _clean_non_empty_tokens(legal.get("terms_links"))
+        if u.lower().startswith(("http://", "https://"))
+    ]
+    age_gate_snippets = [s for s in _clean_non_empty_tokens(legal.get("age_gate_snippets")) if len(s) >= 4]
+    official_contacts = [c for c in _clean_non_empty_tokens(legal.get("official_contacts")) if len(c) >= 4]
+
+    # Without an explicit license/regulator claim, require official contact/operator entity plus at least
+    # one additional concrete legal item (verbatim ToS URL or verbatim 18+/age-gate text).
+    if official_contacts and (terms_links or age_gate_snippets):
+        return True
+    return False
+
+
+def has_concrete_ads_network(bundle: EvidenceBundle) -> bool:
+    """Strict gate for ADS_NETWORK: require concrete AdSense, Meta/TikTok ad-pixel, or ad network identifier."""
+    ads = bundle.ads_trackers or {}
+    return bool(
+        _clean_non_empty_tokens(ads.get("adsense_ids"))
+        or _clean_non_empty_tokens(ads.get("meta_pixel_ids"))
+        or _clean_non_empty_tokens(ads.get("tiktok_pixel_ids"))
+        or _clean_non_empty_tokens(ads.get("other_ad_networks"))
+    )
+
+
+def has_concrete_ads_audit(bundle: EvidenceBundle) -> bool:
+    """Strict gate for ADS_AUDIT: require concrete tracker IDs (GA/GTM/Pixel/AdSense) or affiliate + sponsored pair."""
+    ads = bundle.ads_trackers or {}
+    has_tracker_id = bool(
+        _clean_non_empty_tokens(ads.get("ga_ids"))
+        or _clean_non_empty_tokens(ads.get("gtm_ids"))
+        or _clean_non_empty_tokens(ads.get("meta_pixel_ids"))
+        or _clean_non_empty_tokens(ads.get("tiktok_pixel_ids"))
+        or _clean_non_empty_tokens(ads.get("adsense_ids"))
+    )
+    if has_tracker_id:
+        return True
+    # A lone query parameter like ?ref=... without any concrete tracker ID is too thin for ADS_AUDIT.
+    has_aff = bool(_clean_non_empty_tokens(ads.get("affiliate_params")))
+    has_spon = bool(_clean_non_empty_tokens(ads.get("sponsored_links")))
+    return has_aff and has_spon
+
+
+def is_auto_claim_supported(bundle: EvidenceBundle, item_code: str) -> bool:
+    """Return True if `item_code` has sufficient concrete rendered evidence for safe auto-claiming."""
+    code = str(item_code or "").strip().upper()
+    if not code or code.startswith("DEEP_"):
+        return False
+    if code == "EVID_KEYWORD":
+        return has_concrete_evid_keyword(bundle)
+    if code == "LEGAL_CLAIM":
+        return has_concrete_legal_claim(bundle)
+    if code == "LEGAL_INCONSISTENT":
+        legal = bundle.legal_claims or {}
+        return bool(_clean_non_empty_tokens(legal.get("inconsistencies"))) and has_concrete_legal_claim(bundle)
+    if code == "ADS_NETWORK":
+        return has_concrete_ads_network(bundle)
+    if code == "ADS_AUDIT":
+        return has_concrete_ads_audit(bundle)
+    if code == "ADS_STORE":
+        ads = bundle.ads_trackers or {}
+        return bool(_clean_non_empty_tokens(ads.get("apk_links")) or _clean_non_empty_tokens(ads.get("play_store_ids")))
+    if code == "ADS_REDIRECT":
+        return 2 <= len(bundle.redirect_chain or []) <= 6
+    if code in ("KLASTER_SIG1", "KLASTER_SIG2", "KLASTER_3", "KLASTER_10"):
+        kl = summarize_cluster_evidence(bundle)
+        n_strong = len(kl["concrete_strong_classes"])
+        total_doms = int(kl["total_domains"])
+        if code == "KLASTER_SIG1":
+            return total_doms >= 2 and n_strong >= 1
+        if code == "KLASTER_SIG2":
+            return total_doms >= 2 and n_strong >= 2
+        if code == "KLASTER_3":
+            return total_doms >= 3 and n_strong >= 2
+        if code == "KLASTER_10":
+            return total_doms >= 10 and n_strong >= 2
+    return True
+
+
 def suggest_eligible_items(bundle: EvidenceBundle) -> list[str]:
-    """Derive deterministic Lampiran A item_codes supported by actual collected evidence."""
+    """Derive deterministic Lampiran A item_codes strictly supported by concrete collected evidence."""
     items: list[str] = []
     if bundle.http_status is not None and 200 <= bundle.http_status < 400:
         items.append("EVID_BASIC")
     if bundle.http_headers and (bundle.dns_records.get("A") or bundle.dns_records.get("NS")):
         items.append("EVID_ACTIVE")
-    if bundle.keyword_evidence.get("matched_terms") or bundle.keyword_evidence.get("promo_quotes"):
+    if has_concrete_evid_keyword(bundle):
         items.append("EVID_KEYWORD")
     if bundle.fingerprint.get("frameworks") or bundle.fingerprint.get("cdn") or bundle.fingerprint.get("registrar"):
         items.append("EVID_FINGERPRINT")
@@ -1386,17 +1958,18 @@ def suggest_eligible_items(bundle: EvidenceBundle) -> list[str]:
     if len(live_mirrors) >= 2:
         items.append("LINK_ALT")
 
-    # Cluster claims
-    sig_classes = set(bundle.cluster_signal_classes)
-    if bundle.cluster_domains:
-        if len(sig_classes) >= 1 or any(d.get("signal_classes") for d in bundle.cluster_domains):
-            items.append("KLASTER_SIG1")
-        if len(sig_classes) >= 2:
-            items.append("KLASTER_SIG2")
-        if len(bundle.cluster_domains) >= 3 and len(sig_classes) >= 2:
-            items.append("KLASTER_3")
-        if len(bundle.cluster_domains) >= 10:
-            items.append("KLASTER_10")
+    # Cluster claims (strictly gated by domain count + >=2 independent strong signal classes with concrete text)
+    kl = summarize_cluster_evidence(bundle)
+    n_strong = len(kl["concrete_strong_classes"])
+    total_doms = int(kl["total_domains"])
+    if total_doms >= 2 and n_strong >= 1:
+        items.append("KLASTER_SIG1")
+    if total_doms >= 2 and n_strong >= 2:
+        items.append("KLASTER_SIG2")
+    if total_doms >= 3 and n_strong >= 2:
+        items.append("KLASTER_3")
+    if total_doms >= 10 and n_strong >= 2:
+        items.append("KLASTER_10")
 
     # A.3 passive static: CONTEXT.md excludes all DEEP_* codes on imphnen.dev.
     # Keep passive sourcemap findings as supplementary dossier evidence and support EVID_FINGERPRINT only.
@@ -1417,21 +1990,19 @@ def suggest_eligible_items(bundle: EvidenceBundle) -> list[str]:
         items.append("PAY_MAP")
 
     ads = bundle.ads_trackers or {}
-    if ads.get("adsense_ids") or ads.get("meta_pixel_ids") or ads.get("other_ad_networks"):
+    if has_concrete_ads_network(bundle):
         items.append("ADS_NETWORK")
-    if ads.get("ga_ids") or ads.get("gtm_ids") or ads.get("meta_pixel_ids") or ads.get("affiliate_params"):
+    if has_concrete_ads_audit(bundle):
         items.append("ADS_AUDIT")
-    if 1 <= len(bundle.redirect_chain) <= 6:
-        # <= 5 redirects = up to 6 entries (initial + 5 hops)
-        if len(bundle.redirect_chain) >= 2:
-            items.append("ADS_REDIRECT")
-    if ads.get("apk_links") or ads.get("play_store_ids"):
+    if 2 <= len(bundle.redirect_chain or []) <= 6:
+        items.append("ADS_REDIRECT")
+    if _clean_non_empty_tokens(ads.get("apk_links")) or _clean_non_empty_tokens(ads.get("play_store_ids")):
         items.append("ADS_STORE")
 
     legal = bundle.legal_claims or {}
-    if legal.get("claimed_licenses") or legal.get("terms_links") or legal.get("has_18_plus_badge"):
+    if has_concrete_legal_claim(bundle):
         items.append("LEGAL_CLAIM")
-    if legal.get("inconsistencies"):
+    if _clean_non_empty_tokens(legal.get("inconsistencies")) and has_concrete_legal_claim(bundle):
         items.append("LEGAL_INCONSISTENT")
 
     return [code for code in dict.fromkeys(items) if not str(code).upper().startswith("DEEP_")]
