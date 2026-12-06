@@ -1,19 +1,44 @@
-# R303 CLI reference
+# Running R303 — commands and invocation
 
-All commands run through the package interpreter when `r303` is not on PATH:
+## How to invoke it
+
+**R303 is usually NOT installed as a global command.** `r303` on PATH may not exist. Always
+run it through the project's virtualenv:
 
 ```powershell
+cd <checkout>
 .\.venv\Scripts\python.exe -m r303 <command> [flags]
 ```
+
+On macOS/Linux the interpreter is `.venv/bin/python`.
+
+A `r303` console script exists only if `pip install -e .` was run and its Scripts directory
+is on PATH. Verify before relying on it:
+
+```powershell
+Get-Command r303          # Windows
+command -v r303           # macOS/Linux
+```
+
+If that fails, use `python -m r303`. Every command below works either way; examples show the
+explicit interpreter form because it always works.
+
+## The two batch-producing commands are different
+
+This trips people up, so it is stated plainly:
+
+| Command | What it does | Use when |
+|---|---|---|
+| `dayh` | Drains the queue into **posts of 20**, enforces the 3s gap, writes paste-ready `.txt` + `.json` per post | **This is the canonical submission path.** Use it for the actual submission run. |
+| `export-batch` | Reserves **one** batch and prints the links to stdout, marking those rows as batched | Inspection, spot-checking, or feeding another script |
+
+`export-batch` also defaults to `--tier 1`; `dayh` does not filter by tier. If you want a
+real submission, use `dayh`.
 
 ## Discovery
 
 ### `mine-blocklist`
 Differentially mine the national Komdigi blocklist for sites that are still live.
-
-```powershell
-r303 mine-blocklist --batch 2400 --rounds 1 --min-score 40
-```
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -21,101 +46,68 @@ r303 mine-blocklist --batch 2400 --rounds 1 --min-score 40
 | `--rounds` | 1 | sampling rounds |
 | `--min-score` | 40 | minimum page score to accept |
 
-Measured: batch 2400 with 300 dnsx threads resolves ~26% in ~10s; ~47% of resolved hosts
-still answer HTTP 200. Runs write straight to `VERIFIED` because a regulator-adjudicated
-domain that is live and carries gambling content needs no further lock.
+Writes straight to `VERIFIED`: a regulator-adjudicated domain that is live and carries
+gambling content needs no further lock.
 
 ### `surface`
-Multiply live hosts into every distinct page they publish.
-
-```powershell
-r303 surface --limit 60 --min-score 35
-```
+Multiply live hosts into every distinct page they publish (~25 entries/host).
 
 | Flag | Default | Meaning |
 |---|---|---|
 | `--limit` | 40 | live hosts to expand |
 | `--min-score` | 35 | minimum page score to accept a path |
 
-~25 entries per host. Respects `robots.txt`, dedups identical content, and only follows
-`href`s the site publishes itself.
-
 ### `continuous`
-Run the always-on pipeline (blocklist → surface → promote → restock) until Ctrl-C.
+The always-on pipeline (blocklist → surface → promote → restock) until Ctrl-C.
 
-```powershell
-r303 continuous
-```
+**Aggregate growth, measured:** about **+15,800 submit-ready entries per hour** (~264/minute)
+on a machine already saturated with queued hosts. Early on it is faster because the queue is
+empty; later it settles. Per-stage rates are in `measurements.md`.
 
 ### `serve`
 Dashboard **and** pipeline in one process. This is what `START.bat` runs.
 
-```powershell
-r303 serve
-```
-
 ### `dashboard`
-Dashboard only, no pipeline.
-
-```powershell
-r303 dashboard --host 127.0.0.1 --port 8787
-```
+Dashboard only, no pipeline. `--host 127.0.0.1 --port 8787`.
 
 ## Verification
 
 ### `verify`
 Three-stage verification for `CANDIDATE` rows.
-
-```powershell
-r303 verify --limit 100 --use-stealth/--no-stealth --use-ai/--no-ai
-```
+`--limit 100 --use-stealth/--no-stealth --use-ai/--no-ai`
 
 ### `verify-3x`
-Multi-pass lock to `BOUNTY_LOCKED_3X`.
+Multi-pass lock to `BOUNTY_LOCKED_3X`. `--limit 80 --jitter 1.0`
 
-```powershell
-r303 verify-3x --limit 80 --jitter 1.0
-```
-
-Note: "3x" is two network probes plus one re-score, not three independent fetches. It is
-temporal stability, not repeated proof.
+"3x" is two network probes plus one re-score — temporal stability, not three independent
+fetches.
 
 ### `reverify-all`
-Re-check both `CANDIDATE` and `VERIFIED`. Cannot downgrade an already-locked row.
+Re-check `CANDIDATE` and `VERIFIED`. Cannot downgrade an already-locked row.
+`--limit 500`
+
+## Legacy harvesters (gap fillers, not primary discovery)
 
 ```powershell
-r303 reverify-all --limit 500
+.\.venv\Scripts\python.exe -m python -m r303 hunt-feeds --limit 150        # URLScan / crt.sh / threat feeds
+.\.venv\Scripts\python.exe -m python -m r303 hunt-gov-edu --limit 150      # defaced .ac.id/.go.id/.sch.id
+.\.venv\Scripts\python.exe -m python -m r303 hunt-goldmines --limit 300    # bio-link hubs, cloud/AMP clones, clusters
+.\.venv\Scripts\python.exe -m python -m r303 hunt-certstream --minutes 5   # CertStream live logs
+.\.venv\Scripts\python.exe -m python -m r303 expand-mirrors --limit 20     # subfinder + katana + dnsx permutations
+.\.venv\Scripts\python.exe -m python -m r303 wave-harvest                  # chains all of the above
 ```
 
-## Legacy harvesters
+Known weakness: URLScan pagination is unimplemented here, so each call reads page one only.
 
-These predate the blocklist engine and are useful as gap-fillers, not primary discovery.
-
-```powershell
-r303 hunt-feeds --limit 150        # URLScan / crt.sh / threat feeds
-r303 hunt-gov-edu --limit 150      # defaced .ac.id/.go.id/.sch.id
-r303 hunt-goldmines --limit 300    # bio-link hubs, cloud/AMP clones, clusters
-r303 hunt-certstream --minutes 5   # CertStream live logs
-r303 expand-mirrors --limit 20     # subfinder + katana + dnsx permutations
-r303 wave-harvest                  # chains all of the above
-```
-
-Known weakness: URLScan pagination is not implemented in these paths, so each call reads
-only page one. Do not expect deep recall from `hunt-feeds`.
-
-## Batch and export
+## Batch inspection
 
 ### `export-batch`
-Reserve and print up to 20 canonical URLs.
-
-```powershell
-r303 export-batch --size 20 --tier 1 --root-first --per-host 1
-```
+Reserve one batch and print its links.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--size` | 20 | batch size, hard max 20 |
-| `--tier` | 1 | tier filter (1, 2, or omit) |
+| `--size` | 20 | hard max 20 |
+| `--tier` | **1** | tier filter (1, 2, or omit) |
 | `--category` | ALL | category filter |
 | `--root-first` | off | domain-root entries before path entries |
 | `--per-host` | 4 | max entries from one host |
@@ -123,46 +115,46 @@ r303 export-batch --size 20 --tier 1 --root-first --per-host 1
 ### `stats`
 Vault summary, goldmine breakdown, recent runs.
 
-```powershell
-r303 stats
-```
-
 ### `writeup-report`
-Generate an evidence Markdown report.
-
-```powershell
-r303 writeup-report --out data/writeup_report.md
-```
+Evidence Markdown report. `--out data/writeup_report.md`
 
 ## Submission
 
-### `dayh`
+### `dayh` — the canonical path
 Drain verified entries into posts every 3 seconds.
-
-```powershell
-# Dry run (default): writes paste-ready files, posts nothing
-r303 dayh --root-first --per-host 1
-
-# Limit how many posts this run makes
-r303 dayh --root-first --per-host 1 --max-posts 10
-
-# Live posting: requires form contract + session cookie in .env
-r303 dayh --root-first --per-host 1 --live
-```
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--live` / `--dry-run` | dry-run | actually POST |
+| `--live` / `--dry-run` | **dry-run** | actually POST |
 | `--max-posts` | 0 | stop after N posts (0 = until queue empty) |
 | `--root-first` | off | spend domain-root entries first |
 | `--per-host` | 4 | max entries from one host per post |
 
-Output separates **RUN INI** from **TOTAL KUMULATIF** — the lifetime counters survive
-restarts, so never quote the cumulative number as if it were this run's result.
+```powershell
+# Strongest evidence first, one entry per host, dry run (writes paste-ready files)
+.\.venv\Scripts\python.exe -m python -m r303 dayh --root-first --per-host 1
+
+# Bounded dry run
+.\.venv\Scripts\python.exe -m python -m r303 dayh --root-first --per-host 1 --max-posts 10
+
+# Live posting (needs form contract + session cookie)
+.\.venv\Scripts\python.exe -m python -m r303 dayh --root-first --per-host 1 --live
+```
+
+Output separates **RUN INI** from **TOTAL KUMULATIF**. The counters persist across restarts,
+so never quote the cumulative figure as this run's result.
 
 ### `sync-trustpositif`
 Refresh the blocklist cache.
 
-```powershell
-r303 sync-trustpositif
-```
+## Queue-composition and health scripts
+
+These answer questions the CLI does not:
+
+| Script | Answers |
+|---|---|
+| `scripts/status.py` | is it alive, uptime, cycle, vault totals (process + DB) |
+| `scripts/queue_mix.py` | root vs path split, tier A/B/C, host concentration, title coverage |
+| `scripts/batch_modes.py` | default vs root-first vs strict batch composition |
+| `scripts/final_check.py` | tests, vault, git, sync state in one view |
+| `scripts/backfill_titles.py` | fill missing `<title>` so the distinctness gate can rank |

@@ -25,6 +25,20 @@ network view, and an always-on discovery pipeline.
 design decision below exists to maximise verified links per hour and to avoid spending a
 submit slot on an entry that will be rejected.
 
+## How to run it — read this before any command
+
+**`r303` is usually NOT on PATH.** If you type `r303 ...` it will probably fail with
+"not recognized". Always invoke through the project's virtualenv:
+
+```powershell
+cd <checkout>
+.\.venv\Scripts\python.exe -m r303 <command>
+```
+
+macOS/Linux: `.venv/bin/python -m r303 <command>`.
+
+Every command in the references is written with that explicit form for this reason.
+
 ## Where the code lives
 
 If you are inside an R303 checkout: `r303/` (package), `data/r303.db` (SQLite vault),
@@ -32,13 +46,6 @@ If you are inside an R303 checkout: `r303/` (package), `data/r303.db` (SQLite va
 
 ```powershell
 Get-ChildItem -Recurse -Filter pyproject.toml | Select-String -Pattern 'name = "r303"'
-```
-
-If the package is not installed, run through the interpreter directly — do not assume a
-global `r303` command exists:
-
-```powershell
-.\.venv\Scripts\python.exe -m r303 <command>
 ```
 
 ## Which file to read next
@@ -50,11 +57,12 @@ global `r303` command exists:
 | Understand verification and the quality gate | `references/verification.md` |
 | Build/validate a submission batch | `references/submission.md` |
 | Drive the dashboard, API or realtime socket | `references/dashboard.md` |
-| Run it 24/7, supervise, troubleshoot | `references/operations.md` |
+| Run it 24/7, supervise | `references/operations.md` |
+| Diagnose a stalled stage or wrong counter | `references/troubleshooting.md` |
 | Know the measured numbers and hard limits | `references/measurements.md` |
 
-Load only the file the task needs. `references/measurements.md` is short and is worth
-reading before making claims about yield or coverage.
+Load only the file the task needs. `references/measurements.md` is short and worth reading
+before making claims about yield or coverage.
 
 ## The 60-second mental model
 
@@ -86,12 +94,15 @@ blocklist Komdigi (1.89M adjudicated domains)
 
 ```powershell
 # Find and verify more sites (grows the vault, runs indefinitely)
-.\.venv\Scripts\python.exe -m r303 continuous
+# Measured: ~264 submit-ready entries per minute, ~15,800 per hour
+.\.venv\Scripts\python.exe -m python -m r303 continuous
 
 # Produce a submission-ready batch: domain-root entries first, max 1 per host
-.\.venv\Scripts\python.exe -m r303 dayh --root-first --per-host 1
+.\.venv\Scripts\python.exe -m python -m r303 dayh --root-first --per-host 1
 ```
 
+`dayh` is the **canonical submission path** (it drains the queue into posts of 20 and
+enforces the 3 s gap). `export-batch` is for inspection only — it reserves a single batch.
 `dayh` is **dry-run by default** and writes paste-ready files under
 `data/exports/dayh_queue/`. It only POSTs when a form contract and session cookie are
 present in `.env` *and* `--live` is passed.

@@ -7,7 +7,7 @@
 .\.venv\Scripts\python.exe scripts\supervise.py --with-dashboard
 
 # Or directly
-.\.venv\Scripts\python.exe -m r303 serve
+.\.venv\Scripts\python.exe -m python -m r303 serve
 ```
 
 `START.bat` wraps the supervised form. **Closing that window stops the system.** The

@@ -3,8 +3,8 @@
 ## Start it
 
 ```powershell
-r303 serve                 # dashboard + discovery pipeline (what START.bat runs)
-r303 dashboard             # dashboard only
+.\.venv\Scripts\python.exe -m python -m r303 serve                 # dashboard + discovery pipeline (what START.bat runs)
+.\.venv\Scripts\python.exe -m python -m r303 dashboard             # dashboard only
 ```
 
 Serves `http://127.0.0.1:8787`.
