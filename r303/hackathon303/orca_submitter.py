@@ -112,6 +112,17 @@ class OrcaBrowserError(RuntimeError):
         hay = f"{self.code} {self.stderr} {self}".lower()
         return "browser_stale_ref" in hay or "stale_ref" in hay or "stale ref" in hay
 
+    @property
+    def is_click_occluded(self) -> bool:
+        hay = f"{self.code} {self.stderr} {self}".lower()
+        return (
+            "is covered by" in hay
+            or "sticky header" in hay
+            or "at its click point" in hay
+            or "covered_by" in hay
+            or "click_occluded" in hay
+        )
+
 
 # --------------------------------------------------------------------------- Helpers
 
@@ -832,6 +843,38 @@ class OrcaBrowserDriver:
             expect_json=True,
         )
         return data if isinstance(data, dict) else {"result": data}
+
+    def eval(self, page_id: str, expression: str) -> dict[str, Any]:
+        data = self._run(
+            ["eval", "--page", str(page_id), "--expression", str(expression), "--json"],
+            expect_json=True,
+        )
+        return data if isinstance(data, dict) else {"result": data}
+
+    def scroll(self, page_id: str, direction: str = "down", amount: int = 320) -> dict[str, Any]:
+        norm_dir = str(direction or "down").strip().lower()
+        if norm_dir not in ("up", "down", "left", "right"):
+            norm_dir = "down"
+        px = max(1, int(amount))
+        try:
+            data = self._run(
+                [
+                    "scroll",
+                    "--page",
+                    str(page_id),
+                    "--direction",
+                    norm_dir,
+                    "--amount",
+                    str(px),
+                    "--json",
+                ],
+                expect_json=True,
+            )
+            return data if isinstance(data, dict) else {"result": data}
+        except OrcaBrowserError:
+            dx = px if norm_dir == "right" else (-px if norm_dir == "left" else 0)
+            dy = px if norm_dir == "down" else (-px if norm_dir == "up" else 0)
+            return self.eval(page_id, f"window.scrollBy({dx}, {dy})")
 
     def screenshot(self, page_id: str) -> str:
         out = str(self._run(["screenshot", "--page", str(page_id)], expect_json=False)).strip()
@@ -2083,7 +2126,7 @@ class OrcaQueueSubmitter:
         value: str,
         profile: dict[str, Any],
     ) -> tuple[dict[str, Any], str]:
-        """Run one browser action; on browser_stale_ref re-snapshot, re-guard, re-resolve once."""
+        """Run one browser action; recover from browser_stale_ref and sticky-header click occlusion."""
         def _invoke(target_ref: str) -> dict[str, Any]:
             if action == "fill":
                 return self.driver.fill(page_id, target_ref, value)
@@ -2095,24 +2138,63 @@ class OrcaQueueSubmitter:
                 return self.driver.click(page_id, target_ref)
             raise OrcaBrowserError(f"Unsupported browser action: {action!r}")
 
-        try:
-            return _invoke(ref), ref
-        except OrcaBrowserError as exc:
-            if not exc.is_stale_ref:
-                raise
+        def _refresh_target_ref(fallback_ref: str, cause: OrcaBrowserError, *, require_match: bool) -> str:
             fresh_snap = self.driver.snapshot_interactive(page_id)
             blocker = detect_portal_blocker(fresh_snap)
             if blocker is not None:
                 raise OrcaBrowserError(
-                    f"Portal blocker appeared during stale-ref retry: {blocker['reason']}",
+                    f"Portal blocker appeared during retry: {blocker['reason']}",
                     code=blocker["blocker_type"],
-                ) from exc
+                ) from cause
             refreshed = resolve_live_refs(profile, fresh_snap)
             new_cfg = refreshed.get(field_name)
             if not new_cfg or not new_cfg.get("ref"):
+                if require_match:
+                    raise cause
+                return fallback_ref
+            return str(new_cfg["ref"])
+
+        current_ref = ref
+        stale_retried = False
+        occlusion_scroll_plan: tuple[tuple[str, int], ...] = (("down", 320), ("up", 320))
+        occlusion_attempt = 0
+
+        while True:
+            try:
+                return _invoke(current_ref), current_ref
+            except OrcaBrowserError as exc:
+                if exc.is_stale_ref and not stale_retried:
+                    stale_retried = True
+                    current_ref = _refresh_target_ref(current_ref, exc, require_match=True)
+                    continue
+                if exc.is_click_occluded and occlusion_attempt < len(occlusion_scroll_plan):
+                    direction, amount = occlusion_scroll_plan[occlusion_attempt]
+                    occlusion_attempt += 1
+                    logger.warning(
+                        "Click occluded on field %s (%s) on page %s; scrolling %s %dpx (%d/%d): %s",
+                        field_name,
+                        current_ref,
+                        page_id,
+                        direction,
+                        amount,
+                        occlusion_attempt,
+                        len(occlusion_scroll_plan),
+                        exc,
+                    )
+                    if hasattr(self.driver, "scroll"):
+                        try:
+                            self.driver.scroll(page_id, direction=direction, amount=amount)
+                        except (OrcaBrowserError, subprocess.TimeoutExpired) as scroll_exc:
+                            logger.warning(
+                                "Viewport scroll recovery (%s %dpx) failed on page %s: %s",
+                                direction,
+                                amount,
+                                page_id,
+                                scroll_exc,
+                            )
+                    current_ref = _refresh_target_ref(current_ref, exc, require_match=False)
+                    continue
                 raise
-            new_ref = str(new_cfg["ref"])
-            return _invoke(new_ref), new_ref
 
     def submit_next(
         self,
@@ -2439,10 +2521,33 @@ class OrcaQueueSubmitter:
             initial_fields = match_elements_to_fields(parse_interactive_snapshot(snapshot_text))
             if "claims_file" not in initial_fields and "dossier_pdf" not in initial_fields:
                 click_err: Exception | None = None
-                try:
-                    self.driver.click(page_id, str(submit_another_btn["ref"]))
-                except (OrcaBrowserError, subprocess.TimeoutExpired) as exc:
-                    click_err = exc
+                target_another_ref = str(submit_another_btn["ref"])
+                another_scroll_plan: tuple[tuple[str, int], ...] = (("down", 320), ("up", 320))
+                for occ_idx in range(len(another_scroll_plan) + 1):
+                    try:
+                        self.driver.click(page_id, target_another_ref)
+                        click_err = None
+                        break
+                    except OrcaBrowserError as exc:
+                        click_err = exc
+                        if not exc.is_click_occluded or occ_idx >= len(another_scroll_plan):
+                            break
+                        direction, amount = another_scroll_plan[occ_idx]
+                        if hasattr(self.driver, "scroll"):
+                            try:
+                                self.driver.scroll(page_id, direction=direction, amount=amount)
+                            except (OrcaBrowserError, subprocess.TimeoutExpired):
+                                pass
+                        try:
+                            refreshed_another_snap = self.driver.snapshot_interactive(page_id)
+                            refreshed_btn = _find_submit_another_button(refreshed_another_snap)
+                            if refreshed_btn is not None and refreshed_btn.get("ref"):
+                                target_another_ref = str(refreshed_btn["ref"])
+                        except (OrcaBrowserError, subprocess.TimeoutExpired):
+                            pass
+                    except subprocess.TimeoutExpired as exc:
+                        click_err = exc
+                        break
                 snapshot_text, gw_err = self._capture_portal_snapshot_with_gateway_recovery(
                     page_id,
                     portal_url,
@@ -3173,6 +3278,34 @@ class OrcaQueueSubmitter:
             }
 
         except Exception as exc:
+            if isinstance(exc, OrcaBrowserError) and exc.is_click_occluded:
+                err_reason = str(exc).replace("\u2014", "-")
+                warnings.append(
+                    f"Transient click occlusion error after scroll recovery (bundle kept in queue): {err_reason}"
+                )
+                return {
+                    "ok": False,
+                    "status": "transient_submit_error",
+                    "retryable": True,
+                    "dry_run": dry_run,
+                    "clicked_submit": False,
+                    "confirmed": False,
+                    "mode": mode,
+                    "submission_id": sub_id,
+                    "seed_domain": seed_domain,
+                    "cluster_id": cluster_id,
+                    "page_id": str(page_id),
+                    "error": err_reason,
+                    "reason": err_reason,
+                    "portal_error": {
+                        "occluded_click": True,
+                        "retryable_error": True,
+                        "source": "click_occlusion",
+                        "signal": "element_covered_by_overlay",
+                        "reason": err_reason,
+                    },
+                    "warnings": warnings,
+                }
             err_shot = ""
             try:
                 err_shot = self.driver.screenshot(page_id)

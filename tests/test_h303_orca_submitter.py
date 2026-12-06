@@ -2785,6 +2785,190 @@ def test_update_mode_keeps_seed_identical_enforces_5_per_seed_and_skips_v1_dupli
     assert any("seed_domain mismatch" in e for e in res_mis["errors"])
 
 
+STICKY_HEADER_OCCLUDED_ERROR = (
+    "Element '@e2565' is covered by <a.hk-brand> at its click point, so the input would land on "
+    "that element instead. Dismiss or interact with the covering element first (it is often a "
+    "dialog, banner, or sticky header)."
+)
+
+
+def test_sticky_header_click_occlusion_scrolls_resnapshots_and_retries_successfully(tmp_path: Path) -> None:
+    # 1. Verify OrcaBrowserError.is_click_occluded detection and OrcaBrowserDriver.scroll() + eval fallback
+    err_occ = OrcaBrowserError(STICKY_HEADER_OCCLUDED_ERROR, returncode=1, stderr=STICKY_HEADER_OCCLUDED_ERROR)
+    assert err_occ.is_click_occluded is True
+    assert err_occ.is_stale_ref is False
+
+    scroll_cmds: list[list[str]] = []
+
+    def _runner_scroll_fallback(cmd: list[str]) -> tuple[int, str, str]:
+        scroll_cmds.append(list(cmd))
+        if cmd[1] == "scroll":
+            return 1, "", "scroll subcommand unavailable"
+        if cmd[1] == "eval":
+            return 0, json.dumps({"ok": True}), ""
+        return 0, json.dumps({"ok": True}), ""
+
+    drv_fb = OrcaBrowserDriver(orca_bin="orca", runner=_runner_scroll_fallback)
+    drv_fb.scroll("page-scroll", direction="up", amount=320)
+    assert scroll_cmds[0][1] == "scroll"
+    assert "--direction" in scroll_cmds[0] and "up" in scroll_cmds[0]
+    assert "--amount" in scroll_cmds[0] and "320" in scroll_cmds[0]
+    assert scroll_cmds[1][1] == "eval"
+    assert "window.scrollBy(0, -320)" in scroll_cmds[1]
+
+    # 2. Submit button covered by <a.hk-brand>: scroll down 320 -> still covered -> scroll up 320 -> re-snapshot -> succeeds!
+    outbox = tmp_path / "h303_outbox"
+    profile_path = tmp_path / "h303_submit_profile.json"
+    state_path = tmp_path / "h303_autopilot_state.json"
+
+    b1 = _make_valid_bundle(
+        tmp_path / "src",
+        seed_domain="sticky-recover88.xyz",
+        submission_id="SUB-000901",
+        cluster_id="CL-STICKY-1",
+    )
+    enqueue_bundle(b1, outbox_root=outbox, mode="v1")
+
+    rec_insp = _MockOrcaRecorder(snapshot_text=PLAYBOOK_EMPTY_SUBMIT_SNAPSHOT)
+    inspect_submit_form(
+        OrcaBrowserDriver(orca_bin="orca", runner=rec_insp),
+        "819b4074-ac49-4c85-88ae-810fa6d8d247",
+        profile_path=profile_path,
+    )
+
+    preview_snap_v1 = PLAYBOOK_PREVIEW_NEW_SNAPSHOT.replace("[ref=e25]", "[ref=e2565]")
+    preview_snap_v2 = PLAYBOOK_PREVIEW_NEW_SNAPSHOT.replace("[ref=e25]", "[ref=e2570]")
+    preview_snap_v3 = PLAYBOOK_PREVIEW_NEW_SNAPSHOT.replace("[ref=e25]", "[ref=e2575]")
+
+    interactive_snaps = [
+        PLAYBOOK_EMPTY_SUBMIT_SNAPSHOT,  # initial load
+        preview_snap_v1,                 # preview ready -> @e2565
+        preview_snap_v2,                 # re-snapshot after scroll down 320 -> @e2570
+        preview_snap_v3,                 # re-snapshot after scroll up 320 -> @e2575
+    ]
+    cmds_rec: list[list[str]] = []
+    click_attempts = [0]
+
+    def _runner_recover(cmd: list[str]) -> tuple[int, str, str]:
+        cmds_rec.append(list(cmd))
+        sub = cmd[1] if len(cmd) > 1 else ""
+        if sub == "snapshot":
+            if "--interactive" in cmd:
+                return 0, interactive_snaps.pop(0) if interactive_snaps else preview_snap_v3, ""
+            return 0, preview_snap_v1, ""
+        if sub == "click":
+            click_attempts[0] += 1
+            if click_attempts[0] <= 2:
+                return 1, "", STICKY_HEADER_OCCLUDED_ERROR
+            return 0, json.dumps({"ok": True, "message": "Submission masuk H303-STICKY1"}), ""
+        if sub == "scroll":
+            return 0, json.dumps({"ok": True}), ""
+        if sub == "screenshot":
+            return 0, "", ""
+        return 0, json.dumps({"ok": True}), ""
+
+    res = submit_next(
+        "819b4074-ac49-4c85-88ae-810fa6d8d247",
+        outbox_root=outbox,
+        profile_path=profile_path,
+        state_path=state_path,
+        driver=OrcaBrowserDriver(orca_bin="orca", runner=_runner_recover),
+        dry_run=False,
+        clock_fn=lambda: 1_830_000_000.0,
+        live_check_fn=lambda d: (True, f"LIVE_200:{d}"),
+    )
+    assert res["ok"] is True, res
+    assert res["status"] == "submitted"
+    assert res["clicked_submit"] is True
+
+    scroll_invocations = [c for c in cmds_rec if c[1] == "scroll"]
+    assert len(scroll_invocations) == 2
+    assert "down" in scroll_invocations[0] and "320" in scroll_invocations[0]
+    assert "up" in scroll_invocations[1] and "320" in scroll_invocations[1]
+
+    click_invocations = [c for c in cmds_rec if c[1] == "click"]
+    assert len(click_invocations) == 3
+    assert "@e2565" in click_invocations[0]
+    assert "@e2570" in click_invocations[1]
+    assert "@e2575" in click_invocations[2]
+
+    q = list_queue(outbox)
+    assert len(q["pending"]) == 0
+    assert len(q["submitted"]) == 1
+    assert len(q["failed"]) == 0
+
+
+def test_sticky_header_click_occlusion_exhausted_returns_transient_without_moving_to_failed(tmp_path: Path) -> None:
+    outbox = tmp_path / "h303_outbox"
+    profile_path = tmp_path / "h303_submit_profile.json"
+    state_path = tmp_path / "h303_autopilot_state.json"
+
+    b1 = _make_valid_bundle(
+        tmp_path / "src",
+        seed_domain="sticky-exhaust88.xyz",
+        submission_id="SUB-000902",
+        cluster_id="CL-STICKY-2",
+    )
+    enqueue_bundle(b1, outbox_root=outbox, mode="v1")
+
+    rec_insp = _MockOrcaRecorder(snapshot_text=PLAYBOOK_EMPTY_SUBMIT_SNAPSHOT)
+    inspect_submit_form(
+        OrcaBrowserDriver(orca_bin="orca", runner=rec_insp),
+        "819b4074-ac49-4c85-88ae-810fa6d8d247",
+        profile_path=profile_path,
+    )
+
+    preview_snap = PLAYBOOK_PREVIEW_NEW_SNAPSHOT.replace("[ref=e25]", "[ref=e2565]")
+    interactive_snaps = [
+        PLAYBOOK_EMPTY_SUBMIT_SNAPSHOT,
+        preview_snap,
+        preview_snap,
+        preview_snap,
+    ]
+    cmds_exh: list[list[str]] = []
+
+    def _runner_always_covered(cmd: list[str]) -> tuple[int, str, str]:
+        cmds_exh.append(list(cmd))
+        sub = cmd[1] if len(cmd) > 1 else ""
+        if sub == "snapshot":
+            if "--interactive" in cmd:
+                return 0, interactive_snaps.pop(0) if interactive_snaps else preview_snap, ""
+            return 0, preview_snap, ""
+        if sub == "click":
+            return 1, "", STICKY_HEADER_OCCLUDED_ERROR
+        if sub == "scroll":
+            return 0, json.dumps({"ok": True}), ""
+        return 0, json.dumps({"ok": True}), ""
+
+    res = submit_next(
+        "819b4074-ac49-4c85-88ae-810fa6d8d247",
+        outbox_root=outbox,
+        profile_path=profile_path,
+        state_path=state_path,
+        driver=OrcaBrowserDriver(orca_bin="orca", runner=_runner_always_covered),
+        dry_run=False,
+        clock_fn=lambda: 1_831_000_000.0,
+        live_check_fn=lambda d: (True, f"LIVE_200:{d}"),
+    )
+    assert res["ok"] is False
+    assert res["status"] == "transient_submit_error"
+    assert res["retryable"] is True
+    assert res["clicked_submit"] is False
+    assert res["portal_error"]["occluded_click"] is True
+    assert "covered by" in res["error"].lower()
+
+    # Initial click + 2 scroll recovery attempts = 3 click attempts and 2 scroll calls
+    assert len([c for c in cmds_exh if c[1] == "scroll"]) == 2
+    assert len([c for c in cmds_exh if c[1] == "click"]) == 3
+
+    # CRITICAL: bundle must stay in pending/, NEVER moved to failed/
+    q = list_queue(outbox)
+    assert len(q["pending"]) == 1
+    assert len(q["failed"]) == 0
+    assert len(q["submitted"]) == 0
+
+
+
 
 
 
