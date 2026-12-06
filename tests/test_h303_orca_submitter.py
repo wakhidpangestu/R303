@@ -38,6 +38,7 @@ from r303.hackathon303.orca_submitter import (
     OutboxValidationError,
     UpdateCapExceededError,
     check_seed_domain_live,
+    detect_exact_duplicate_saved,
     detect_portal_blocker,
     detect_portal_cooldown,
     detect_post_submit_confirmation,
@@ -3036,6 +3037,275 @@ def test_orca_submitter_respects_301s_interval_and_clamps_below_300s(tmp_path: P
     )
     assert r2["status"] == "submitted"
     assert r2["seed_domain"] == "slot301-two.xyz"
+
+
+EXACT_DUPLICATE_INTERACTIVE_DISABLED_SNAPSHOT = """
+page: 819b4074-ac49-4c85-88ae-810fa6d8d247
+Submit: 1 seed domain, claims.json, dan PDF dossier - https://imphnen.dev/hackaton-anti-judol/submit
+- button "Ganti claims.json" [ref=e33]
+- button "Ganti dossier.pdf" [ref=e35]
+- button "Kirim submission" [disabled, ref=e24]
+"""
+
+EXACT_DUPLICATE_FULL_SNAPSHOT = """
+page: 819b4074-ac49-4c85-88ae-810fa6d8d247
+Submit: 1 seed domain, claims.json, dan PDF dossier - https://imphnen.dev/hackaton-anti-judol/submit
+- button "Ganti claims.json" [ref=e33]
+- button "Ganti dossier.pdf" [ref=e35]
+- StaticText "claims.json dan PDF sama persis dengan versi terakhir allforexabet88.pro. Tidak ada yang dikirim, jatah update tidak terpakai."
+- button "Kirim submission" [disabled, ref=e24]
+"""
+
+
+def test_detect_exact_duplicate_saved_matches_indonesian_portal_notice() -> None:
+    exact_msg = (
+        "claims.json dan PDF sama persis dengan versi terakhir allforexabet88.pro. "
+        "Tidak ada yang dikirim, jatah update tidak terpakai."
+    )
+    hit_exact = detect_exact_duplicate_saved(exact_msg)
+    assert hit_exact is not None
+    assert "sama persis dengan versi terakhir allforexabet88.pro" in hit_exact
+
+    # Case-insensitive & individual phrase matches
+    hit_upper = detect_exact_duplicate_saved("CLAIMS.JSON DAN PDF SAMA PERSIS DENGAN VERSI TERAKHIR bandardomtoto06.com.")
+    assert hit_upper is not None
+
+    hit_second_clause = detect_exact_duplicate_saved(
+        '- StaticText "Tidak ada yang dikirim, jatah update tidak terpakai."'
+    )
+    assert hit_second_clause is not None
+
+    # Wrapped across lines
+    hit_wrapped = detect_exact_duplicate_saved(
+        '- StaticText "claims.json dan PDF sama persis"\n- StaticText "dengan versi terakhir tokomain78.com."'
+    )
+    assert hit_wrapped is not None
+
+    # Non-matching snapshots return None
+    assert detect_exact_duplicate_saved("") is None
+    assert detect_exact_duplicate_saved(PLAYBOOK_PREVIEW_NEW_SNAPSHOT) is None
+    assert detect_exact_duplicate_saved(LIVE_UNLOCKED_RADIO_DUAL_UPLOAD_SNAPSHOT) is None
+
+
+def test_submit_next_reconciles_exact_duplicate_into_submitted_without_form_locked(tmp_path: Path) -> None:
+    outbox = tmp_path / "h303_outbox"
+    profile_path = tmp_path / "h303_submit_profile.json"
+    state_path = tmp_path / "h303_autopilot_state.json"
+
+    b1 = _make_valid_bundle(
+        tmp_path / "src",
+        seed_domain="allforexabet88.pro",
+        submission_id="SUB-000014",
+        cluster_id="CL-0014",
+    )
+    enqueue_bundle(b1, outbox_root=outbox, mode="v1")
+
+    # Seed state with an old last_submit_epoch (> 310s ago) to verify reconciliation does NOT reset it forward
+    prior_epoch = 1_840_000_000.0
+    now_epoch = prior_epoch + 600.0
+    st_init = AutopilotState(state_path)
+    st_init.data["last_submit_epoch"] = prior_epoch
+    st_init.data["last_submit_at"] = "2026-12-06T00:00:00+07:00"
+    st_init.data["submissions"]["SUB-000014"] = {
+        "submission_id": "SUB-000014",
+        "seed_domain": "allforexabet88.pro",
+        "cluster_id": "CL-0014",
+        "v1_submitted": False,
+    }
+    st_init.save()
+
+    rec_insp = _MockOrcaRecorder(snapshot_text=LIVE_UNLOCKED_RADIO_DUAL_UPLOAD_SNAPSHOT)
+    inspect_submit_form(
+        OrcaBrowserDriver(orca_bin="orca", runner=rec_insp),
+        "819b4074-ac49-4c85-88ae-810fa6d8d247",
+        profile_path=profile_path,
+    )
+
+    # 1. dry_run=True must NOT move the bundle or mutate state
+    dry_snaps = [
+        LIVE_UNLOCKED_RADIO_DUAL_UPLOAD_SNAPSHOT,
+        EXACT_DUPLICATE_INTERACTIVE_DISABLED_SNAPSHOT,
+    ]
+    dry_cmds: list[list[str]] = []
+
+    def _runner_dry(cmd: list[str]) -> tuple[int, str, str]:
+        dry_cmds.append(list(cmd))
+        if cmd[1] == "snapshot":
+            if "--interactive" in cmd:
+                return 0, dry_snaps.pop(0) if dry_snaps else EXACT_DUPLICATE_INTERACTIVE_DISABLED_SNAPSHOT, ""
+            return 0, EXACT_DUPLICATE_FULL_SNAPSHOT, ""
+        return 0, json.dumps({"ok": True}), ""
+
+    res_dry = submit_next(
+        "819b4074-ac49-4c85-88ae-810fa6d8d247",
+        outbox_root=outbox,
+        profile_path=profile_path,
+        state_path=state_path,
+        driver=OrcaBrowserDriver(orca_bin="orca", runner=_runner_dry),
+        dry_run=True,
+        clock_fn=lambda: now_epoch,
+        sleep_fn=lambda _s: None,
+        live_check_fn=lambda d: (True, f"LIVE_200:{d}"),
+    )
+    assert res_dry["ok"] is True
+    assert res_dry["status"] == "dry_run_ready"
+    assert len(list_queue(outbox)["pending"]) == 1
+    assert len(list_queue(outbox)["submitted"]) == 0
+    assert AutopilotState(state_path).data["submissions"]["SUB-000014"]["v1_submitted"] is False
+
+    # 2. Real submit_next reconciles exact duplicate into submitted/ instead of returning form_locked
+    real_snaps = [
+        LIVE_UNLOCKED_RADIO_DUAL_UPLOAD_SNAPSHOT,
+        EXACT_DUPLICATE_INTERACTIVE_DISABLED_SNAPSHOT,
+    ]
+    real_cmds: list[list[str]] = []
+    real_sleeps: list[float] = []
+
+    def _runner_dup(cmd: list[str]) -> tuple[int, str, str]:
+        real_cmds.append(list(cmd))
+        if cmd[1] == "snapshot":
+            if "--interactive" in cmd:
+                return 0, real_snaps.pop(0) if real_snaps else EXACT_DUPLICATE_INTERACTIVE_DISABLED_SNAPSHOT, ""
+            return 0, EXACT_DUPLICATE_FULL_SNAPSHOT, ""
+        return 0, json.dumps({"ok": True}), ""
+
+    res = submit_next(
+        "819b4074-ac49-4c85-88ae-810fa6d8d247",
+        outbox_root=outbox,
+        profile_path=profile_path,
+        state_path=state_path,
+        driver=OrcaBrowserDriver(orca_bin="orca", runner=_runner_dup),
+        dry_run=False,
+        clock_fn=lambda: now_epoch,
+        sleep_fn=lambda s: real_sleeps.append(s),
+        live_check_fn=lambda d: (True, f"LIVE_200:{d}"),
+    )
+    assert res["ok"] is True
+    assert res["status"] == "submitted"
+    assert res["reconciled_duplicate"] is True
+    assert res["clicked_submit"] is False
+    assert "sama persis dengan versi terakhir allforexabet88.pro" in res["portal_notice"]
+    assert res["reloaded_portal"] is True
+    # Caught immediately on first preview poll without wasting 45s polling
+    assert real_sleeps == []
+    # Portal reloaded to clear rejected preview form
+    assert any(c[1] == "goto" and DEFAULT_PORTAL_SUBMIT_URL in c for c in real_cmds)
+    assert not any(c[1] == "click" for c in real_cmds)
+
+    # Queue moved atomically to submitted/ with reconciliation receipt
+    q = list_queue(outbox)
+    assert len(q["pending"]) == 0
+    assert len(q["failed"]) == 0
+    assert len(q["submitted"]) == 1
+    receipt = json.loads(Path(res["receipt_path"]).read_text(encoding="utf-8"))
+    assert receipt["reconciled_duplicate"] is True
+    assert receipt["status"] == "reconciled_already_submitted"
+    assert "sama persis dengan versi terakhir allforexabet88.pro" in receipt["portal_notice"]
+
+    # State and AbuseTracker updated, and last_submit_epoch NOT pushed forward
+    st_after = AutopilotState(state_path)
+    assert st_after.data["submitted_count"] == 1
+    assert st_after.data["submissions"]["SUB-000014"]["v1_submitted"] is True
+    assert "allforexabet88.pro" in st_after.data["orca_submitted_domains"]
+    assert "CL-0014" in st_after.data["orca_submitted_clusters"]
+    assert st_after.data["last_submit_epoch"] == pytest.approx(prior_epoch)
+    tracker = AbuseTracker(b1 / "abuse_ledger.json")
+    assert tracker.data["v1_submitted"] is True
+
+
+def test_run_daemon_continues_straight_to_next_bundle_after_reconciling_exact_duplicate(tmp_path: Path) -> None:
+    outbox = tmp_path / "h303_outbox"
+    profile_path = tmp_path / "h303_submit_profile.json"
+    state_path = tmp_path / "h303_autopilot_state.json"
+
+    b1 = _make_valid_bundle(
+        tmp_path / "src",
+        seed_domain="bandardomtoto06.com",
+        submission_id="SUB-000021",
+        cluster_id="CL-0021",
+    )
+    b2 = _make_valid_bundle(
+        tmp_path / "src",
+        seed_domain="tokomain78.com",
+        submission_id="SUB-000022",
+        cluster_id="CL-0022",
+    )
+    enqueue_bundle(b1, outbox_root=outbox, mode="v1")
+    enqueue_bundle(b2, outbox_root=outbox, mode="v1")
+
+    rec_insp = _MockOrcaRecorder(snapshot_text=LIVE_UNLOCKED_RADIO_DUAL_UPLOAD_SNAPSHOT)
+    inspect_submit_form(
+        OrcaBrowserDriver(orca_bin="orca", runner=rec_insp),
+        "819b4074-ac49-4c85-88ae-810fa6d8d247",
+        profile_path=profile_path,
+    )
+
+    dup_full_b1 = EXACT_DUPLICATE_FULL_SNAPSHOT.replace("allforexabet88.pro", "bandardomtoto06.com")
+    interactive_snaps = [
+        LIVE_UNLOCKED_RADIO_DUAL_UPLOAD_SNAPSHOT,      # cycle 1 initial
+        EXACT_DUPLICATE_INTERACTIVE_DISABLED_SNAPSHOT, # cycle 1 preview (disabled) -> full check reconciles!
+        LIVE_UNLOCKED_RADIO_DUAL_UPLOAD_SNAPSHOT,      # cycle 2 initial (immediately after goto reload)
+        PLAYBOOK_PREVIEW_NEW_SNAPSHOT,                 # cycle 2 preview ready!
+        PLAYBOOK_POST_SUBMIT_CONFIRMED_SNAPSHOT,       # cycle 2 post-submit confirmation!
+    ]
+    full_snaps = [
+        dup_full_b1,                                   # cycle 1 full snapshot -> exact duplicate notice!
+        PLAYBOOK_PREVIEW_NEW_SNAPSHOT,                 # cycle 2 full snapshot -> clean preview!
+    ]
+    daemon_cmds: list[list[str]] = []
+    daemon_sleeps: list[float] = []
+    fake_now = [1_850_000_000.0]
+
+    def _daemon_sleep(sec: float) -> None:
+        daemon_sleeps.append(sec)
+        fake_now[0] += sec
+
+    def _runner_daemon(cmd: list[str]) -> tuple[int, str, str]:
+        daemon_cmds.append(list(cmd))
+        if cmd[1] == "snapshot":
+            if "--interactive" in cmd:
+                return 0, interactive_snaps.pop(0) if interactive_snaps else PLAYBOOK_POST_SUBMIT_CONFIRMED_SNAPSHOT, ""
+            return 0, full_snaps.pop(0) if full_snaps else PLAYBOOK_PREVIEW_NEW_SNAPSHOT, ""
+        if cmd[1] == "click":
+            return 0, json.dumps({"id": "rpc-click-next", "ok": True, "result": {"clicked": True}}), ""
+        if cmd[1] == "screenshot":
+            return 0, "", ""
+        return 0, json.dumps({"ok": True}), ""
+
+    summary = run_daemon(
+        "819b4074-ac49-4c85-88ae-810fa6d8d247",
+        outbox_root=outbox,
+        profile_path=profile_path,
+        state_path=state_path,
+        driver=OrcaBrowserDriver(orca_bin="orca", runner=_runner_daemon),
+        interval_sec=310,
+        poll_sec=10.0,
+        max_cycles=2,
+        clock_fn=lambda: fake_now[0],
+        sleep_fn=_daemon_sleep,
+        live_check_fn=lambda d: (True, f"LIVE_200:{d}"),
+    )
+
+    assert summary["ok"] is True
+    assert summary["stopped_reason"] == "max_cycles_reached"
+    assert summary["submitted_v1"] == 2
+    assert len(summary["history"]) == 2
+    assert summary["history"][0]["status"] == "submitted"
+    assert summary["history"][0]["reconciled_duplicate"] is True
+    assert summary["history"][0]["seed_domain"] == "bandardomtoto06.com"
+    assert summary["history"][1]["status"] == "submitted"
+    assert summary["history"][1].get("reconciled_duplicate") is None
+    assert summary["history"][1]["seed_domain"] == "tokomain78.com"
+    # No 310s cooldown sleep between reconciled duplicate and the next pending bundle
+    assert daemon_sleeps == []
+    assert any(c[1] == "goto" and DEFAULT_PORTAL_SUBMIT_URL in c for c in daemon_cmds)
+
+    q = list_queue(outbox)
+    assert len(q["pending"]) == 0
+    assert len(q["failed"]) == 0
+    assert len(q["submitted"]) == 2
+    assert AutopilotState(state_path).data["submitted_count"] == 2
+
 
 
 

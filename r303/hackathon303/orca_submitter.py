@@ -961,6 +961,11 @@ _PREVIEW_TRANSIENT_ERROR_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bgagal\s+(?:mengecek|memvalidasi|memuat\s+preview)\b", re.IGNORECASE), "gagal_mengecek"),
     (re.compile(r"\bpreview\s+belum\s+bisa\s+jalan\b", re.IGNORECASE), "preview_belum_bisa_jalan"),
 )
+_EXACT_DUPLICATE_SAVED_RE = re.compile(
+    r"(?:sama\s+persis\s+dengan\s+versi\s+terakhir|"
+    r"tidak\s+ada\s+yang\s+dikirim\s*,?\s*jatah\s+update\s+tidak\s+terpakai)",
+    re.IGNORECASE,
+)
 _CLICK_RESP_CONFIRMED_RE = re.compile(
     r"\b(?:accepted|submission\s+(?:[^\n]{0,60}\s+)?masuk|update\s+(?:[^\n]{0,60}\s+)?masuk|"
     r"berhasil\s+dikirim|submission\s+diterima|skor\s+sementara)\b",
@@ -1076,6 +1081,38 @@ def detect_transient_gateway_error(snapshot_text: str) -> dict[str, Any] | None:
                 "matched_line": clean_ln[:240],
                 "reason": f"Transient portal gateway error detected: {clean_ln[:200]}",
             }
+    return None
+
+
+def detect_exact_duplicate_saved(snapshot_text: str) -> str | None:
+    """Detect imphnen.dev preview notice when claims.json and PDF match the last saved version."""
+    if not snapshot_text:
+        return None
+    for raw_ln in snapshot_text.splitlines():
+        clean_ln = raw_ln.strip().replace("\u2014", "-")
+        if not clean_ln:
+            continue
+        if _EXACT_DUPLICATE_SAVED_RE.search(clean_ln):
+            return clean_ln[:240]
+    collapsed = re.sub(r"\s+", " ", snapshot_text).strip().replace("\u2014", "-")
+    m = _EXACT_DUPLICATE_SAVED_RE.search(collapsed)
+    if m:
+        start = max(0, m.start() - 60)
+        end = min(len(collapsed), m.end() + 120)
+        return collapsed[start:end].strip()[:240]
+    # Handle accessibility trees that split a sentence across sibling StaticText quoted nodes
+    quoted_text = " ".join(
+        (qm.group(1) or qm.group(2) or "").strip()
+        for qm in _QUOTED_RE.finditer(snapshot_text)
+        if (qm.group(1) or qm.group(2) or "").strip()
+    )
+    if quoted_text:
+        quoted_clean = re.sub(r"\s+", " ", quoted_text).strip().replace("\u2014", "-")
+        mq = _EXACT_DUPLICATE_SAVED_RE.search(quoted_clean)
+        if mq:
+            start = max(0, mq.start() - 60)
+            end = min(len(quoted_clean), mq.end() + 120)
+            return quoted_clean[start:end].strip()[:240]
     return None
 
 
@@ -2470,6 +2507,143 @@ class OrcaQueueSubmitter:
                     err_copy["reload_error"] = str(reload_exc)
             return _transient_gateway_result(err_copy, clicked_submit=False)
 
+        def _reconcile_exact_duplicate_saved(notice_text: str) -> dict[str, Any]:
+            ts_wib = now_wib_iso()
+            clean_notice = str(notice_text or "").strip().replace("\u2014", "-")[:240]
+            confirmation_payload = {
+                "confirmed": True,
+                "source": "portal_exact_duplicate_preview",
+                "signal": "exact_duplicate_already_saved",
+                "matched_line": clean_notice,
+            }
+            receipt = {
+                "submission_id": sub_id,
+                "seed_domain": seed_domain,
+                "cluster_id": cluster_id,
+                "category_claim": str(claims_obj.get("category_claim") or ""),
+                "mode": mode,
+                "timestamp_wib": ts_wib,
+                "submitted_at_wib": ts_wib,
+                "page_id": str(page_id),
+                "portal_url": portal_url,
+                "portal_submission_id": "",
+                "receipt_screenshot": "",
+                "v1_submitted": True,
+                "confirmed": True,
+                "reconciled_duplicate": True,
+                "status": "reconciled_already_submitted",
+                "portal_notice": clean_notice,
+                "confirmation": confirmation_payload,
+                "actions": [
+                    {"field": a["field"], "action": a["action"], "ref": a["ref"]}
+                    for a in executed_actions
+                ],
+            }
+            submitted_dest = queue.move_to_submitted(bundle_path, receipt)
+
+            # Do NOT advance last_submit_epoch/last_submit_at forward so run_daemon continues
+            # immediately to the next bundle and defers to live portal cooldown detection if needed.
+            if mode == "v1":
+                sub_doms = list(state.data.get("orca_submitted_domains") or [])
+                already_counted = bool(seed_domain and seed_domain in sub_doms)
+                if not already_counted and sub_id and isinstance(state.data.get("submissions"), dict):
+                    existing_sub = state.data["submissions"].get(sub_id)
+                    if isinstance(existing_sub, dict) and existing_sub.get("v1_submitted") is True:
+                        already_counted = True
+                if not already_counted:
+                    state.data["submitted_count"] = int(state.data.get("submitted_count") or 0) + 1
+                if seed_domain and seed_domain not in sub_doms:
+                    sub_doms.append(seed_domain)
+                state.data["orca_submitted_domains"] = sub_doms
+                sub_cls = list(state.data.get("orca_submitted_clusters") or [])
+                if cluster_id and cluster_id not in sub_cls:
+                    sub_cls.append(cluster_id)
+                state.data["orca_submitted_clusters"] = sub_cls
+
+                if sub_id:
+                    subs_map = state.data.setdefault("submissions", {})
+                    if sub_id in subs_map and isinstance(subs_map[sub_id], dict):
+                        subs_map[sub_id]["v1_submitted"] = True
+                        subs_map[sub_id]["v1_submitted_at_wib"] = (
+                            subs_map[sub_id].get("v1_submitted_at_wib") or ts_wib
+                        )
+                        subs_map[sub_id]["submitted_bundle_dir"] = str(submitted_dest)
+                        subs_map[sub_id]["reconciled_duplicate"] = True
+                    else:
+                        subs_map[sub_id] = {
+                            "submission_id": sub_id,
+                            "seed_domain": seed_domain,
+                            "cluster_id": cluster_id,
+                            "cluster_domains": [seed_domain],
+                            "out_dir": str(item.get("source_dir") or submitted_dest),
+                            "submitted_bundle_dir": str(submitted_dest),
+                            "found_at": str(claims_obj.get("found_at") or ""),
+                            "created_at_wib": ts_wib,
+                            "v1_submitted": True,
+                            "v1_submitted_at_wib": ts_wib,
+                            "portal_submission_id": "",
+                            "reconciled_duplicate": True,
+                            "free_updates_used": 0,
+                            "max_free_updates": MAX_FREE_UPDATES_PER_SUBMISSION,
+                        }
+
+                src_dir_str = str(item.get("source_dir") or "")
+                if src_dir_str and Path(src_dir_str).is_dir():
+                    tracker = AbuseTracker(Path(src_dir_str) / "abuse_ledger.json")
+                    tracker.mark_v1_submitted(
+                        seed_domain=seed_domain,
+                        submission_id=sub_id,
+                        submitted_at_wib=ts_wib,
+                    )
+            else:
+                upd_count = self._submitted_updates_for_id(queue, state, sub_id, seed_domain=seed_domain)
+                upd_map = state.data.setdefault("orca_updates_submitted", {})
+                if sub_id:
+                    upd_map[sub_id] = upd_count
+                if seed_domain:
+                    upd_seed_map = state.data.setdefault("orca_updates_by_seed", {})
+                    upd_seed_map[seed_domain] = upd_count
+                if sub_id and sub_id in state.data.get("submissions", {}):
+                    state.data["submissions"][sub_id]["orca_updates_submitted"] = upd_count
+                    state.data["submissions"][sub_id]["last_update_submitted_at_wib"] = ts_wib
+
+            state.save()
+
+            reloaded_portal = False
+            if portal_url:
+                try:
+                    self.driver.goto(page_id, portal_url)
+                    reloaded_portal = True
+                except Exception as reload_exc:
+                    warnings.append(
+                        f"Best-effort portal reload after exact-duplicate reconciliation failed: {reload_exc}"
+                    )
+
+            warnings.append(
+                f"Auto-reconciled already-submitted bundle from portal exact-duplicate notice: {clean_notice}"
+            )
+            return {
+                "ok": True,
+                "status": "submitted",
+                "reconciled_duplicate": True,
+                "portal_notice": clean_notice,
+                "reloaded_portal": reloaded_portal,
+                "dry_run": False,
+                "clicked_submit": False,
+                "confirmed": True,
+                "confirmation": confirmation_payload,
+                "mode": mode,
+                "submission_id": sub_id,
+                "seed_domain": seed_domain,
+                "cluster_id": cluster_id,
+                "page_id": str(page_id),
+                "submitted_path": str(submitted_dest),
+                "receipt_path": str(submitted_dest / "receipt.json"),
+                "receipt": receipt,
+                "submitted_count": int(state.data.get("submitted_count") or 0),
+                "warnings": warnings,
+            }
+
         # 4. Live Orca Browser snapshot + Transient 502/504 Gateway Recovery
         #    + Hard CAPTCHA/Auth Guard + Portal Cooldown Banner + fresh @eN ref resolution
         snapshot_text, gw_err = self._capture_portal_snapshot_with_gateway_recovery(page_id, portal_url)
@@ -2817,10 +2991,13 @@ class OrcaQueueSubmitter:
                 })
 
             # 4b. Pre-submit Playbook preview check: re-snapshot after file uploads to catch
-            #     'Diabaikan' / 0-point missing-screenshot warnings (including StaticText in full snapshot)
-            #     and refresh the active submit button ref ("Kirim submission baru" / "Kirim update ke-N dari 5").
+            #     'Diabaikan' / 0-point missing-screenshot warnings (including StaticText in full snapshot),
+            #     exact-duplicate already-saved notices, and refresh the active submit button ref
+            #     ("Kirim submission baru" / "Kirim update ke-N dari 5").
             ignored_warning: dict[str, Any] | None = None
             submit_disabled_in_preview = False
+            exact_duplicate_notice: str | None = None
+            last_full_preview_snap = ""
             if uploaded_any_file:
                 preview_snap = ""
                 preview_refs: dict[str, dict[str, Any]] = {}
@@ -2832,6 +3009,9 @@ class OrcaQueueSubmitter:
                         if preview_transient.get("transient_gateway_error"):
                             return _transient_gateway_result(preview_transient, clicked_submit=False)
                         return _recover_preview_transient_error(preview_transient)
+                    exact_duplicate_notice = detect_exact_duplicate_saved(preview_snap)
+                    if exact_duplicate_notice is not None:
+                        break
                     snap_team_count = _extract_team_submission_count(preview_snap)
                     if snap_team_count is not None:
                         prev_submission_count = snap_team_count
@@ -2891,8 +3071,8 @@ class OrcaQueueSubmitter:
 
                     if not submit_disabled_in_preview and not checking_in_preview:
                         # Inspect full accessibility snapshot too so non-interactive StaticText warnings
-                        # (e.g. "Catatan: Halaman 7, 9 tidak memuat screenshot atau gambar ... dapat 0 poin")
-                        # and StaticText "Lagi mengecek claims.json..." states are caught before clicking Submit!
+                        # (e.g. "Catatan: Halaman 7, 9 tidak memuat screenshot atau gambar ... dapat 0 poin"),
+                        # exact-duplicate notices, and StaticText "Lagi mengecek claims.json..." states are caught!
                         full_still_checking = False
                         if hasattr(self.driver, "snapshot_full"):
                             try:
@@ -2900,6 +3080,7 @@ class OrcaQueueSubmitter:
                             except Exception:
                                 full_preview_snap = ""
                             if full_preview_snap:
+                                last_full_preview_snap = full_preview_snap
                                 full_team_count = _extract_team_submission_count(full_preview_snap)
                                 if full_team_count is not None:
                                     prev_submission_count = full_team_count
@@ -2945,6 +3126,9 @@ class OrcaQueueSubmitter:
                                     if full_preview_transient.get("transient_gateway_error"):
                                         return _transient_gateway_result(full_preview_transient, clicked_submit=False)
                                     return _recover_preview_transient_error(full_preview_transient)
+                                exact_duplicate_notice = detect_exact_duplicate_saved(full_preview_snap)
+                                if exact_duplicate_notice is not None:
+                                    break
                                 ignored_warning = detect_preview_ignored_items(full_preview_snap)
                                 if ignored_warning is not None:
                                     break
@@ -2953,47 +3137,111 @@ class OrcaQueueSubmitter:
                                     submit_disabled_in_preview = True
                         if not full_still_checking:
                             break
+                    elif (
+                        submit_disabled_in_preview
+                        and not checking_in_preview
+                        and hasattr(self.driver, "snapshot_full")
+                        and "ganti claims" in preview_snap.lower()
+                        and "ganti dossier" in preview_snap.lower()
+                    ):
+                        # Both files are uploaded and preview is not checking while Submit stays disabled;
+                        # check full snapshot immediately so StaticText exact-duplicate notices reconcile fast.
+                        try:
+                            full_preview_snap = self.driver.snapshot_full(page_id)
+                        except Exception:
+                            full_preview_snap = ""
+                        if full_preview_snap:
+                            last_full_preview_snap = full_preview_snap
+                            full_preview_transient = detect_preview_transient_error(full_preview_snap)
+                            if full_preview_transient is not None:
+                                if full_preview_transient.get("transient_gateway_error"):
+                                    return _transient_gateway_result(full_preview_transient, clicked_submit=False)
+                                return _recover_preview_transient_error(full_preview_transient)
+                            exact_duplicate_notice = detect_exact_duplicate_saved(full_preview_snap)
+                            if exact_duplicate_notice is not None:
+                                break
+                            full_cd = detect_portal_cooldown(full_preview_snap)
+                            if full_cd is not None:
+                                rem_portal = (
+                                    float(full_cd["remaining_sec"])
+                                    if full_cd.get("remaining_sec") is not None
+                                    else min(60.0, float(eff_cooldown))
+                                )
+                                return {
+                                    "ok": False,
+                                    "status": "cooldown_wait",
+                                    "dry_run": dry_run,
+                                    "clicked_submit": False,
+                                    "mode": mode,
+                                    "submission_id": sub_id,
+                                    "seed_domain": seed_domain,
+                                    "page_id": page_id,
+                                    "remaining_sec": rem_portal,
+                                    "cooldown_sec": eff_cooldown,
+                                    "cooldown_source": "portal_banner",
+                                    "portal_cooldown": full_cd,
+                                    "reason": full_cd["reason"],
+                                    "warnings": warnings,
+                                }
+                            ignored_warning = detect_preview_ignored_items(full_preview_snap)
+                            if ignored_warning is not None:
+                                break
 
                     if poll_idx + 1 < max_preview_polls:
                         self._sleep(self.preview_poll_sec)
 
                 # If polling timed out with submit still disabled, do one final full-snapshot check
-                # so StaticText 'Diabaikan' / 0-point warnings are surfaced clearly.
-                if ignored_warning is None and submit_disabled_in_preview and hasattr(self.driver, "snapshot_full"):
+                # so StaticText 'Diabaikan' / 0-point warnings and exact-duplicate notices are surfaced clearly.
+                if (
+                    ignored_warning is None
+                    and exact_duplicate_notice is None
+                    and submit_disabled_in_preview
+                    and hasattr(self.driver, "snapshot_full")
+                ):
                     try:
                         full_preview_snap = self.driver.snapshot_full(page_id)
                     except Exception:
                         full_preview_snap = ""
                     if full_preview_snap:
+                        last_full_preview_snap = full_preview_snap
                         full_preview_transient = detect_preview_transient_error(full_preview_snap)
                         if full_preview_transient is not None:
                             if full_preview_transient.get("transient_gateway_error"):
                                 return _transient_gateway_result(full_preview_transient, clicked_submit=False)
                             return _recover_preview_transient_error(full_preview_transient)
-                        full_cd = detect_portal_cooldown(full_preview_snap)
-                        if full_cd is not None:
-                            rem_portal = (
-                                float(full_cd["remaining_sec"])
-                                if full_cd.get("remaining_sec") is not None
-                                else min(60.0, float(eff_cooldown))
-                            )
-                            return {
-                                "ok": False,
-                                "status": "cooldown_wait",
-                                "dry_run": dry_run,
-                                "clicked_submit": False,
-                                "mode": mode,
-                                "submission_id": sub_id,
-                                "seed_domain": seed_domain,
-                                "page_id": page_id,
-                                "remaining_sec": rem_portal,
-                                "cooldown_sec": eff_cooldown,
-                                "cooldown_source": "portal_banner",
-                                "portal_cooldown": full_cd,
-                                "reason": full_cd["reason"],
-                                "warnings": warnings,
-                            }
-                        ignored_warning = detect_preview_ignored_items(full_preview_snap)
+                        exact_duplicate_notice = detect_exact_duplicate_saved(full_preview_snap)
+                        if exact_duplicate_notice is None:
+                            full_cd = detect_portal_cooldown(full_preview_snap)
+                            if full_cd is not None:
+                                rem_portal = (
+                                    float(full_cd["remaining_sec"])
+                                    if full_cd.get("remaining_sec") is not None
+                                    else min(60.0, float(eff_cooldown))
+                                )
+                                return {
+                                    "ok": False,
+                                    "status": "cooldown_wait",
+                                    "dry_run": dry_run,
+                                    "clicked_submit": False,
+                                    "mode": mode,
+                                    "submission_id": sub_id,
+                                    "seed_domain": seed_domain,
+                                    "page_id": page_id,
+                                    "remaining_sec": rem_portal,
+                                    "cooldown_sec": eff_cooldown,
+                                    "cooldown_source": "portal_banner",
+                                    "portal_cooldown": full_cd,
+                                    "reason": full_cd["reason"],
+                                    "warnings": warnings,
+                                }
+                            ignored_warning = detect_preview_ignored_items(full_preview_snap)
+
+                if exact_duplicate_notice is not None:
+                    if not dry_run:
+                        return _reconcile_exact_duplicate_saved(exact_duplicate_notice)
+                    warnings.append(
+                        f"Portal preview indicates exact duplicate already saved (dry-run, queue untouched): {exact_duplicate_notice}"
+                    )
 
                 if ignored_warning is not None:
                     if not allow_ignored:
@@ -3042,6 +3290,18 @@ class OrcaQueueSubmitter:
                 }
 
             if submit_disabled_in_preview:
+                if exact_duplicate_notice is None:
+                    if last_full_preview_snap:
+                        exact_duplicate_notice = detect_exact_duplicate_saved(last_full_preview_snap)
+                    elif hasattr(self.driver, "snapshot_full"):
+                        try:
+                            final_full_snap = self.driver.snapshot_full(page_id)
+                        except Exception:
+                            final_full_snap = ""
+                        if final_full_snap:
+                            exact_duplicate_notice = detect_exact_duplicate_saved(final_full_snap)
+                if exact_duplicate_notice is not None:
+                    return _reconcile_exact_duplicate_saved(exact_duplicate_notice)
                 return {
                     "ok": False,
                     "status": "form_locked",
