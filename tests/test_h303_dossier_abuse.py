@@ -1023,3 +1023,171 @@ def test_strict_gating_for_legal_claim_evid_keyword_ads_audit_and_ads_network(tm
     assert "18+ Responsible Gaming Only" in full_rich_text
     assert "DBS1MI3C77UCDH70KGD0" in full_rich_text
     assert "\u2014" not in full_rich_text
+
+
+def test_klaster_dossier_rendering_and_strict_auto_gating(tmp_path: Path) -> None:
+    shot01 = tmp_path / "shot_kd.jpg"
+    Image.new("RGB", (960, 540), color=(18, 38, 88)).save(shot01, format="JPEG", quality=80)
+
+    seed = "klaster-dossier88.xyz"
+    members = ["kd-mirror01.xyz", "kd-mirror02.net", "kd-mirror03.org"]
+    manifest_cluster = {
+        "cluster_id": "CL-KD-88",
+        "seed_domain": seed,
+        "cluster_claim": [seed, *members],
+        "strong_signal_classes": ["apk", "content_tracker"],
+        "signals_by_class": {
+            "apk": ["apk_pkg:com.kd88.slot"],
+            "content_tracker": ["favicon_mmh3:-774411223", "tracker_id:G-KD88TRACK1"],
+        },
+    }
+    cl_ev = build_cluster_evidence_from_manifest(manifest_cluster, seed)
+
+    # 1. Valid >=3-domain, >=2-strong-class cluster with capture metadata emits KLASTER_DOSSIER & renders concrete Section 4 subsection
+    bundle = _sample_evidence_bundle(seed=seed, image_path=shot01)
+    bundle.cluster_id = "CL-KD-88"
+    bundle.cluster_domains = cl_ev["cluster_domains"]
+    bundle.cluster_domains[0]["cert_not_before"] = "2026-11-20T09:15:00+07:00"
+    bundle.cluster_signal_classes = cl_ev["cluster_signal_classes"]
+    bundle.cluster_signals_by_class = cl_ev["cluster_signals_by_class"]
+    bundle.cluster_san_domains = [seed, "kd-mirror01.xyz", "kd-mirror02.net"]
+    bundle.whois_info = {
+        "registrar": "Namecheap, Inc.",
+        "abuse_email": "abuse@namecheap.com",
+        "created_at": "2026-10-01T10:00:00Z",
+        "updated_at": "2026-11-15T14:30:00Z",
+        "source": "rdap.org",
+    }
+    bundle.http_headers = {
+        "server": "cloudflare",
+        "content-type": "text/html; charset=utf-8",
+        "date": "Sun, 06 Dec 2026 02:10:00 GMT",
+    }
+    bundle.link_alt_mirrors = [
+        {"domain": "kd-mirror01.xyz", "url": "https://kd-mirror01.xyz/", "http_status": 200, "is_live": True},
+        {"domain": "kd-mirror02.net", "url": "https://kd-mirror02.net/", "http_status": 200, "is_live": True},
+    ]
+    bundle.suggested_claims = suggest_eligible_items(bundle)
+    assert {"KLASTER_SIG1", "KLASTER_SIG2", "KLASTER_3", "KLASTER_DOSSIER"}.issubset(set(bundle.suggested_claims))
+
+    res = build_dossier(
+        bundle,
+        tmp_path / "kd_valid",
+        submission_id="SUB-000820",
+        team="Tim R303",
+        contact="ketua@example.com",
+    )
+    assert res.pypdf_verified is True, res.pypdf_errors
+    val = validate_submission(Path(res.claims_path), Path(res.pdf_path))
+    assert val.valid is True, val.errors
+
+    kd_claim = next((c for c in res.claims_payload["claims"] if c["item_code"] == "KLASTER_DOSSIER"), None)
+    assert kd_claim is not None
+    assert kd_claim["evidence_page"] == res.anchor_pages["sec_klaster"]
+
+    reader = PdfReader(res.pdf_path)
+    sec_pg = kd_claim["evidence_page"]
+    # Verify subsection stays inside AI panitia +/-1 page window from sec_klaster
+    window_text = "\n".join(
+        (reader.pages[idx].extract_text() or "")
+        for idx in range(sec_pg - 1, min(len(reader.pages), sec_pg + 1))
+    )
+    assert "Timeline Rotasi Domain, Peta Jaringan & Arsip Bukti [KLASTER_DOSSIER]" in window_text
+    assert "a) Timeline Rotasi Domain" in window_text
+    assert "Registrasi WHOIS" in window_text
+    assert "Update WHOIS/DNS" in window_text
+    assert "Sertifikat crt.sh" in window_text
+    assert "Verifikasi Live HTTP" in window_text
+    assert "b) Peta Jaringan Klaster" in window_text
+    assert f"{seed} -> [apk: apk_pkg:com.kd88.slot" in window_text
+    assert f"{seed} -> [content_tracker:" in window_text
+    assert f"{seed} -> [infra:" in window_text
+    assert "c) Arsip Bukti & Reproducibility" in window_text
+    assert ("b" * 32) in window_text  # HTML SHA-256
+    assert ("a" * 32) in window_text  # Screenshot SHA-256
+    assert "https://urlscan.io/result/8f3c21a4-be0d-2f11/" in window_text
+    assert f"curl -sSI https://{seed}/" in window_text
+    assert f"dig +short A {seed}" in window_text
+    assert f"whois {seed}" in window_text
+    assert "\u2014" not in window_text
+
+    # 2. Without external archive_permalink, subsection renders explicit local capture hash + HTTP header date
+    bundle_local = _sample_evidence_bundle(seed=seed, image_path=shot01)
+    bundle_local.cluster_domains = cl_ev["cluster_domains"]
+    bundle_local.cluster_signal_classes = cl_ev["cluster_signal_classes"]
+    bundle_local.cluster_signals_by_class = cl_ev["cluster_signals_by_class"]
+    bundle_local.archive_permalink = ""
+    bundle_local.http_headers = {"server": "cloudflare", "date": "Sun, 06 Dec 2026 02:15:00 GMT"}
+    bundle_local.suggested_claims = suggest_eligible_items(bundle_local)
+    assert "KLASTER_DOSSIER" in bundle_local.suggested_claims
+    res_local = build_dossier(
+        bundle_local,
+        tmp_path / "kd_local_archive",
+        submission_id="SUB-000821",
+        team="Tim R303",
+        contact="ketua@example.com",
+    )
+    reader_local = PdfReader(res_local.pdf_path)
+    local_sec_pg = res_local.anchor_pages["sec_klaster"]
+    local_window = "\n".join(
+        (reader_local.pages[idx].extract_text() or "")
+        for idx in range(local_sec_pg - 1, min(len(reader_local.pages), local_sec_pg + 1))
+    )
+    assert "Arsip pasif lokal terverifikasi" in local_window
+    assert "Sun, 06 Dec 2026 02:15:00 GMT" in local_window
+
+    # 3. <3 total domains (seed + 1 member, even with 2 strong classes) MUST NOT emit KLASTER_DOSSIER or render subsection
+    two_dom = _sample_evidence_bundle(seed=seed, image_path=shot01)
+    two_dom.cluster_domains = cl_ev["cluster_domains"][:1]
+    two_dom.cluster_signal_classes = cl_ev["cluster_signal_classes"]
+    two_dom.cluster_signals_by_class = cl_ev["cluster_signals_by_class"]
+    two_dom.cluster_san_domains = []
+    two_dom_suggested = suggest_eligible_items(two_dom)
+    assert "KLASTER_SIG2" in two_dom_suggested
+    assert "KLASTER_3" not in two_dom_suggested
+    assert "KLASTER_DOSSIER" not in two_dom_suggested
+
+    two_dom.suggested_claims = [*two_dom_suggested, "KLASTER_DOSSIER"]
+    res_two = build_dossier(
+        two_dom,
+        tmp_path / "kd_two_dom",
+        submission_id="SUB-000822",
+        team="Tim R303",
+        contact="ketua@example.com",
+    )
+    assert "KLASTER_DOSSIER" not in {c["item_code"] for c in res_two.claims_payload["claims"]}
+    two_text = "\n".join((p.extract_text() or "") for p in PdfReader(res_two.pdf_path).pages)
+    assert "Timeline Rotasi Domain, Peta Jaringan & Arsip Bukti [KLASTER_DOSSIER]" not in two_text
+
+    # 4. <2 strong signal classes (only 1 strong class + weak infra, even with 4 domains) MUST NOT emit KLASTER_DOSSIER
+    one_cls = _sample_evidence_bundle(seed=seed, image_path=shot01)
+    one_cls.cluster_domains = [{"domain": d, "favicon_mmh3": "-774411223", "signal_classes": ["content_tracker"]} for d in members]
+    one_cls.cluster_signal_classes = ["content_tracker", "infrastructure"]
+    one_cls.cluster_signals_by_class = {
+        "content_tracker": ["favicon_mmh3:-774411223"],
+        "infrastructure": ["origin_ip:103.28.14.77"],
+    }
+    one_cls.cluster_san_domains = []
+    one_cls.link_alt_mirrors = []
+    one_cls_suggested = suggest_eligible_items(one_cls)
+    assert "KLASTER_SIG1" in one_cls_suggested
+    assert "KLASTER_DOSSIER" not in one_cls_suggested
+
+    # 5. Missing capture/archive metadata (empty found_at OR missing raw_html_sha256 with non-200 HTTP) MUST NOT emit KLASTER_DOSSIER
+    no_found_at = _sample_evidence_bundle(seed=seed, image_path=shot01)
+    no_found_at.cluster_domains = cl_ev["cluster_domains"]
+    no_found_at.cluster_signal_classes = cl_ev["cluster_signal_classes"]
+    no_found_at.cluster_signals_by_class = cl_ev["cluster_signals_by_class"]
+    no_found_at.found_at = ""
+    assert "KLASTER_3" in suggest_eligible_items(no_found_at)
+    assert "KLASTER_DOSSIER" not in suggest_eligible_items(no_found_at)
+
+    no_artifact = _sample_evidence_bundle(seed=seed, image_path=shot01)
+    no_artifact.cluster_domains = cl_ev["cluster_domains"]
+    no_artifact.cluster_signal_classes = cl_ev["cluster_signal_classes"]
+    no_artifact.cluster_signals_by_class = cl_ev["cluster_signals_by_class"]
+    no_artifact.raw_html_sha256 = ""
+    no_artifact.http_status = 302
+    assert "KLASTER_3" in suggest_eligible_items(no_artifact)
+    assert "KLASTER_DOSSIER" not in suggest_eligible_items(no_artifact)
+

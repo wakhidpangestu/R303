@@ -1906,6 +1906,22 @@ def has_concrete_ads_audit(bundle: EvidenceBundle) -> bool:
     return has_aff and has_spon
 
 
+def has_concrete_klaster_dossier(
+    bundle: EvidenceBundle,
+    *,
+    cluster_summary: dict[str, Any] | None = None,
+) -> bool:
+    """Strict gate for KLASTER_DOSSIER: require KLASTER_3 eligibility plus concrete capture/archive metadata."""
+    kl = cluster_summary if cluster_summary is not None else summarize_cluster_evidence(bundle)
+    n_strong = len(kl["concrete_strong_classes"])
+    total_doms = int(kl["total_domains"])
+    if total_doms < 3 or n_strong < 2:
+        return False
+    has_found_at = bool(str(bundle.found_at or "").strip())
+    has_capture_artifact = bool(str(bundle.raw_html_sha256 or "").strip()) or bundle.http_status == 200
+    return has_found_at and has_capture_artifact
+
+
 def is_auto_claim_supported(bundle: EvidenceBundle, item_code: str) -> bool:
     """Return True if `item_code` has sufficient concrete rendered evidence for safe auto-claiming."""
     code = str(item_code or "").strip().upper()
@@ -1927,7 +1943,7 @@ def is_auto_claim_supported(bundle: EvidenceBundle, item_code: str) -> bool:
         return bool(_clean_non_empty_tokens(ads.get("apk_links")) or _clean_non_empty_tokens(ads.get("play_store_ids")))
     if code == "ADS_REDIRECT":
         return 2 <= len(bundle.redirect_chain or []) <= 6
-    if code in ("KLASTER_SIG1", "KLASTER_SIG2", "KLASTER_3", "KLASTER_10"):
+    if code in ("KLASTER_SIG1", "KLASTER_SIG2", "KLASTER_3", "KLASTER_10", "KLASTER_DOSSIER"):
         kl = summarize_cluster_evidence(bundle)
         n_strong = len(kl["concrete_strong_classes"])
         total_doms = int(kl["total_domains"])
@@ -1939,6 +1955,8 @@ def is_auto_claim_supported(bundle: EvidenceBundle, item_code: str) -> bool:
             return total_doms >= 3 and n_strong >= 2
         if code == "KLASTER_10":
             return total_doms >= 10 and n_strong >= 2
+        if code == "KLASTER_DOSSIER":
+            return has_concrete_klaster_dossier(bundle, cluster_summary=kl)
     return True
 
 
@@ -1970,6 +1988,8 @@ def suggest_eligible_items(bundle: EvidenceBundle) -> list[str]:
         items.append("KLASTER_3")
     if total_doms >= 10 and n_strong >= 2:
         items.append("KLASTER_10")
+    if has_concrete_klaster_dossier(bundle, cluster_summary=kl):
+        items.append("KLASTER_DOSSIER")
 
     # A.3 passive static: CONTEXT.md excludes all DEEP_* codes on imphnen.dev.
     # Keep passive sourcemap findings as supplementary dossier evidence and support EVID_FINGERPRINT only.

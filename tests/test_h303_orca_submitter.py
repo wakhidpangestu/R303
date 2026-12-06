@@ -28,6 +28,7 @@ from r303.hackathon303.orca_submitter import (
     DEFAULT_POST_SUBMIT_CONFIRM_POLLS,
     DEFAULT_PREVIEW_POLL_SEC,
     MAX_FREE_UPDATES_PER_SUBMISSION,
+    MIN_COOLDOWN_SEC,
     DuplicateSubmissionError,
     OrcaBrowserDriver,
     OrcaBrowserError,
@@ -2966,6 +2967,76 @@ def test_sticky_header_click_occlusion_exhausted_returns_transient_without_movin
     assert len(q["pending"]) == 1
     assert len(q["failed"]) == 0
     assert len(q["submitted"]) == 0
+
+
+def test_orca_submitter_respects_301s_interval_and_clamps_below_300s(tmp_path: Path) -> None:
+    outbox = tmp_path / "outbox_301"
+    profile_path = tmp_path / "profile_301.json"
+    state_path = tmp_path / "state_301.json"
+
+    b1 = _make_valid_bundle(tmp_path / "src_301", seed_domain="slot301-one.xyz", submission_id="SUB-000301", cluster_id="CL-3011")
+    b2 = _make_valid_bundle(tmp_path / "src_301", seed_domain="slot301-two.xyz", submission_id="SUB-000302", cluster_id="CL-3012")
+    enqueue_bundle(b1, outbox_root=outbox, mode="v1")
+    enqueue_bundle(b2, outbox_root=outbox, mode="v1")
+
+    fake_now = [1_770_000_000.0]
+    rec = _MockOrcaRecorder(snapshot_text=SAMPLE_SUBMIT_SNAPSHOT)
+    driver = OrcaBrowserDriver(orca_bin="orca", runner=rec)
+    inspect_submit_form(driver, "page-301", profile_path=profile_path)
+
+    assert MIN_COOLDOWN_SEC == 300
+    sub_low = OrcaQueueSubmitter(driver, cooldown_sec=120)
+    assert sub_low.cooldown_sec == 300
+
+    submitter = OrcaQueueSubmitter(
+        driver,
+        clock_fn=lambda: fake_now[0],
+        live_check_fn=lambda d: (True, f"LIVE_200:{d}"),
+        cooldown_sec=301,
+    )
+    assert submitter.cooldown_sec == 301
+
+    # First submission succeeds
+    r1 = submitter.submit_next("page-301", outbox_root=outbox, profile_path=profile_path, state_path=state_path)
+    assert r1["status"] == "submitted"
+
+    # At t+100s with cooldown_sec=301 -> remaining_sec == 201.0 (not forced to 310s!)
+    fake_now[0] += 100.0
+    r_wait_301 = submitter.submit_next(
+        "page-301",
+        outbox_root=outbox,
+        profile_path=profile_path,
+        state_path=state_path,
+        cooldown_sec=301,
+    )
+    assert r_wait_301["status"] == "cooldown_wait"
+    assert r_wait_301["cooldown_sec"] == 301
+    assert r_wait_301["remaining_sec"] == pytest.approx(201.0)
+
+    # Attempting cooldown_sec=60 clamps cleanly to MIN_COOLDOWN_SEC (300s), never below 300s
+    r_wait_clamped = submitter.submit_next(
+        "page-301",
+        outbox_root=outbox,
+        profile_path=profile_path,
+        state_path=state_path,
+        cooldown_sec=60,
+    )
+    assert r_wait_clamped["status"] == "cooldown_wait"
+    assert r_wait_clamped["cooldown_sec"] == 300
+    assert r_wait_clamped["remaining_sec"] == pytest.approx(200.0)
+
+    # At t+301s -> second submission proceeds cleanly without waiting for 310s!
+    fake_now[0] += 201.0
+    r2 = submitter.submit_next(
+        "page-301",
+        outbox_root=outbox,
+        profile_path=profile_path,
+        state_path=state_path,
+        cooldown_sec=301,
+    )
+    assert r2["status"] == "submitted"
+    assert r2["seed_domain"] == "slot301-two.xyz"
+
 
 
 

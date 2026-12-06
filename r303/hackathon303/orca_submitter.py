@@ -50,6 +50,7 @@ DEFAULT_OUTBOX_ROOT = settings.data_dir / "h303_outbox"
 DEFAULT_SUBMIT_PROFILE_PATH = settings.data_dir / "h303_submit_profile.json"
 DEFAULT_PORTAL_SUBMIT_URL = "https://imphnen.dev/hackaton-anti-judol/submit"
 
+MIN_COOLDOWN_SEC = 300
 DEFAULT_COOLDOWN_SEC = 310
 DEFAULT_MAX_PREVIEW_POLLS = 45
 DEFAULT_PREVIEW_POLL_SEC = 1.0
@@ -1986,7 +1987,7 @@ class OrcaQueueSubmitter:
         self._clock = clock_fn or time.time
         self._sleep = sleep_fn or time.sleep
         self._live_check = live_check_fn or check_seed_domain_live
-        self.cooldown_sec = max(1, int(cooldown_sec))
+        self.cooldown_sec = max(MIN_COOLDOWN_SEC, int(cooldown_sec))
         self.max_submissions = max(0, int(max_submissions))
         self.max_preview_polls = max(1, int(max_preview_polls))
         self.preview_poll_sec = max(0.0, float(preview_poll_sec))
@@ -2232,7 +2233,7 @@ class OrcaQueueSubmitter:
         cluster_id = str(item.get("cluster_id") or "")
 
         state = AutopilotState(state_path, clock_fn=self._clock)
-        eff_cooldown = int(cooldown_sec if cooldown_sec is not None else self.cooldown_sec)
+        eff_cooldown = max(MIN_COOLDOWN_SEC, int(cooldown_sec if cooldown_sec is not None else self.cooldown_sec))
         eff_max_subs = max(0, int(max_submissions if max_submissions is not None else self.max_submissions))
         warnings: list[str] = []
 
@@ -3368,6 +3369,7 @@ class OrcaQueueSubmitter:
         on_cycle: Callable[[int, dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         """Continuously watch outbox pending/ & updates/ and submit 1 validated bundle per cooldown."""
+        eff_interval = max(MIN_COOLDOWN_SEC, int(interval_sec))
         eff_max_subs = max(0, int(max_submissions if max_submissions is not None else self.max_submissions))
         cycles = 0
         submitted_v1 = 0
@@ -3403,7 +3405,7 @@ class OrcaQueueSubmitter:
                         state_path=state_path,
                         dry_run=dry_run,
                         check_live_http=check_live_http,
-                        cooldown_sec=interval_sec,
+                        cooldown_sec=eff_interval,
                         max_submissions=eff_max_subs,
                         allow_ignored=allow_ignored,
                     )
@@ -3468,7 +3470,7 @@ class OrcaQueueSubmitter:
                     if max_cycles > 0 and cycles >= max_cycles:
                         stopped_reason = "max_cycles_reached"
                         break
-                    wait_s = max(0.1, min(float(res.get("remaining_sec") or poll_sec), float(interval_sec)))
+                    wait_s = max(0.1, min(float(res.get("remaining_sec") or poll_sec), float(eff_interval)))
                     logger.info(
                         "Cooldown wait on daemon cycle %d (source=%s): sleeping %.1fs (%s)",
                         cycles,

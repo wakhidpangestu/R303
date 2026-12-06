@@ -55,6 +55,7 @@ from r303.hackathon303.evidence_collector import (
     EvidenceBundle,
     format_wib_human,
     is_auto_claim_supported,
+    normalize_cluster_signal_class,
     now_wib,
     now_wib_iso,
     summarize_cluster_evidence,
@@ -990,6 +991,273 @@ def _wrap_json_lines(payload: dict[str, Any], max_cols: int = 88) -> str:
     return "\n".join(out_lines)
 
 
+def _wrap_mono_lines(lines: list[str], max_cols: int = 86) -> str:
+    """Wrap plain mono lines cleanly without horizontal overflow or em-dash."""
+    out: list[str] = []
+    for raw in lines:
+        clean = _sanitize_plain(raw)
+        if len(clean) <= max_cols:
+            out.append(clean)
+            continue
+        cur = clean
+        while len(cur) > max_cols:
+            split_at = cur.rfind(" ", 0, max_cols)
+            if split_at < max_cols // 2:
+                split_at = max_cols
+            out.append(cur[:split_at].rstrip())
+            cur = "    " + cur[split_at:].lstrip()
+        if cur.strip():
+            out.append(cur)
+    return "\n".join(out)
+
+
+def _append_klaster_dossier_subsection(
+    story: list[Flowable],
+    st: dict[str, ParagraphStyle],
+    bundle: EvidenceBundle,
+    kl_sum: dict[str, Any],
+    *,
+    usable_w: float,
+    san_display: list[str],
+) -> None:
+    """Render compact, concrete KLASTER_DOSSIER evidence in Section 4 using only real observed bundle data."""
+    strong_cls_list: list[str] = kl_sum["concrete_strong_classes"]
+    if int(kl_sum["total_domains"]) < 3 or len(strong_cls_list) < 2:
+        return
+
+    seed = str(bundle.seed_domain or "").strip().lower()
+    concrete_by_class: dict[str, list[str]] = kl_sum["concrete_by_class"]
+    unique_members: list[dict[str, Any]] = kl_sum["unique_members"]
+    whois_info = bundle.whois_info or {}
+    dns_records = bundle.dns_records or {}
+    http_headers = bundle.http_headers or {}
+    base = bundle.baseline
+
+    story.append(Spacer(1, 2.5 * mm))
+    story.append(Paragraph(
+        "Timeline Rotasi Domain, Peta Jaringan &amp; Arsip Bukti [KLASTER_DOSSIER]",
+        st["h2"],
+    ))
+
+    # (a) Timeline Rotasi Domain
+    timeline_rows: list[list[Any]] = [[
+        Paragraph("<b>Waktu (WIB / Sumber)</b>", st["cell_bold"]),
+        Paragraph("<b>Tahap Rotasi</b>", st["cell_bold"]),
+        Paragraph("<b>Bukti Kronologis Terobservasi</b>", st["cell_bold"]),
+    ]]
+
+    created_raw = str(whois_info.get("created_at") or whois_info.get("creation_date") or "").strip()
+    updated_raw = str(whois_info.get("updated_at") or whois_info.get("updated_date") or "").strip()
+    reg_name = str(whois_info.get("registrar") or "-").strip() or "-"
+    whois_src = str(whois_info.get("source") or "WHOIS/RDAP").strip()
+    if created_raw:
+        timeline_rows.append([
+            Paragraph(_sanitize_pdf_text(format_wib_human(created_raw)), st["cell"]),
+            Paragraph("Registrasi WHOIS", st["cell"]),
+            Paragraph(_sanitize_pdf_text(f"{seed} terdaftar via {reg_name} ({whois_src})"), st["cell"]),
+        ])
+    if updated_raw and updated_raw != created_raw:
+        ns_list = dns_records.get("NS") or whois_info.get("nameservers") or []
+        ns_txt = ", ".join(str(x) for x in ns_list[:3]) or "-"
+        timeline_rows.append([
+            Paragraph(_sanitize_pdf_text(format_wib_human(updated_raw)), st["cell"]),
+            Paragraph("Update WHOIS/DNS", st["cell"]),
+            Paragraph(_sanitize_pdf_text(f"Pembaruan catatan domain {seed} | NS: {ns_txt}"), st["cell"]),
+        ])
+
+    # Extract real crt.sh / certificate dates if present on bundle or member metadata
+    cert_dates: list[str] = []
+    for key in ("cert_not_before", "not_before", "cert_date"):
+        val = str(whois_info.get(key) or (bundle.fingerprint or {}).get(key) or "").strip()
+        if val and val not in cert_dates:
+            cert_dates.append(val)
+    for m in unique_members:
+        for key in ("cert_not_before", "not_before", "cert_date", "first_seen"):
+            val = str(m.get(key) or "").strip()
+            if val and val not in cert_dates:
+                cert_dates.append(val)
+    if cert_dates:
+        cert_detail = f"Sertifikat crt.sh teramati ({len(san_display)} SAN): {', '.join(san_display[:4]) or seed}"
+        timeline_rows.append([
+            Paragraph(_sanitize_pdf_text(format_wib_human(cert_dates[0])), st["cell"]),
+            Paragraph("Sertifikat crt.sh", st["cell"]),
+            Paragraph(_sanitize_pdf_text(cert_detail), st["cell"]),
+        ])
+    elif san_display:
+        timeline_rows.append([
+            Paragraph(_sanitize_pdf_text(format_wib_human(bundle.captured_at_wib or bundle.found_at)), st["cell"]),
+            Paragraph("Observasi crt.sh SAN", st["cell"]),
+            Paragraph(_sanitize_pdf_text(f"SAN bersama ({len(san_display)}): {', '.join(san_display[:4])}"), st["cell"]),
+        ])
+
+    if bundle.found_at:
+        timeline_rows.append([
+            Paragraph(_sanitize_pdf_text(format_wib_human(bundle.found_at)), st["cell"]),
+            Paragraph("Temuan Klaster", st["cell"]),
+            Paragraph(
+                _sanitize_pdf_text(
+                    f"Klaster {bundle.cluster_id or 'CL-PASSIVE'}: {kl_sum['total_domains']} domain "
+                    f"({len(strong_cls_list)} kelas kuat: {', '.join(strong_cls_list)})"
+                ),
+                st["cell"],
+            ),
+        ])
+
+    live_ts = str((base.captured_at_wib if base else "") or bundle.captured_at_wib or bundle.found_at or "")
+    hdr_date = str(http_headers.get("date") or http_headers.get("Date") or "").strip()
+    live_detail = f"HTTP {bundle.http_status or 'N/A'} pada {bundle.final_url or f'https://{seed}/'}"
+    if hdr_date:
+        live_detail += f" | Header Date: {hdr_date}"
+    timeline_rows.append([
+        Paragraph(_sanitize_pdf_text(format_wib_human(live_ts)), st["cell"]),
+        Paragraph("Verifikasi Live HTTP", st["cell"]),
+        Paragraph(_sanitize_pdf_text(live_detail), st["cell"]),
+    ])
+
+    live_mirrors = [m for m in (bundle.link_alt_mirrors or []) if m.get("is_live")]
+    rot_parts: list[str] = []
+    if live_mirrors:
+        mir_sample = ", ".join(
+            f"{m.get('domain')} (HTTP {m.get('http_status') or '-'})"
+            for m in live_mirrors[:4]
+            if m.get("domain")
+        )
+        rot_parts.append(f"Mirror aktif ({len(live_mirrors)}/{len(bundle.link_alt_mirrors)}): {mir_sample}")
+    if bundle.redirect_chain:
+        first_hop = str(bundle.redirect_chain[0].get("url") or "")
+        last_hop = str(bundle.redirect_chain[-1].get("url") or "")
+        rot_parts.append(f"Redirect chain ({len(bundle.redirect_chain)} hop): {first_hop} -> {last_hop}")
+    if not rot_parts and unique_members:
+        mem_sample = ", ".join(m["domain"] for m in unique_members[:4])
+        extra = f" (+{len(unique_members) - 4} lainnya)" if len(unique_members) > 4 else ""
+        rot_parts.append(f"Rotasi domain anggota terpetakan ({len(unique_members)}): {mem_sample}{extra}")
+    if rot_parts:
+        timeline_rows.append([
+            Paragraph(_sanitize_pdf_text(format_wib_human(live_ts)), st["cell"]),
+            Paragraph("Status Rotasi/Mirror", st["cell"]),
+            Paragraph(_sanitize_pdf_text(" | ".join(rot_parts)), st["cell"]),
+        ])
+
+    story.append(Paragraph("a) Timeline Rotasi Domain", st["cell_bold"]))
+    story.append(Spacer(1, 1 * mm))
+    story.append(_swiss_table(timeline_rows, [36 * mm, 32 * mm, usable_w - 68 * mm], has_header=True))
+    story.append(Spacer(1, 2 * mm))
+
+    # (b) Peta Jaringan Klaster (strictly observed edges)
+    edge_lines: list[str] = []
+    for cls_key in ("apk", "content_tracker", "certificate", "mirror_graph"):
+        vals = concrete_by_class.get(cls_key) or []
+        if not vals:
+            continue
+        matched_doms: list[str] = []
+        for m in unique_members:
+            m_cls = {normalize_cluster_signal_class(c) for c in (m.get("signal_classes") or [])}
+            if cls_key in m_cls:
+                matched_doms.append(m["domain"])
+        if not matched_doms:
+            matched_doms = [m["domain"] for m in unique_members]
+        shown_doms = matched_doms[:4]
+        extra_doms = len(matched_doms) - len(shown_doms)
+        target_txt = ", ".join(shown_doms) + (f" (+{extra_doms} lainnya)" if extra_doms > 0 else "")
+        ind_txt = ", ".join(str(v)[:55] for v in vals[:2])
+        edge_lines.append(f"{seed} -> [{cls_key}: {ind_txt}] -> {target_txt}")
+
+    if live_mirrors:
+        mir_txt = ", ".join(
+            f"{m.get('domain')}[HTTP {m.get('http_status') or '-'}]"
+            for m in live_mirrors[:4]
+            if m.get("domain")
+        )
+        if mir_txt:
+            edge_lines.append(f"{seed} -> [link_alt_mirrors: {len(live_mirrors)} aktif] -> {mir_txt}")
+
+    if len(bundle.redirect_chain or []) >= 2:
+        hop_txt = " -> ".join(
+            f"{h.get('url')}[{h.get('status') or '-'}]"
+            for h in (bundle.redirect_chain or [])[:3]
+        )
+        edge_lines.append(f"redirect_chain -> {hop_txt}")
+
+    infra_parts: list[str] = []
+    ns_vals = [str(x) for x in (dns_records.get("NS") or [])[:2] if x]
+    a_vals = [str(x) for x in (dns_records.get("A") or [])[:2] if x]
+    asn_id = str((bundle.asn_info or {}).get("asn") or "").strip()
+    asn_org = str((bundle.asn_info or {}).get("org") or "").strip()
+    orig_ip = str((bundle.origin_attribution or {}).get("primary_origin_ip") or "").strip()
+    if ns_vals:
+        infra_parts.append(f"NS={','.join(ns_vals)}")
+    if asn_id or asn_org:
+        infra_parts.append(f"ASN={asn_id} {asn_org}".strip())
+    if orig_ip:
+        infra_parts.append(f"OriginIP={orig_ip}")
+    elif a_vals:
+        infra_parts.append(f"A={','.join(a_vals)}")
+    for inf_sig in (concrete_by_class.get("infrastructure") or [])[:2]:
+        if inf_sig not in " ".join(infra_parts):
+            infra_parts.append(inf_sig)
+    if infra_parts:
+        edge_lines.append(
+            f"{seed} -> [infra: {' | '.join(infra_parts)}] -> {kl_sum['total_domains']} domain klaster"
+        )
+
+    story.append(Paragraph("b) Peta Jaringan Klaster", st["cell_bold"]))
+    story.append(Spacer(1, 1 * mm))
+    story.append(Preformatted(_wrap_mono_lines(edge_lines, max_cols=86), st["mono"]))
+    story.append(Spacer(1, 2 * mm))
+
+    # (c) Arsip Bukti & Reproducibility
+    shot_hashes: list[str] = []
+    seen_shot_sha: set[str] = set()
+    for sc in [*(bundle.screenshots or []), bundle.before_evidence or {}, bundle.after_evidence or {}]:
+        if not isinstance(sc, dict):
+            continue
+        sha = str(sc.get("raw_sha256") or "").strip()
+        if not sha or sha in seen_shot_sha:
+            continue
+        seen_shot_sha.add(sha)
+        lbl = str(sc.get("label") or "Screenshot").strip().split("|")[0].strip()
+        shot_hashes.append(f"{lbl}: {sha}")
+
+    if bundle.archive_permalink:
+        archive_txt = f"{bundle.archive_permalink} | Capture lokal: {format_wib_human(live_ts)}"
+    else:
+        hdr_ts = hdr_date or format_wib_human(live_ts)
+        archive_txt = (
+            f"Arsip pasif lokal terverifikasi | HTTP Date/Capture: {hdr_ts} | "
+            f"HTML SHA-256: {bundle.raw_html_sha256 or '-'}"
+        )
+
+    cli_cmds = [
+        f"curl -sSI https://{seed}/",
+        f"dig +short A {seed} ; dig +short NS {seed}",
+        f"whois {seed}",
+    ]
+    if unique_members:
+        cli_cmds.append(f"curl -sSI https://{unique_members[0]['domain']}/")
+
+    archive_rows = [
+        [
+            Paragraph("<b>SHA-256 HTML mentah</b>", st["cell"]),
+            Paragraph(_sanitize_pdf_text(bundle.raw_html_sha256 or f"Tidak tersedia (HTTP {bundle.http_status or 'N/A'})"), st["cell"]),
+        ],
+        [
+            Paragraph("<b>SHA-256 Screenshot</b>", st["cell"]),
+            Paragraph(_sanitize_pdf_text(" | ".join(shot_hashes[:3]) or "Tidak ada hash screenshot eksternal"), st["cell"]),
+        ],
+        [
+            Paragraph("<b>Arsip / Permalink</b>", st["cell"]),
+            Paragraph(_sanitize_pdf_text(archive_txt), st["cell"]),
+        ],
+        [
+            Paragraph("<b>Reproduksi Pasif (CLI)</b>", st["cell"]),
+            Paragraph(_sanitize_pdf_text(" ; ".join(cli_cmds)), st["cell"]),
+        ],
+    ]
+    story.append(Paragraph("c) Arsip Bukti &amp; Reproducibility", st["cell_bold"]))
+    story.append(Spacer(1, 1 * mm))
+    story.append(_swiss_table(archive_rows, [40 * mm, usable_w - 40 * mm], has_header=False))
+
+
 def _build_story(
     bundle: EvidenceBundle,
     claims_payload: dict[str, Any],
@@ -1416,6 +1684,14 @@ def _build_story(
         "Peringatan metodologis: NS pair dan IP bersama hanya diperlakukan sebagai sinyal kelas lemah, bukan bukti tunggal klaster.",
         st["note"],
     ))
+    _append_klaster_dossier_subsection(
+        story,
+        st,
+        bundle,
+        kl_sum,
+        usable_w=usable_w,
+        san_display=san_display,
+    )
 
     # --- SECTION 6: INSTRUMEN PEMBAYARAN ---
     story.append(PageBreak())
@@ -2329,6 +2605,8 @@ def validate_submission(
     claimed_codes = {str(c.get("item_code") or "") for c in claims_list if isinstance(c, dict)}
     if "KLASTER_3" in claimed_codes and len(cluster_claim) < 2:
         errors.append("KLASTER_3 requires >=3 domains total (seed + >=2 in cluster_claim)")
+    if "KLASTER_DOSSIER" in claimed_codes and len(cluster_claim) < 2:
+        errors.append("KLASTER_DOSSIER requires >=3 domains total (seed + >=2 in cluster_claim)")
     if "KLASTER_10" in claimed_codes and len(cluster_claim) < 9:
         warnings.append("KLASTER_10 claimed with <9 entries in cluster_claim (ensure full >=10 domain table is inside dossier)")
 
